@@ -21,11 +21,16 @@ import cors from "@fastify/cors";
 import { AccountFetchCache } from "@helium/account-fetch-cache";
 import {
   decodeEntityKey,
+  entityCreatorKey,
   init as initHeliumEntityManager,
   keyToAssetForAsset,
   keyToAssetKey,
 } from "@helium/helium-entity-manager-sdk";
-import { init as initHplCrons } from "@helium/hpl-crons-sdk";
+import {
+  allowedTaskQueues,
+  init as initHplCrons,
+  verifyRemoteTask,
+} from "@helium/hpl-crons-sdk";
 import { HeliumEntityManager } from "@helium/idls/lib/types/helium_entity_manager";
 import { LazyDistributor } from "@helium/idls/lib/types/lazy_distributor";
 import { RewardsOracle } from "@helium/idls/lib/types/rewards_oracle";
@@ -42,7 +47,7 @@ import {
   init as initRewards,
   PROGRAM_ID as RO_PID,
 } from "@helium/rewards-oracle-sdk";
-import { Asset, getAsset, HNT_MINT, toNumber } from "@helium/spl-utils";
+import { Asset, getAsset, toNumber } from "@helium/spl-utils";
 import { getLeafAssetId } from "@metaplex-foundation/mpl-bubblegum";
 import { createMemoInstruction } from "@solana/spl-memo";
 import { ACCOUNT_SIZE, getAssociatedTokenAddressSync } from "@solana/spl-token";
@@ -65,13 +70,119 @@ import fs from "fs";
 import {
   DAO,
   DNT,
+  DESTINATION_ACCOUNT_MISSING_MEMO,
   MAX_CLAIMS_PER_TX,
 } from "./constants";
-import { Database, DeviceType, RewardableEntity } from "./database";
+import { tokenAccountExists } from "./tokenAccount";
+import {
+  Database,
+  DeviceType,
+  KeyToAssetRecord,
+  RewardableEntity,
+} from "./database";
 import { register, totalRewardsGauge } from "./metrics";
-import { KeyToAsset, Reward } from "./model";
+import { Reward } from "./model";
 import { PgDatabase } from "./pgDatabase";
 export * from "./database";
+
+type IdlAccountItem = { name: string; accounts?: IdlAccountItem[] };
+
+/** The account names of an IDL instruction in the order of its account list, with groups flattened. */
+function flatAccountNames(accounts: readonly IdlAccountItem[]): string[] {
+  return accounts.flatMap((account) =>
+    account.accounts ? flatAccountNames(account.accounts) : [account.name]
+  );
+}
+
+/**
+ * The account names in which `signTransaction` lets the oracle key appear, per instruction.
+ * The oracle key is the signer of the set-rewards instructions. In every other slot it would
+ * pay rent or sign for an account that is not its own.
+ */
+function oracleSlotsAllowed(instructionName: string): string[] {
+  switch (instructionName) {
+    case "setCurrentRewardsV0":
+    case "setCurrentRewardsWrapperV0":
+    case "setCurrentRewardsWrapperV1":
+      return ["oracle"];
+    default:
+      return [];
+  }
+}
+
+/**
+ * The URL origins in a comma-separated `envValue`, or undefined when it is unset or empty.
+ * Throws when an entry is not an http or https URL.
+ */
+function allowedUrlOrigins(
+  envValue?: string,
+  source = "ORACLE_URL_ORIGINS"
+): string[] | undefined {
+  const origins = (envValue || "")
+    .split(",")
+    .map((origin) => origin.trim())
+    .filter(Boolean)
+    .map((origin) => {
+      const noSchemeError = new Error(
+        `${source} entry "${origin}" has no http or https scheme. Each origin needs an http or https scheme.`
+      );
+      let url: URL;
+      try {
+        url = new URL(origin);
+      } catch {
+        throw noSchemeError;
+      }
+      if (url.protocol !== "http:" && url.protocol !== "https:") {
+        throw noSchemeError;
+      }
+      return url.origin;
+    });
+  return origins.length > 0 ? origins : undefined;
+}
+
+/**
+ * The batch that a wallet claim request names, and the query that names it in the task URL.
+ * Undefined when `batchNumber` is not a non-negative integer.
+ */
+function parseBatch(
+  // Fastify gives a string, or an array when the query has the key more than once.
+  batchNumber?: unknown
+): { number: number; query: string } | undefined {
+  if (batchNumber === undefined) return { number: 0, query: "" };
+  const number = Number(batchNumber);
+  if (!/^\d+$/.test(String(batchNumber)) || !Number.isSafeInteger(number)) {
+    return undefined;
+  }
+  return { number, query: `?batchNumber=${number}` };
+}
+
+/**
+ * The task that a tuktuk request names in its body. Undefined when the body does not parse.
+ */
+function parseTask(body: {
+  task_queue: string;
+  task: string;
+  task_queued_at: number;
+}): { taskQueue: PublicKey; task: PublicKey; taskQueuedAt: BN } | undefined {
+  try {
+    return {
+      taskQueue: new PublicKey(body.task_queue),
+      task: new PublicKey(body.task),
+      taskQueuedAt: new BN(body.task_queued_at),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+/** The public key that a path param names. Undefined when it names none. */
+const parsePublicKey = (value: string): PublicKey | undefined => {
+  try {
+    return new PublicKey(value);
+  } catch {
+    return undefined;
+  }
+};
 
 export class OracleServer {
   app: FastifyInstance;
@@ -94,7 +205,21 @@ export class OracleServer {
     private oracle: Keypair,
     public db: Database,
     readonly lazyDistributor: PublicKey,
-    readonly dao: PublicKey = DAO
+    readonly dao: PublicKey = DAO,
+    readonly getAssetFn: (
+      url: string,
+      asset: PublicKey
+    ) => Promise<Asset | undefined> = getAsset,
+    // The oracle signs tuktuk claims only for tasks on these task queues.
+    readonly taskQueues: PublicKey[] = allowedTaskQueues(
+      process.env.ORACLE_TASK_QUEUES
+    ),
+    // The URL of a tuktuk task must have one of these origins. When neither this nor
+    // ORACLE_URL_ORIGINS gives any, start() takes the origin of this oracle's URL on the
+    // lazy distributor.
+    private urlOrigins: string[] | undefined = allowedUrlOrigins(
+      process.env.ORACLE_URL_ORIGINS
+    )
   ) {
     const server: FastifyInstance = Fastify({
       logger: true,
@@ -125,7 +250,41 @@ export class OracleServer {
     this.addRoutes();
   }
 
+  /**
+   * The origins a tuktuk task URL must have. Without a configured list, this is the origin of
+   * the URL that the lazy distributor stores for this oracle, at ORACLE_INDEX (default 0).
+   * Throws when that entry names another oracle key or its URL is not http or https.
+   */
+  public async resolveUrlOrigins(): Promise<string[]> {
+    if (this.urlOrigins) return this.urlOrigins;
+    const oracleIndex = process.env.ORACLE_INDEX
+      ? parseInt(process.env.ORACLE_INDEX)
+      : 0;
+    const ld = await this.ldProgram.account.lazyDistributorV0.fetch(
+      this.lazyDistributor
+    );
+    const entry = ld.oracles[oracleIndex];
+    if (!entry || !entry.oracle.equals(this.oracle.publicKey)) {
+      throw new Error(
+        `Lazy distributor ${this.lazyDistributor.toBase58()} has no oracle ${this.oracle.publicKey.toBase58()} at index ${oracleIndex}. Set ORACLE_INDEX or ORACLE_URL_ORIGINS.`
+      );
+    }
+    const origins = allowedUrlOrigins(
+      entry.url,
+      `Lazy distributor oracle ${oracleIndex} URL`
+    );
+    if (!origins) {
+      throw new Error(
+        `Lazy distributor ${this.lazyDistributor.toBase58()} has no URL for oracle index ${oracleIndex}. Set ORACLE_URL_ORIGINS.`
+      );
+    }
+    this.urlOrigins = origins;
+    return origins;
+  }
+
   public async start() {
+    const origins = await this.resolveUrlOrigins();
+    console.log(`Signing tuktuk tasks with URL origins ${origins.join(", ")}`);
     this.server = await this.app.listen({
       port: this.port,
       host: "0.0.0.0",
@@ -191,9 +350,8 @@ export class OracleServer {
         _req: FastifyRequest<{ Body: { entityKeys: string[] } }>,
         res: FastifyReply
       ) => {
-        res.send({
-          willPay: process.env.WILL_PAY_RECIPIENT === "true",
-        });
+        // The oracle never pays for a recipient. Clients still read this route.
+        res.send({ willPay: false });
       }
     );
     this.app.get<{
@@ -387,8 +545,6 @@ export class OracleServer {
       initCompressionRecipientTx.accounts.findIndex(
         (x) => x.name === "lazyDistributor"
       )!;
-    const payerIdxInitCompressionRecipient =
-      initCompressionRecipientTx.accounts.findIndex((x) => x.name === "payer")!;
     const mintIdx = initRecipientTx.accounts.findIndex(
       (x) => x.name === "mint"
     )!;
@@ -445,6 +601,26 @@ export class OracleServer {
 
       console.log(decoded.name);
 
+      // The oracle signs the whole transaction, so refuse it in any slot where it would
+      // pay or sign for someone else's account.
+      const idl = programId.equals(LD_PID)
+        ? this.ldProgram.idl
+        : this.roProgram.idl;
+      const idlIx = idl.instructions.find((x) => x.name === decoded!.name)!;
+      const slotNames = flatAccountNames(idlIx.accounts as IdlAccountItem[]);
+      const allowedSlots = oracleSlotsAllowed(decoded.name);
+      const oracleInWrongSlot = ix.accountKeyIndexes.some(
+        (keyIdx, position) =>
+          allAccs[keyIdx].equals(this.oracle.publicKey) &&
+          !allowedSlots.includes(slotNames[position])
+      );
+      if (oracleInWrongSlot) {
+        return {
+          success: false,
+          message: "Cannot set this oracle as a payer or account",
+        };
+      }
+
       if (
         decoded.name === "setCurrentRewardsV0" ||
         decoded.name === "setCurrentRewardsWrapperV0" ||
@@ -478,21 +654,6 @@ export class OracleServer {
           ].toBase58();
         const merkleTree =
           allAccs[ix.accountKeyIndexes[merkleTreeIdxInitCompressionRecipient]];
-        const payer =
-          allAccs[
-            ix.accountKeyIndexes[payerIdxInitCompressionRecipient]
-          ].toBase58();
-
-        if (
-          process.env.WILL_PAY_RECIPIENT !== "true" &&
-          payer === this.oracle.publicKey.toBase58()
-        ) {
-          return {
-            success: false,
-            message: "Cannot set this oracle as the payer",
-          };
-        }
-
         const index = (decoded.data as any).args.index;
         recipientToLazyDistToMint[recipient][lazyDist] = await getLeafAssetId(
           merkleTree,
@@ -601,9 +762,8 @@ export class OracleServer {
       }
       let keySerialization: any = { b58: {} };
       if (keyToAssetK) {
-        const keyToAsset = await this.hemProgram.account.keyToAssetV0.fetch(
-          keyToAssetK
-        );
+        const keyToAsset =
+          await this.hemProgram.account.keyToAssetV0.fetch(keyToAssetK);
         keySerialization = keyToAsset.keySerialization;
       }
 
@@ -650,14 +810,31 @@ export class OracleServer {
     reply: FastifyReply
   ) {
     try {
-      const keyToAssetKeys = request.body.keyToAssetKeys;
+      const keyToAssetKeys = request.body.keyToAssetKeys.map(
+        (key) => new PublicKey(key)
+      );
       const keyToAssets =
         await this.hemProgram.account.keyToAssetV0.fetchMultiple(
-          keyToAssetKeys.map((key) => new PublicKey(key))
+          keyToAssetKeys
         );
       if (keyToAssets.some((keyToAsset) => !keyToAsset)) {
         reply.status(404).send({
           message: "Key to asset not found",
+        });
+        return;
+      }
+      // A key to asset under another DAO can name the same entity key. Sign only for the key to
+      // asset at this DAO's address for that entity key.
+      if (
+        keyToAssets.some(
+          (keyToAsset, index) =>
+            !keyToAssetKey(this.dao, keyToAsset!.entityKey)[0].equals(
+              keyToAssetKeys[index]
+            )
+        )
+      ) {
+        reply.status(400).send({
+          message: "Key to asset is not from this DAO",
         });
         return;
       }
@@ -702,6 +879,45 @@ export class OracleServer {
     }
   }
 
+  /**
+   * Returns the on-chain task when this request comes from it. Otherwise it replies with the
+   * reason and returns undefined.
+   */
+  private async verifyTask(
+    reply: FastifyReply,
+    task: PublicKey,
+    taskQueue: PublicKey,
+    taskQueuedAt: BN,
+    expectedPathAndQuery: string
+  ) {
+    const check = await verifyRemoteTask(this.tuktukProgram, {
+      task,
+      taskQueue,
+      taskQueuedAt,
+      allowedQueues: this.taskQueues,
+      expectedSigner: this.oracle.publicKey,
+      expectedPathAndQuery,
+      // An empty list refuses every task, so a server that has not started signs none.
+      allowedOrigins: this.urlOrigins ?? [],
+    });
+    if (!check.ok) {
+      // A 503 asks the crank turner to retry a task that is not on chain yet. It is normal.
+      if (check.status !== 503) {
+        console.warn("Refused tuktuk task", {
+          status: check.status,
+          reason: check.reason,
+          task: task.toBase58(),
+          path: reply.request.url,
+        });
+      }
+      reply.status(check.status).send({
+        message: check.reason,
+      });
+      return;
+    }
+    return check.task;
+  }
+
   private async tuktukAssetHandler(
     request: FastifyRequest<{
       Params: { assetId: string };
@@ -709,14 +925,34 @@ export class OracleServer {
     }>,
     reply: FastifyReply
   ) {
-    const taskQueue = new PublicKey(request.body.task_queue);
-    const task = new PublicKey(request.body.task);
-    const taskQueuedAt = new BN(request.body.task_queued_at);
+    const assetId = parsePublicKey(request.params.assetId);
+    if (!assetId) {
+      reply.status(400).send({
+        message: "Invalid assetId",
+      });
+      return;
+    }
+    const parsedTask = parseTask(request.body);
+    if (!parsedTask) {
+      reply.status(400).send({
+        message: "Invalid task",
+      });
+      return;
+    }
+    const { taskQueue, task, taskQueuedAt } = parsedTask;
     try {
-      const asset = await getAsset(
+      const verified = await this.verifyTask(
+        reply,
+        task,
+        taskQueue,
+        taskQueuedAt,
+        `/v1/tuktuk/asset/${assetId.toBase58()}`
+      );
+      if (!verified) return;
+      const asset = await this.getAssetFn(
         process.env.ASSET_API_URL ||
           this.ldProgram.provider.connection.rpcEndpoint,
-        new PublicKey(request.params.assetId)
+        assetId
       );
       if (!asset) {
         reply.status(404).send({
@@ -724,15 +960,40 @@ export class OracleServer {
         });
         return;
       }
-      const keyToAssetK = await keyToAssetForAsset(asset, this.dao);
-      let keyToAsset = await KeyToAsset.findOne({
-        where: {
-          address: keyToAssetK.toBase58(),
-        },
-      });
+      // An asset can name a key to asset as an unverified creator or in its
+      // metadata uri. Sign only for an asset from the entity manager that its
+      // key to asset names as its own asset.
+      const [entityCreator] = asset.creators;
+      if (
+        !entityCreator?.verified ||
+        !entityCreator.address.equals(entityCreatorKey(this.dao)[0])
+      ) {
+        reply.status(400).send({
+          message: "Asset is not from this DAO's entity creator",
+        });
+        return;
+      }
+      // Many hotspot assets have no key to asset creator. Their metadata uri
+      // names the entity key. Some have an unverified one.
+      const keyToAssetK = keyToAssetForAsset(asset, this.dao);
+      const keyToAsset = await this.db.getKeyToAsset(keyToAssetK, this.dao);
       if (!keyToAsset) {
         reply.status(404).send({
           message: "Key to asset not found",
+        });
+        return;
+      }
+      if (
+        !keyToAssetKey(this.dao, keyToAsset.entityKey)[0].equals(keyToAssetK)
+      ) {
+        reply.status(400).send({
+          message: "Key to asset is not from this DAO",
+        });
+        return;
+      }
+      if (keyToAsset.asset !== request.params.assetId) {
+        reply.status(400).send({
+          message: "Asset is not the asset of its key to asset",
         });
         return;
       }
@@ -741,7 +1002,7 @@ export class OracleServer {
         reply,
         asset,
         keyToAsset,
-        taskQueue,
+        verified.taskQueue,
         task,
         taskQueuedAt
       );
@@ -756,11 +1017,12 @@ export class OracleServer {
   private async handleKta(
     reply: FastifyReply,
     asset: Asset,
-    keyToAsset: KeyToAsset,
+    keyToAsset: KeyToAssetRecord,
     taskQueue: PublicKey,
     task: PublicKey,
     taskQueuedAt: BN
   ) {
+    // `asset` must be the key to asset's own asset. Its owner's claim payer pays for the claim.
     const [wallet, bump] = customSignerKey(taskQueue, [
       Buffer.from("claim_payer"),
       asset!.ownership.owner.toBuffer(),
@@ -771,31 +1033,34 @@ export class OracleServer {
       this.lazyDistributor,
       new PublicKey(keyToAsset.asset!)
     )[0];
-    let recipientAcc = await this.ldProgram.account.recipientV0.fetchNullable(
-      recipient
-    );
+    let recipientAcc =
+      await this.ldProgram.account.recipientV0.fetchNullable(recipient);
     const balance =
       (await this.ldProgram.provider.connection.getAccountInfo(wallet))
         ?.lamports || 0;
 
-    const ata = getAssociatedTokenAddressSync(
-      HNT_MINT,
-      !recipientAcc || recipientAcc.destination.equals(PublicKey.default)
-        ? asset!.ownership.owner
-        : recipientAcc?.destination,
-      true
+    const owner = asset!.ownership.owner;
+    const destination =
+      recipientAcc && !recipientAcc.destination.equals(PublicKey.default)
+        ? recipientAcc.destination
+        : undefined;
+    // The wallet pays to create a rewards account only for the owner, never
+    // for a destination the owner set to another account.
+    const foreignDestination = !!destination && !destination.equals(owner);
+    const ata = getAssociatedTokenAddressSync(DNT, destination ?? owner, true);
+    const ataExists = tokenAccountExists(
+      await this.ldProgram.provider.connection.getAccountInfo(ata)
     );
-    const ataExists =
-      !!(await this.ldProgram.provider.connection.getAccountInfo(ata));
+    const ownerAtaMissing = !ataExists && !foreignDestination;
     const [walletMinRent, recipientRent, ataRent] = await Promise.all([
       this.minRent(0),
       recipientAcc
         ? 0
         : this.getOracleCount().then((n) => this.minRent(recipientSpace(n))),
-      ataExists ? 0 : this.minRent(ACCOUNT_SIZE),
+      ownerAtaMissing ? this.minRent(ACCOUNT_SIZE) : 0,
     ]);
     const neededBalance =
-      (!ataExists || !recipientAcc ? walletMinRent : 0) +
+      (ownerAtaMissing || !recipientAcc ? walletMinRent : 0) +
       recipientRent +
       ataRent;
 
@@ -814,13 +1079,13 @@ export class OracleServer {
           wallet,
         ])
       );
+    } else if (foreignDestination && !ataExists) {
+      instructions.push(
+        createMemoInstruction(DESTINATION_ACCOUNT_MISSING_MEMO, [wallet])
+      );
     } else {
       let distributeIx;
-      if (
-        recipientAcc?.destination &&
-        !recipientAcc?.destination.equals(PublicKey.default)
-      ) {
-        const destination = recipientAcc.destination;
+      if (destination) {
         distributeIx = await this.ldProgram.methods
           .distributeCustomDestinationV0()
           .accountsPartial({
@@ -873,7 +1138,13 @@ export class OracleServer {
           .instruction();
       }
 
-      const entityKey = keyToAsset.encodedEntityKey!;
+      const entityKey = keyToAsset.encodedEntityKey;
+      if (!entityKey) {
+        reply.status(404).send({
+          message: "Entity key not found",
+        });
+        return;
+      }
 
       if (!recipientAcc) {
         if (asset?.compression.compressed) {
@@ -921,7 +1192,9 @@ export class OracleServer {
             keyToAsset: new PublicKey(keyToAsset.address!),
           })
           // The lazy distributor binds the oracle signature to the running tuktuk task.
-          .remainingAccounts([{ pubkey: task, isSigner: false, isWritable: false }])
+          .remainingAccounts([
+            { pubkey: task, isSigner: false, isWritable: false },
+          ])
           .instruction()
       );
 
@@ -971,22 +1244,38 @@ export class OracleServer {
     }>,
     reply: FastifyReply
   ) {
-    const taskQueue = new PublicKey(request.body.task_queue);
-    const task = new PublicKey(request.body.task);
-    const taskQueuedAt = new BN(request.body.task_queued_at);
-    try {
-      let keyToAsset = await KeyToAsset.findOne({
-        where: {
-          address: request.params.keyToAssetKey,
-        },
+    const keyToAssetK = parsePublicKey(request.params.keyToAssetKey);
+    if (!keyToAssetK) {
+      reply.status(400).send({
+        message: "Invalid keyToAssetKey",
       });
+      return;
+    }
+    const parsedTask = parseTask(request.body);
+    if (!parsedTask) {
+      reply.status(400).send({
+        message: "Invalid task",
+      });
+      return;
+    }
+    const { taskQueue, task, taskQueuedAt } = parsedTask;
+    try {
+      const verified = await this.verifyTask(
+        reply,
+        task,
+        taskQueue,
+        taskQueuedAt,
+        `/v1/tuktuk/kta/${keyToAssetK.toBase58()}`
+      );
+      if (!verified) return;
+      const keyToAsset = await this.db.getKeyToAsset(keyToAssetK, this.dao);
       if (!keyToAsset) {
         reply.status(404).send({
           message: "Key to asset not found",
         });
         return;
       }
-      const asset = await getAsset(
+      const asset = await this.getAssetFn(
         process.env.ASSET_API_URL ||
           this.ldProgram.provider.connection.rpcEndpoint,
         new PublicKey(keyToAsset.asset!)
@@ -1001,7 +1290,7 @@ export class OracleServer {
         reply,
         asset,
         keyToAsset,
-        taskQueue,
+        verified.taskQueue,
         task,
         taskQueuedAt
       );
@@ -1011,6 +1300,36 @@ export class OracleServer {
         message: "Request failed",
       });
     }
+  }
+
+  /**
+   * True when the rewards of this entity go to a destination that is not its owner and that has
+   * no rewards account. A claim for such an entity signs only a memo.
+   */
+  private async destinationAccountMissing(
+    keyToAssetK: PublicKey
+  ): Promise<boolean> {
+    const keyToAsset = await this.db.getKeyToAsset(keyToAssetK, this.dao);
+    if (!keyToAsset) return false;
+    const assetId = new PublicKey(keyToAsset.asset!);
+    const recipientAcc = await this.ldProgram.account.recipientV0.fetchNullable(
+      recipientKey(this.lazyDistributor, assetId)[0]
+    );
+    if (!recipientAcc || recipientAcc.destination.equals(PublicKey.default)) {
+      return false;
+    }
+    const { connection } = this.ldProgram.provider;
+    const ata = getAssociatedTokenAddressSync(
+      DNT,
+      recipientAcc.destination,
+      true
+    );
+    if (tokenAccountExists(await connection.getAccountInfo(ata))) return false;
+    const asset = await this.getAssetFn(
+      process.env.ASSET_API_URL || connection.rpcEndpoint,
+      assetId
+    );
+    return !!asset && !recipientAcc.destination.equals(asset.ownership.owner);
   }
 
   private async handleTuktukWalletOrDestination(
@@ -1036,20 +1355,31 @@ export class OracleServer {
     const bumpBuffer = Buffer.alloc(1);
     bumpBuffer.writeUint8(bump);
 
-    const taskQueueAcc = await this.tuktukProgram.account.taskQueueV0.fetch(
-      taskQueue
-    );
+    const taskQueueAcc =
+      await this.tuktukProgram.account.taskQueueV0.fetch(taskQueue);
     const balance =
       (
         await this.ldProgram.provider.connection.getAccountInfo(
           customSignerWallet
         )
       )?.lamports || 0;
-    const fees = taskQueueAcc.minCrankReward.toNumber() * (entities.length + 1);
+    // An entity that gets only a memo gets no task of its own, so it costs no crank fee.
+    const memoOnly = await Promise.all(
+      entities.map((entity) =>
+        this.destinationAccountMissing(entity.keyToAsset)
+      )
+    );
+    const payingEntities = entities.filter((_, i) => !memoOnly[i]);
+    const fees =
+      taskQueueAcc.minCrankReward.toNumber() * (payingEntities.length + 1);
     const walletMinRent = await this.minRent(0);
     const neededBalance = walletMinRent + fees;
     const instructions: TransactionInstruction[] = [];
-    if (balance < neededBalance) {
+    if (entities.length === 0) {
+      instructions.push(
+        createMemoInstruction("Finished claiming rewards", [customSignerWallet])
+      );
+    } else if (balance < neededBalance) {
       instructions.push(
         createMemoInstruction(
           "Finished claiming rewards due to insufficient balance",
@@ -1064,7 +1394,7 @@ export class OracleServer {
           lamports: fees,
         })
       );
-      for (const entity of entities) {
+      for (const entity of payingEntities) {
         instructions.push(
           // @ts-ignore (we can remove this after a package publish)
           await this.hplCronsProgram.methods
@@ -1076,25 +1406,24 @@ export class OracleServer {
             .instruction()
         );
       }
-
-      if (entities.length > 0) {
+      if (payingEntities.length < entities.length) {
         instructions.push(
-          await this.hplCronsProgram.methods
-            .requeueWalletClaimV0({
-              batchNumber: nextBatchNumber,
-            })
-            .accounts({
-              wallet: new PublicKey(wallet),
-            })
-            .instruction()
-        );
-      } else {
-        instructions.push(
-          createMemoInstruction("Finished claiming rewards", [
+          createMemoInstruction(DESTINATION_ACCOUNT_MISSING_MEMO, [
             customSignerWallet,
           ])
         );
       }
+
+      instructions.push(
+        await this.hplCronsProgram.methods
+          .requeueWalletClaimV0({
+            batchNumber: nextBatchNumber,
+          })
+          .accounts({
+            wallet: new PublicKey(wallet),
+          })
+          .instruction()
+      );
     }
 
     const { transaction, remainingAccounts } = await compileTransaction(
@@ -1141,21 +1470,48 @@ export class OracleServer {
     reply: FastifyReply
   ) {
     const wallet = request.params.wallet;
-    const batchNumber = request.query.batchNumber;
-    const taskQueue = new PublicKey(request.body.task_queue);
-    const task = new PublicKey(request.body.task);
-    const taskQueuedAt = new BN(request.body.task_queued_at);
+    if (!parsePublicKey(wallet)) {
+      reply.status(400).send({
+        message: "Invalid wallet",
+      });
+      return;
+    }
+    const batch = parseBatch(request.query.batchNumber);
+    if (!batch) {
+      reply.status(400).send({
+        message: "Invalid batchNumber",
+      });
+      return;
+    }
+    const parsedTask = parseTask(request.body);
+    if (!parsedTask) {
+      reply.status(400).send({
+        message: "Invalid task",
+      });
+      return;
+    }
+    const { taskQueue, task, taskQueuedAt } = parsedTask;
     try {
+      const verified = await this.verifyTask(
+        reply,
+        task,
+        taskQueue,
+        taskQueuedAt,
+        `/v1/tuktuk/wallet/${wallet}${batch.query}`
+      );
+      if (!verified) return;
       const { entities, nextBatchNumber } = await this.db.getRewardableEntities(
         new PublicKey(wallet),
         MAX_CLAIMS_PER_TX,
-        Number(batchNumber || 0)
+        batch.number,
+        // Only the first batch starts a claim job.
+        batch.number === 0
       );
       const resp = await this.handleTuktukWalletOrDestination(
         wallet,
         entities,
         nextBatchNumber,
-        taskQueue,
+        verified.taskQueue,
         task,
         taskQueuedAt
       );
@@ -1177,22 +1533,49 @@ export class OracleServer {
     reply: FastifyReply
   ) {
     const wallet = request.params.wallet;
-    const batchNumber = request.query.batchNumber;
-    const taskQueue = new PublicKey(request.body.task_queue);
-    const task = new PublicKey(request.body.task);
-    const taskQueuedAt = new BN(request.body.task_queued_at);
+    if (!parsePublicKey(wallet)) {
+      reply.status(400).send({
+        message: "Invalid wallet",
+      });
+      return;
+    }
+    const batch = parseBatch(request.query.batchNumber);
+    if (!batch) {
+      reply.status(400).send({
+        message: "Invalid batchNumber",
+      });
+      return;
+    }
+    const parsedTask = parseTask(request.body);
+    if (!parsedTask) {
+      reply.status(400).send({
+        message: "Invalid task",
+      });
+      return;
+    }
+    const { taskQueue, task, taskQueuedAt } = parsedTask;
     try {
+      const verified = await this.verifyTask(
+        reply,
+        task,
+        taskQueue,
+        taskQueuedAt,
+        `/v1/tuktuk/destination/${wallet}${batch.query}`
+      );
+      if (!verified) return;
       const { entities, nextBatchNumber } =
         await this.db.getRewardableEntitiesByDestination(
           new PublicKey(wallet),
           MAX_CLAIMS_PER_TX,
-          Number(batchNumber || 0)
+          batch.number,
+          // Only the first batch starts a claim job.
+          batch.number === 0
         );
       const resp = await this.handleTuktukWalletOrDestination(
         wallet,
         entities,
         nextBatchNumber,
-        taskQueue,
+        verified.taskQueue,
         task,
         taskQueuedAt
       );
