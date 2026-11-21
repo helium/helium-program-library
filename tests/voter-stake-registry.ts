@@ -36,6 +36,7 @@ import {
   PROGRAM_ID,
   init,
   positionKey,
+  voteMarkerKey,
 } from "../packages/voter-stake-registry-sdk/src";
 import { expectBnAccuracy } from "./utils/expectBnAccuracy";
 import { ensureVSRIdl } from "./utils/fixtures";
@@ -997,6 +998,274 @@ describe("voter-stake-registry", () => {
         ).to.eventually.be.rejectedWith(
           "AnchorError caused by account: source_position. Error Code: ActiveVotesExist. Error Number: 6055. Error Message: Cannot change a position while active votes exist."
         );
+      });
+
+      it("lets the realm authority repair the active vote count of a position", async () => {
+        await program.methods
+          .repairNumActiveVotesV0({ numActiveVotes: 0, expectedNumActiveVotes: 1 })
+          .accounts({ position })
+          .rpc({ skipPreflight: true });
+
+        const positionAcc = await program.account.positionV0.fetch(position);
+        expect(positionAcc.numActiveVotes).to.equal(0);
+      });
+
+      it("does not repair the active vote count when it changed since the repair was prepared", async () => {
+        // This refusal is what the test reads, so it runs preflight. See "should not allow me
+        // to vote twice".
+        await expect(
+          program.methods
+            .repairNumActiveVotesV0({ numActiveVotes: 0, expectedNumActiveVotes: 2 })
+            .accounts({ position })
+            .rpc()
+        ).to.eventually.be.rejectedWith(
+          /Error Code: NumActiveVotesChanged\. Error Number: 6063\./
+        );
+
+        const positionAcc = await program.account.positionV0.fetch(position);
+        expect(positionAcc.numActiveVotes).to.equal(1);
+      });
+
+      it("does not let a repair raise the active vote count of a position", async () => {
+        // This refusal is what the test reads, so it runs preflight. See "should not allow me
+        // to vote twice".
+        await expect(
+          program.methods
+            .repairNumActiveVotesV0({ numActiveVotes: 2, expectedNumActiveVotes: 1 })
+            .accounts({ position })
+            .rpc()
+        ).to.eventually.be.rejectedWith(
+          /Error Code: NumActiveVotesRaised\. Error Number: 6064\./
+        );
+
+        const positionAcc = await program.account.positionV0.fetch(position);
+        expect(positionAcc.numActiveVotes).to.equal(1);
+      });
+
+      it("does not repair the active vote count of a position in another registrar", async () => {
+        // A second registrar under the same realm authority.
+        const {
+          instruction: createOtherRegistrar,
+          pubkeys: { registrar: otherRegistrar },
+        } = await program.methods
+          .initializeRegistrarV0({
+            positionUpdateAuthority: null,
+          })
+          .accountsPartial({
+            realm,
+            realmGoverningTokenMint: await createMint(provider, 8, me, me),
+            proxyConfig,
+          })
+          .prepare();
+        await sendInstructions(provider, [
+          createOtherRegistrar,
+          SystemProgram.transfer({
+            fromPubkey: me,
+            toPubkey: otherRegistrar!,
+            lamports: LAMPORTS_PER_SOL,
+          }),
+        ]);
+
+        // This refusal is what the test reads, so it runs preflight. See "should not allow me
+        // to vote twice".
+        await expect(
+          program.methods
+            .repairNumActiveVotesV0({ numActiveVotes: 0, expectedNumActiveVotes: 1 })
+            .accountsPartial({ position, registrar: otherRegistrar })
+            .rpc()
+        ).to.eventually.be.rejectedWith(
+          /Error Code: ConstraintHasOne\. Error Number: 2001\./
+        );
+
+        const positionAcc = await program.account.positionV0.fetch(position);
+        expect(positionAcc.numActiveVotes).to.equal(1);
+      });
+
+      it("does not let another signer repair the active vote count of a position", async () => {
+        const other = Keypair.generate();
+        // This refusal is what the test reads, so it runs preflight. See "should not allow me
+        // to vote twice".
+        await expect(
+          program.methods
+            .repairNumActiveVotesV0({ numActiveVotes: 0, expectedNumActiveVotes: 1 })
+            // Anchor resolves the realm authority from the registrar, so the test passes it.
+            .accountsPartial({ position, realmAuthority: other.publicKey })
+            .signers([other])
+            .rpc()
+        ).to.eventually.be.rejectedWith(
+          /Error Code: ConstraintHasOne\. Error Number: 2001\./
+        );
+
+        const positionAcc = await program.account.positionV0.fetch(position);
+        expect(positionAcc.numActiveVotes).to.equal(1);
+      });
+
+      describe("after the proposal ends", () => {
+        let marker: PublicKey;
+
+        beforeEach(async () => {
+          marker = voteMarkerKey(mint, proposal!)[0];
+          await proposalProgram.methods
+            .updateStateV0({ newState: { cancelled: {} } })
+            .accountsPartial({ proposal, proposalConfig })
+            .rpc({ skipPreflight: true });
+        });
+
+        it("relinquishes an expired vote on the marker's position", async () => {
+          await program.methods
+            .relinquishExpiredVoteV0()
+            .accounts({ marker, position, proposal: proposal!, rentRefund: me })
+            .rpc({ skipPreflight: true });
+
+          expect(await program.account.voteMarkerV0.fetchNullable(marker)).to.be
+            .null;
+          const positionAcc = await program.account.positionV0.fetch(position);
+          expect(positionAcc.numActiveVotes).to.equal(0);
+        });
+
+        it("relinquishes an expired vote after the position closes", async () => {
+          // A position with an active vote does not close, so the realm authority clears the
+          // count first.
+          await program.methods
+            .repairNumActiveVotesV0({ numActiveVotes: 0, expectedNumActiveVotes: 1 })
+            .accounts({ position })
+            .rpc({ skipPreflight: true });
+          await program.methods
+            .setTimeOffsetV0(new anchor.BN(201 * SECS_PER_DAY))
+            .accountsPartial({ registrar })
+            .rpc({ skipPreflight: true });
+          await program.methods
+            .withdrawV0({ amount: toBN(10000, 8) })
+            .accountsPartial({ position, depositMint: hntMint })
+            .rpc({ skipPreflight: true });
+          await program.methods
+            .closePositionV0()
+            .accountsPartial({ position })
+            .rpc({ skipPreflight: true });
+          expect(await program.account.positionV0.fetchNullable(position)).to.be
+            .null;
+
+          await program.methods
+            .relinquishExpiredVoteV0()
+            .accounts({ marker, position, proposal: proposal!, rentRefund: me })
+            .rpc({ skipPreflight: true });
+
+          expect(await program.account.voteMarkerV0.fetchNullable(marker)).to.be
+            .null;
+        });
+
+        it("lets me withdraw after an expired vote is relinquished", async () => {
+          await program.methods
+            .setTimeOffsetV0(new anchor.BN(201 * SECS_PER_DAY))
+            .accountsPartial({ registrar })
+            .rpc({ skipPreflight: true });
+          // The lockup is over, so only the expired vote holds the tokens. This refusal is
+          // what the test reads, so it runs preflight. See "should not allow me to vote twice".
+          await expect(
+            program.methods
+              .withdrawV0({ amount: toBN(10000, 8) })
+              .accountsPartial({ position, depositMint: hntMint })
+              .rpc()
+          ).to.eventually.be.rejectedWith(
+            /caused by account: position\. Error Code: ConstraintRaw\. Error Number: 2003\./
+          );
+
+          await program.methods
+            .relinquishExpiredVoteV0()
+            .accounts({ marker, position, proposal: proposal!, rentRefund: me })
+            .rpc({ skipPreflight: true });
+          await program.methods
+            .withdrawV0({ amount: toBN(10000, 8) })
+            .accountsPartial({ position, depositMint: hntMint })
+            .rpc({ skipPreflight: true });
+
+          const positionAcc = await program.account.positionV0.fetch(position);
+          expect(positionAcc.amountDepositedNative.toNumber()).to.equal(0);
+        });
+
+        // These refusals are what the tests read, so they run preflight. See "should not allow
+        // me to vote twice".
+        it("does not relinquish an expired vote on a position whose count is already 0", async () => {
+          await program.methods
+            .repairNumActiveVotesV0({ numActiveVotes: 0, expectedNumActiveVotes: 1 })
+            .accounts({ position })
+            .rpc({ skipPreflight: true });
+
+          await expect(
+            program.methods
+              .relinquishExpiredVoteV0()
+              .accounts({ marker, position, proposal: proposal!, rentRefund: me })
+              .rpc()
+          ).to.eventually.be.rejectedWith(
+            /Error Code: ArithmeticError\. Error Number: 6062\./
+          );
+
+          expect(await program.account.voteMarkerV0.fetchNullable(marker)).to
+            .not.be.null;
+        });
+
+        it("does not relinquish an expired vote without the marker's position", async () => {
+          await expect(
+            program.methods
+              .relinquishExpiredVoteV0()
+              .accounts({
+                marker,
+                position: Keypair.generate().publicKey,
+                proposal: proposal!,
+                rentRefund: me,
+              })
+              .rpc()
+          ).to.eventually.be.rejectedWith(
+            /Error Code: InvalidPosition\. Error Number: 6061\./
+          );
+
+          expect(await program.account.voteMarkerV0.fetchNullable(marker)).to
+            .not.be.null;
+          const positionAcc = await program.account.positionV0.fetch(position);
+          expect(positionAcc.numActiveVotes).to.equal(1);
+        });
+
+        it("does not relinquish an expired vote on another position", async () => {
+          const { position: otherPosition } = await createAndDeposit(10, 200);
+          await expect(
+            program.methods
+              .relinquishExpiredVoteV0()
+              .accounts({
+                marker,
+                position: otherPosition,
+                proposal: proposal!,
+                rentRefund: me,
+              })
+              .rpc()
+          ).to.eventually.be.rejectedWith(
+            /Error Code: InvalidPosition\. Error Number: 6061\./
+          );
+
+          expect(await program.account.voteMarkerV0.fetchNullable(marker)).to
+            .not.be.null;
+        });
+
+        it("does not relinquish an expired vote on an account that another program owns", async () => {
+          await expect(
+            program.methods
+              .relinquishExpiredVoteV0()
+              .accounts({
+                marker,
+                // The token program owns the mint, and the mint holds data.
+                position: mint,
+                proposal: proposal!,
+                rentRefund: me,
+              })
+              .rpc()
+          ).to.eventually.be.rejectedWith(
+            /Error Code: InvalidPosition\. Error Number: 6061\./
+          );
+
+          expect(await program.account.voteMarkerV0.fetchNullable(marker)).to
+            .not.be.null;
+          const positionAcc = await program.account.positionV0.fetch(position);
+          expect(positionAcc.numActiveVotes).to.equal(1);
+        });
       });
     });
   });

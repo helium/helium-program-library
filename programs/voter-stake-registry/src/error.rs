@@ -163,4 +163,12 @@ pub enum VsrError {
   NoVoteForThisChoice,
   #[msg("No changes to count")]
   NoChangesToCount,
+  #[msg("Position is not the position of the vote marker")]
+  InvalidPosition,
+  #[msg("Error in arithmetic")]
+  ArithmeticError,
+  #[msg("Position active vote count changed since the repair was prepared")]
+  NumActiveVotesChanged,
+  #[msg("A repair can only lower the active vote count of a position")]
+  NumActiveVotesRaised,
 }

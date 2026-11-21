@@ -290,6 +290,8 @@ export const INSTRUCTION_CU_TABLE: Record<string, number> = {
   // voter_stake_registry.relinquish_vote_v1 (n=16, med=68798, max=75401);
   // mainnet costs ~2x the localnet sample it replaced
   "hvsrNC3NKbcryqDs2DocYHZ9yPKEVzdSjQG6RVtK1s8:8ec941e27088f866": 75401,
+  // voter_stake_registry.repair_num_active_votes_v0 (n=3, med=3685, max=3685) [localnet]
+  "hvsrNC3NKbcryqDs2DocYHZ9yPKEVzdSjQG6RVtK1s8:9c6db2a524bcc4cb": 3685,
   // voter_stake_registry.reset_lockup_v0 (n=3, med=7545, max=8921)
   "hvsrNC3NKbcryqDs2DocYHZ9yPKEVzdSjQG6RVtK1s8:a3c456f96074ecc2": 8921,
   // voter_stake_registry.set_time_offset_v0 (n=29, med=2995, max=2995) [localnet]
@@ -395,8 +397,11 @@ export const INSTRUCTION_CU_TABLE: Record<string, number> = {
   "hcrLPFgFUY6sCUKzqLWxXx5bntDiDCrAZVcrXfx9AHu:a7cdabd11aa26a5c": 70141,
   // hpl_crons.queue_relinquish_expired_proxy_vote_marker_v0 (n=5, med=58129, max=61477)
   "hcrLPFgFUY6sCUKzqLWxXx5bntDiDCrAZVcrXfx9AHu:20974d436927fd12": 61477,
-  // voter_stake_registry.relinquish_expired_vote_v0 (n=1810, med=7073, max=10481)
-  "hvsrNC3NKbcryqDs2DocYHZ9yPKEVzdSjQG6RVtK1s8:cab85852f51468b2": 7925,
+  // voter_stake_registry.relinquish_expired_vote_v0 (n=1810, med=7073, max=10481).
+  // A closed position adds a find_program_address: about
+  // 4949 + 1500 x (256 - bump) CU (localnet: 31949 at bump 238). Sized so the
+  // FALLBACK_CU_MARGIN request covers that case.
+  "hvsrNC3NKbcryqDs2DocYHZ9yPKEVzdSjQG6RVtK1s8:cab85852f51468b2": 16000,
   // voter_stake_registry.relinquish_expired_proxy_vote_v0 (n=8, med=5131, max=5131)
   "hvsrNC3NKbcryqDs2DocYHZ9yPKEVzdSjQG6RVtK1s8:ab73be8a98feee94": 5131,
   // hpl_crons.requeue_proxy_vote_v0 (n=291, med=24057, max=24096)

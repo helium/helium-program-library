@@ -173,4 +173,11 @@ pub mod voter_stake_registry {
   pub fn transfer_position_v0(ctx: Context<TransferPositionV0>) -> Result<()> {
     instructions::transfer_position_v0::handler(ctx)
   }
+
+  pub fn repair_num_active_votes_v0(
+    ctx: Context<RepairNumActiveVotesV0>,
+    args: RepairNumActiveVotesArgsV0,
+  ) -> Result<()> {
+    instructions::repair_num_active_votes_v0::handler(ctx, args)
+  }
 }
