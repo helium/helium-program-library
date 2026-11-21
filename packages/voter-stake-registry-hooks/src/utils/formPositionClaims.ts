@@ -15,6 +15,7 @@ import {
 import { HNT_MINT, chunks, truthy } from "@helium/spl-utils";
 import {
   PROGRAM_ID as VSR_PROGRAM_ID,
+  init as initVsr,
   isClaimed,
 } from "@helium/voter-stake-registry-sdk";
 import {
@@ -22,17 +23,18 @@ import {
   TOKEN_PROGRAM_ID,
   getAssociatedTokenAddressSync,
 } from "@solana/spl-token";
+import { lastClaimableEpoch } from "./lastClaimableEpoch";
 import {
   AccountInfo,
   Connection,
   PublicKey,
-  SYSVAR_CLOCK_PUBKEY,
   SystemProgram,
   TransactionInstruction,
 } from "@solana/web3.js";
 import { fetchBackwardsCompatibleIdl } from "@helium/spl-utils";
 import { PositionWithMeta, SubDao } from "../sdk/types";
-import { createClaimWindow } from "./claimWindow";
+import { SkippedEpoch, createClaimWindow } from "./claimWindow";
+import { fetchRegistrarUnixNow } from "./registrarClock";
 
 const DAO = daoKey(HNT_MINT)[0];
 
@@ -40,11 +42,21 @@ export const formPositionClaims = async ({
   provider,
   positions,
   hsdProgramId = HSD_PROGRAM_ID,
+  onSkippedEpochs,
 }: {
   provider: AnchorProvider;
   positions: PositionWithMeta[];
   hsdProgramId: PublicKey;
+  // Receives the epochs of a position that these claims leave unclaimed.
+  onSkippedEpochs?: (
+    position: PositionWithMeta,
+    skipped: readonly SkippedEpoch[]
+  ) => void;
 }): Promise<TransactionInstruction[][]> => {
+  if (positions.length === 0) {
+    return [];
+  }
+
   const instructions: TransactionInstruction[][] = [];
   const hsdIdl = await fetchBackwardsCompatibleIdl(
     hsdProgramId,
@@ -52,18 +64,22 @@ export const formPositionClaims = async ({
   );
   const hsdProgram = await init(provider as any, hsdProgramId, hsdIdl);
   const connNoCache = new Connection(provider.connection.rpcEndpoint);
-  const clock = await connNoCache.getAccountInfo(SYSVAR_CLOCK_PUBKEY);
-  const unixNow = Number(clock?.data.readBigInt64LE(8 * 4));
-  const isInvalid = !unixNow || !positions.some((pos) => pos.hasRewards);
-
-  if (positions.length === 0) {
-    return [];
+  // claim_rewards_v1 judges epochs against each position's registrar clock.
+  const vsrProgram = await initVsr(provider as any, VSR_PROGRAM_ID);
+  const unixNowByRegistrar: Record<string, number> = {};
+  for (const registrar of new Set(
+    positions.map((pos) => pos.registrar.toBase58())
+  )) {
+    unixNowByRegistrar[registrar] = await fetchRegistrarUnixNow({
+      rpcEndpoint: provider.connection.rpcEndpoint,
+      vsrProgram,
+      registrar: new PublicKey(registrar),
+    });
   }
 
-  if (isInvalid || !hsdProgram) {
+  if (!hsdProgram) {
     throw new Error("Unable to form position claims, Invalid params");
   } else {
-    const currentEpoch = new BN(unixNow).div(new BN(EPOCH_LENGTH));
     const bucketedEpochsByPosition: Record<string, TransactionInstruction[][]> =
       {};
 
@@ -112,6 +128,8 @@ export const formPositionClaims = async ({
 
       const delegatedPosition = delegatedPositions[idx];
       const { lockup } = position;
+      const unixNow = unixNowByRegistrar[position.registrar.toBase58()];
+      const currentEpoch = new BN(unixNow).div(new BN(EPOCH_LENGTH));
       const lockupKind = Object.keys(lockup.kind)[0] as string;
       const isConstant = lockupKind === "constant";
       const isDecayed = !isConstant && lockup.endTs.lte(new BN(unixNow));
@@ -122,14 +140,14 @@ export const formPositionClaims = async ({
         const subDaoStr = subDao.toBase58();
         const subDaoAcc = subDaos[subDaoStr];
 
-        const { lastClaimedEpoch, claimedEpochsBitmap } =
+        const { lastClaimedEpoch, claimedEpochsBitmap, expirationTs } =
           delegatedPosition.account;
         const epoch = lastClaimedEpoch.add(new BN(1));
-        // claim_rewards_v1 fails EpochNotOver for the current epoch, so the
-        // last claimable epoch is the one before it.
-        const lastEpoch = isDecayed
-          ? BN.min(decayedEpoch, currentEpoch.sub(new BN(1)))
-          : currentEpoch.sub(new BN(1));
+        const lastEpoch = lastClaimableEpoch({
+          currentEpoch,
+          decayedEpoch: isDecayed ? decayedEpoch : null,
+          expirationTs,
+        });
         const epochsCount = lastEpoch.sub(epoch).add(new BN(1)).toNumber();
 
         const epochsToClaim = Array.from(
@@ -289,6 +307,7 @@ export const formPositionClaims = async ({
         }
         const { skipped: skippedEpochs, dropped: droppedEpochs } = claimWindow;
         if (skippedEpochs.length > 0) {
+          onSkippedEpochs?.(position, skippedEpochs);
           const skipped = skippedEpochs
             .map(({ epoch, reason }) => `${epoch} ${reason}`)
             .join(", ");

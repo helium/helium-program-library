@@ -48,8 +48,18 @@ import { useDelegatedPositions } from "./useDelegatedPositions";
 import { PREPAID_TX_FEES, usePositionsFees } from "./usePositionFees";
 import { useProxyConfig } from "./useProxyConfig";
 import { useRegistrar } from "./useRegistrar";
+import {
+  SkippedEpoch,
+  throwForSkippedEpoch,
+  toClaimToEpoch,
+} from "../utils/claimWindow";
 import { formPositionClaims } from "../utils/formPositionClaims";
 import { getDelegationExpiration } from "../utils/getDelegationExpiration";
+import {
+  cachedRegistrarUnixNow,
+  fetchRegistrarUnixNow,
+  selectExpiredDelegations,
+} from "../utils/registrarClock";
 
 const HNT_EPOCH = 20117;
 
@@ -168,42 +178,82 @@ export const useDelegatePositions = ({
           if (!proxyConfig) {
             throw new Error("No proxy config found");
           }
-          const now = new BN(Date.now() / 1000);
-          const expiredPositions = positions
-            .map((position, index) => {
+          const registrarUnixNow = cachedRegistrarUnixNow({
+            rpcEndpoint: provider.connection.rpcEndpoint,
+            vsrProgram,
+          });
+          const expiredPositions = await selectExpiredDelegations({
+            registrarUnixNow,
+            delegations: positions.map((position, index) => {
               const delegatedPositionAcc = delegatedPositions[index];
               return {
                 position,
                 delegatedPosition: delegatedPositionAcc,
                 index,
               };
-            })
-            .filter(({ delegatedPosition }) =>
-              delegatedPosition?.info?.expirationTs?.lt(now)
-            );
+            }),
+          });
           // Claim and close out expired positions.
           if (expiredPositions.length > 0) {
-            if (expiredPositions.some(({ position }) => position.hasRewards)) {
-              const claims = await formPositionClaims({
-                provider,
-                positions: expiredPositions.map(({ position }) => position),
-                hsdProgramId: programId,
+            // close_delegation_v0 fails while an epoch it requires cannot be claimed.
+            const skippedByPosition: {
+              skippedPosition: PositionWithMeta;
+              skipped: readonly SkippedEpoch[];
+            }[] = [];
+            const claims = await formPositionClaims({
+              provider,
+              positions: expiredPositions.map(({ position }) => position),
+              hsdProgramId: programId,
+              onSkippedEpochs: (skippedPosition, skipped) => {
+                skippedByPosition.push({ skippedPosition, skipped });
+              },
+            });
+            // Read the clock after formPositionClaims reads it. The bound only
+            // rises as the clock moves forward, so the later read is the safe one.
+            const unixNowByRegistrar: Record<string, number> = {};
+            for (const registrar of new Set(
+              skippedByPosition.map(({ skippedPosition }) =>
+                skippedPosition.registrar.toBase58()
+              )
+            )) {
+              unixNowByRegistrar[registrar] = await fetchRegistrarUnixNow({
+                rpcEndpoint: provider.connection.rpcEndpoint,
+                vsrProgram,
+                registrar: new PublicKey(registrar),
               });
-              if (onInstructions) {
-                for (const ixs of claims) {
-                  await onInstructions(ixs);
-                }
-              } else {
-                await batchSequentialParallelInstructions({
-                  provider,
-                  instructions: claims,
-                  onProgress: () => {},
-                  triesRemaining: 10,
-                  extraSigners: [],
-                  maxSignatureBatch: 10,
-                  signing: WALLET_SIGNED,
-                });
+            }
+            const blockingSkips = skippedByPosition.flatMap(
+              ({ skippedPosition, skipped }) => {
+                const { delegatedPosition } = expiredPositions.find(
+                  ({ position }) =>
+                    position.pubkey.equals(skippedPosition.pubkey)
+                )!;
+                const bound = toClaimToEpoch(
+                  unixNowByRegistrar[skippedPosition.registrar.toBase58()],
+                  skippedPosition.lockup.endTs.toNumber(),
+                  Object.keys(skippedPosition.lockup.kind)[0] === "cliff",
+                  delegatedPosition.info!.expirationTs.toNumber()
+                );
+                return skipped.filter(({ epoch }) => epoch <= bound);
               }
+            );
+            if (blockingSkips.length > 0) {
+              throwForSkippedEpoch(blockingSkips[0]);
+            }
+            if (onInstructions) {
+              for (const ixs of claims) {
+                await onInstructions(ixs);
+              }
+            } else {
+              await batchSequentialParallelInstructions({
+                provider,
+                instructions: claims,
+                onProgress: () => {},
+                triesRemaining: 10,
+                extraSigners: [],
+                maxSignatureBatch: 10,
+                signing: WALLET_SIGNED,
+              });
             }
             // Close out the expired positions.
             const closeInstructions = await Promise.all(
@@ -235,6 +285,42 @@ export const useDelegatePositions = ({
             }
           }
 
+          // change_delegation_v0 requires that all past epochs are claimed.
+          const changingPositions = positions.filter(
+            (position, index) =>
+              position.isDelegated &&
+              delegatedPositions[index]?.info &&
+              !delegatedPositions[index].info!.subDao.equals(subDao.pubkey)
+          );
+          // change_delegation_v0 also fails while an epoch it requires cannot be claimed.
+          const skippedEpochs: SkippedEpoch[] = [];
+          const claims = await formPositionClaims({
+            provider,
+            positions: changingPositions,
+            hsdProgramId: programId,
+            onSkippedEpochs: (_position, skipped) => {
+              skippedEpochs.push(...skipped);
+            },
+          });
+          if (skippedEpochs.length > 0) {
+            throwForSkippedEpoch(skippedEpochs[0]);
+          }
+          if (onInstructions) {
+            for (const ixs of claims) {
+              await onInstructions(ixs);
+            }
+          } else {
+            await batchSequentialParallelInstructions({
+              provider,
+              instructions: claims,
+              onProgress: () => {},
+              triesRemaining: 10,
+              extraSigners: [],
+              maxSignatureBatch: 10,
+              signing: WALLET_SIGNED,
+            });
+          }
+
           for (const [index, position] of positions.entries()) {
             const innerInstructions: TransactionInstruction[] = [];
             const delegatedPosKey = delegatedPositionKey(position.pubkey)[0];
@@ -247,10 +333,13 @@ export const useDelegatePositions = ({
             ) {
               // change_delegation_v0 judges the season and genesis end against
               // the cluster clock plus the registrar's time_offset.
-              const registrarAcc = await vsrProgram.account.registrar.fetch(
-                position.registrar
+              const registrarNow = new BN(
+                await fetchRegistrarUnixNow({
+                  rpcEndpoint: provider.connection.rpcEndpoint,
+                  vsrProgram,
+                  registrar: position.registrar,
+                })
               );
-              const registrarNow = now.add(registrarAcc.timeOffset);
               const { newExpirationTs, oldClosingTs, genesisEndTs } =
                 getDelegationExpiration({
                   position,
@@ -320,10 +409,13 @@ export const useDelegatePositions = ({
                   .instruction()
               );
             } else if (position.isDelegated && position.isDelegationRenewable) {
-              const registrarAcc = await vsrProgram.account.registrar.fetch(
-                position.registrar
+              const registrarNow = new BN(
+                await fetchRegistrarUnixNow({
+                  rpcEndpoint: provider.connection.rpcEndpoint,
+                  vsrProgram,
+                  registrar: position.registrar,
+                })
               );
-              const registrarNow = now.add(registrarAcc.timeOffset);
               const { newExpirationTs, oldClosingTs, genesisEndTs } =
                 getDelegationExpiration({
                   position,

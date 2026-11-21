@@ -1,8 +1,11 @@
 import { expect } from "chai";
+import { EPOCH_LENGTH } from "@helium/helium-sub-daos-sdk";
 import {
   ClaimDecision,
   EpochRewardsState,
   createClaimWindow,
+  throwForSkippedEpoch,
+  toClaimToEpoch,
 } from "../src/utils/claimWindow";
 
 const lastClaimedEpoch = 20_000;
@@ -149,5 +152,41 @@ describe("createClaimWindow", () => {
         daoEpochInfo: null,
       })),
     ).to.equal("skipped");
+  });
+});
+
+describe("toClaimToEpoch", () => {
+  const currTs = 100 * EPOCH_LENGTH + 5;
+
+  it("stops before the lockup end epoch for an ended cliff lockup", () => {
+    expect(toClaimToEpoch(currTs, 90 * EPOCH_LENGTH + 5, true, 0)).to.equal(89);
+  });
+
+  it("stops before the current epoch for an ended constant lockup", () => {
+    expect(toClaimToEpoch(currTs, 90 * EPOCH_LENGTH + 5, false, 0)).to.equal(
+      99,
+    );
+  });
+
+  it("stops at the epoch before the delegation expires", () => {
+    expect(
+      toClaimToEpoch(currTs, 200 * EPOCH_LENGTH, false, 95 * EPOCH_LENGTH),
+    ).to.equal(94);
+  });
+});
+
+describe("throwForSkippedEpoch", () => {
+  it("names an unissued epoch", () => {
+    expect(() => throwForSkippedEpoch({ epoch: 7, reason: "unissued" })).to.throw(
+      "Rewards for epoch 7 have not been issued yet, so the delegation cannot change or close yet.",
+    );
+  });
+
+  it("names an epoch with no delegation rewards", () => {
+    expect(() =>
+      throwForSkippedEpoch({ epoch: 7, reason: "no delegation rewards" }),
+    ).to.throw(
+      "Epoch 7 has no delegation rewards to claim, so the delegation cannot change or close.",
+    );
   });
 });

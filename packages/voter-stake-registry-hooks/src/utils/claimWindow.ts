@@ -1,3 +1,5 @@
+import { EPOCH_LENGTH } from "@helium/helium-sub-daos-sdk";
+
 export type SkipReason = "unissued" | "no delegation rewards";
 
 export type SkippedEpoch = { epoch: number; reason: SkipReason };
@@ -62,4 +64,43 @@ export const createClaimWindow = () => {
       return dropped;
     },
   };
+};
+
+const currentEpoch = (unixTimestamp: number) =>
+  Math.floor(unixTimestamp / EPOCH_LENGTH);
+
+// Same as to_claim_to_epoch in close_delegation_v0: close_delegation_v0 requires
+// last_claimed_epoch at or above this epoch.
+export const toClaimToEpoch = (
+  currTs: number,
+  lockupEndTs: number,
+  isCliff: boolean,
+  expirationTs: number,
+): number => {
+  const currEpoch = currentEpoch(currTs);
+  let toClaimToEpoch =
+    lockupEndTs < currTs && isCliff
+      ? currentEpoch(lockupEndTs) - 1
+      : currEpoch - 1;
+  if (expirationTs !== 0) {
+    toClaimToEpoch = Math.min(toClaimToEpoch, currentEpoch(expirationTs - 1));
+  }
+  return toClaimToEpoch;
+};
+
+export const throwForSkippedEpoch = ({ epoch, reason }: SkippedEpoch): never => {
+  switch (reason) {
+    case "unissued":
+      throw new Error(
+        `Rewards for epoch ${epoch} have not been issued yet, so the delegation cannot change or close yet.`,
+      );
+    case "no delegation rewards":
+      throw new Error(
+        `Epoch ${epoch} has no delegation rewards to claim, so the delegation cannot change or close.`,
+      );
+    default: {
+      const unknownReason: never = reason;
+      throw new Error(`Unknown skip reason ${unknownReason}`);
+    }
+  }
 };

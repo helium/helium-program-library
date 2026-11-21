@@ -18,6 +18,7 @@ import { usePositions } from "../hooks/usePositions";
 import { useRegistrar } from "../hooks/useRegistrar";
 import { PositionWithMeta, ProxyAssignmentV0 } from "../sdk/types";
 import { calcPositionVotingPower } from "../utils/calcPositionVotingPower";
+import { lastClaimableEpoch } from "../utils/lastClaimableEpoch";
 import { useRegistrarForMint } from "../hooks/useRegistrarForMint";
 import { useProxyConfig } from "../hooks/useProxyConfig";
 
@@ -208,13 +209,11 @@ export const HeliumVsrStateProvider: React.FC<{
                 new BN(1)
               );
 
-              const epochsCount = isDecayed
-                ? decayedEpoch.sub(epoch).add(new BN(1)).toNumber()
-                : currentEpoch.sub(epoch).toNumber();
-
-              hasRewards =
-                epochsCount > 0 &&
-                !(isDecayed && decayedEpoch.eq(currentEpoch));
+              hasRewards = lastClaimableEpoch({
+                currentEpoch,
+                decayedEpoch: isDecayed ? decayedEpoch : null,
+                expirationTs: delegatedAccounts[idx]!.info!.expirationTs,
+              }).gte(epoch);
             }
 
             const posVotingPower = calcPositionVotingPower({
