@@ -338,12 +338,28 @@ pub struct VehntInfo {
   pub end_vehnt_correction: u128,
   pub end_fall_rate_correction: u128,
 }
+
+/// The position with the genesis boost that delegation math counts at `curr_ts`. The boost ends at
+/// the start of the epoch that holds `genesis_end`: `update_subdao_vehnt` applies the genesis-end
+/// corrections there. From that epoch on, the position counts as one with no genesis boost.
+pub fn genesis_boost_by_epoch(position: &PositionV0, curr_ts: i64) -> PositionV0 {
+  if current_epoch(curr_ts) >= current_epoch(position.genesis_end) {
+    PositionV0 {
+      genesis_end: 0,
+      ..position.clone()
+    }
+  } else {
+    position.clone()
+  }
+}
+
 pub fn caclulate_vhnt_info(
   curr_ts: i64,
   position: &PositionV0,
   voting_mint_config: &VotingMintConfigV0,
   expiration_ts: i64,
 ) -> Result<VehntInfo> {
+  let position = &genesis_boost_by_epoch(position, curr_ts);
   let vehnt_at_curr_ts = position.voting_power_precise(voting_mint_config, curr_ts)?;
 
   let has_genesis = position.genesis_end > curr_ts;
@@ -462,6 +478,124 @@ pub fn caclulate_vhnt_info(
     end_fall_rate_correction,
     end_vehnt_correction,
   })
+}
+
+#[cfg(test)]
+mod caclulate_vhnt_info_genesis_tests {
+  use voter_stake_registry::state::Lockup;
+
+  use super::*;
+
+  const FOUR_YEARS: i64 = 4 * 365 * EPOCH_LENGTH;
+  const NO_EXPIRATION: i64 = 0;
+  // Genesis ends at midday of epoch 100.
+  const GENESIS_END: i64 = 100 * EPOCH_LENGTH + 12 * 60 * 60;
+
+  fn voting_mint_config() -> VotingMintConfigV0 {
+    VotingMintConfigV0 {
+      max_extra_lockup_vote_weight_scaled_factor: 100 * 1_000_000_000,
+      lockup_saturation_secs: u64::try_from(FOUR_YEARS).unwrap(),
+      genesis_vote_power_multiplier: 3,
+      ..Default::default()
+    }
+  }
+
+  // A cliff of 1_000_000 HNT that ends four years after the first hour of epoch 99.
+  fn cliff_position() -> PositionV0 {
+    PositionV0 {
+      amount_deposited_native: 1_000_000,
+      lockup: Lockup {
+        start_ts: 0,
+        end_ts: 99 * EPOCH_LENGTH + 60 * 60 + FOUR_YEARS,
+        kind: LockupKind::Cliff,
+      },
+      genesis_end: GENESIS_END,
+      ..Default::default()
+    }
+  }
+
+  #[test]
+  fn cliff_in_its_genesis_end_epoch_has_no_genesis_boost() {
+    // One hour into epoch 100, eleven hours before genesis_end.
+    let curr_ts = 100 * EPOCH_LENGTH + 60 * 60;
+    let vehnt_info = caclulate_vhnt_info(
+      curr_ts,
+      &cliff_position(),
+      &voting_mint_config(),
+      NO_EXPIRATION,
+    )
+    .unwrap();
+
+    assert!(!vehnt_info.has_genesis);
+    // 10^20 * 126_057_600 / 126_144_000: the 100x weight with one day less than four years left.
+    assert_eq!(vehnt_info.vehnt_at_curr_ts, 99_931_506_849_315_068_493);
+    assert_eq!(vehnt_info.pre_genesis_end_fall_rate, 0);
+    // It falls to zero over the 126_057_600 seconds left: 10^20 / 126_144_000.
+    assert_eq!(vehnt_info.post_genesis_end_fall_rate, 792_744_799_594);
+    assert_eq!(vehnt_info.genesis_end_vehnt_correction, 0);
+    assert_eq!(vehnt_info.genesis_end_fall_rate_correction, 0);
+    assert_eq!(vehnt_info.end_fall_rate_correction, 792_744_799_594);
+    // 3_600 seconds are left at the start of the closing epoch: 10^20 * 3_600 / 126_144_000.
+    assert_eq!(vehnt_info.end_vehnt_correction, 2_853_881_278_538_812);
+  }
+
+  #[test]
+  fn cliff_one_epoch_before_its_genesis_end_epoch_keeps_the_genesis_boost() {
+    // One hour into epoch 99, with the full four years left.
+    let curr_ts = 99 * EPOCH_LENGTH + 60 * 60;
+    let vehnt_info = caclulate_vhnt_info(
+      curr_ts,
+      &cliff_position(),
+      &voting_mint_config(),
+      NO_EXPIRATION,
+    )
+    .unwrap();
+
+    assert!(vehnt_info.has_genesis);
+    // 3 * 10^20: the 100x weight with the 3x genesis multiplier.
+    assert_eq!(vehnt_info.vehnt_at_curr_ts, 300_000_000_000_000_000_000);
+    // To one second before genesis_end, 125_999 seconds later, the boosted weight falls by
+    // 3 * 10^20 * 125_999 / 126_144_000.
+    assert_eq!(vehnt_info.pre_genesis_end_fall_rate, 2_378_234_398_782);
+    assert_eq!(vehnt_info.post_genesis_end_fall_rate, 792_744_799_594);
+    assert_eq!(
+      vehnt_info.genesis_end_fall_rate_correction,
+      1_585_489_599_188
+    );
+    // Two thirds of the boosted weight at the start of epoch 100:
+    // 2 * 10^20 * 126_061_200 / 126_144_000.
+    assert_eq!(
+      vehnt_info.genesis_end_vehnt_correction,
+      199_868_721_461_187_214_610
+    );
+    assert_eq!(vehnt_info.end_fall_rate_correction, 792_744_799_594);
+    assert_eq!(vehnt_info.end_vehnt_correction, 2_853_881_278_538_812);
+  }
+
+  #[test]
+  fn constant_in_its_genesis_end_epoch_has_no_genesis_boost_and_no_fall_rate() {
+    let position = PositionV0 {
+      amount_deposited_native: 1_000_000,
+      lockup: Lockup {
+        start_ts: 0,
+        end_ts: FOUR_YEARS,
+        kind: LockupKind::Constant,
+      },
+      genesis_end: GENESIS_END,
+      ..Default::default()
+    };
+    let curr_ts = 100 * EPOCH_LENGTH + 60 * 60;
+    let vehnt_info =
+      caclulate_vhnt_info(curr_ts, &position, &voting_mint_config(), NO_EXPIRATION).unwrap();
+
+    assert!(!vehnt_info.has_genesis);
+    assert_eq!(vehnt_info.vehnt_at_curr_ts, 100_000_000_000_000_000_000);
+    assert_eq!(vehnt_info.pre_genesis_end_fall_rate, 0);
+    assert_eq!(vehnt_info.post_genesis_end_fall_rate, 0);
+    assert_eq!(vehnt_info.genesis_end_vehnt_correction, 0);
+    assert_eq!(vehnt_info.genesis_end_fall_rate_correction, 0);
+    assert_eq!(vehnt_info.end_fall_rate_correction, 0);
+  }
 }
 
 // Use bankers rounding

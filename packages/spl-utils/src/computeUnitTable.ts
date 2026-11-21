@@ -182,6 +182,8 @@ export const INSTRUCTION_CU_TABLE: Record<string, number> = {
   "hdaoVTCqhfHHo75XdAMxBKdUqvq1i5bF23sisBqVgGR:9dd177797d2dafa1": 6127,
   // helium_sub_daos.update_sub_dao_v0 (n=1, med=7218, max=7218) [localnet]
   "hdaoVTCqhfHHo75XdAMxBKdUqvq1i5bF23sisBqVgGR:d8a415fc617392df": 7218,
+  // helium_sub_daos.update_sub_dao_vehnt_v0 (n=2, med=4618, max=4618) [localnet]
+  "hdaoVTCqhfHHo75XdAMxBKdUqvq1i5bF23sisBqVgGR:27eeaafd17bcfd6e": 4618,
   // hexboosting.boost_v0 (n=4, med=61014, max=64014) [localnet]
   "hexbnKYoA2GercNNhHUCCfrTRWrHjT6ujKPXTa5NPqJ:92f69f33b423b544": 64014,
   // hexboosting.close_boost_v0 (n=2815, med=2605, max=2787)

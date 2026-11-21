@@ -178,26 +178,29 @@ pub fn handler(ctx: Context<ExtendExpirationTsV0>) -> Result<()> {
   // Move correction from old_closing_time_sdei to closing_time_sdei if needed
   if old_closing_time_key != closing_time_key {
     let old_closing_time_sdei = &mut ctx.accounts.old_closing_time_sub_dao_epoch_info;
-    if old_closing_time_sdei.epoch > epoch {
-      msg!(
-        "Subtracting vehnt info from old closing time sdei {:?}",
-        vehnt_info_old
-      );
-      old_closing_time_sdei.vehnt_in_closing_positions = old_closing_time_sdei
-        .vehnt_in_closing_positions
-        .checked_sub(vehnt_info_old.end_vehnt_correction)
-        .unwrap();
-      old_closing_time_sdei.fall_rates_from_closing_positions = old_closing_time_sdei
-        .fall_rates_from_closing_positions
-        .checked_sub(vehnt_info_old.end_fall_rate_correction)
-        .unwrap();
-      msg!(
-        "Post subtraction closing time sdei {} {}",
-        old_closing_time_sdei.vehnt_in_closing_positions,
-        old_closing_time_sdei.fall_rates_from_closing_positions
-      );
-      old_closing_time_sdei.exit(&id())?;
-    }
+    require_gt!(
+      old_closing_time_sdei.epoch,
+      epoch,
+      ErrorCode::NoDelegateEndingPosition
+    );
+    msg!(
+      "Subtracting vehnt info from old closing time sdei {:?}",
+      vehnt_info_old
+    );
+    old_closing_time_sdei.vehnt_in_closing_positions = old_closing_time_sdei
+      .vehnt_in_closing_positions
+      .checked_sub(vehnt_info_old.end_vehnt_correction)
+      .unwrap();
+    old_closing_time_sdei.fall_rates_from_closing_positions = old_closing_time_sdei
+      .fall_rates_from_closing_positions
+      .checked_sub(vehnt_info_old.end_fall_rate_correction)
+      .unwrap();
+    msg!(
+      "Post subtraction closing time sdei {} {}",
+      old_closing_time_sdei.vehnt_in_closing_positions,
+      old_closing_time_sdei.fall_rates_from_closing_positions
+    );
+    old_closing_time_sdei.exit(&id())?;
 
     // Update closing_time_sdei
     ctx.accounts.closing_time_sub_dao_epoch_info.sub_dao = ctx.accounts.sub_dao.key();
@@ -205,25 +208,28 @@ pub fn handler(ctx: Context<ExtendExpirationTsV0>) -> Result<()> {
       ctx.bumps.closing_time_sub_dao_epoch_info;
     ctx.accounts.closing_time_sub_dao_epoch_info.epoch = current_epoch(expiration_ts);
     let closing_time_sdei = &mut ctx.accounts.closing_time_sub_dao_epoch_info;
-    if closing_time_sdei.epoch > epoch {
-      msg!(
-        "Adding vehnt info to closing time sdei {:?}",
-        vehnt_info_new,
-      );
-      closing_time_sdei.vehnt_in_closing_positions = closing_time_sdei
-        .vehnt_in_closing_positions
-        .checked_add(vehnt_info_new.end_vehnt_correction)
-        .unwrap();
-      closing_time_sdei.fall_rates_from_closing_positions = closing_time_sdei
-        .fall_rates_from_closing_positions
-        .checked_add(vehnt_info_new.end_fall_rate_correction)
-        .unwrap();
-      msg!(
-        "Post addition closing time sdei {} {}",
-        closing_time_sdei.vehnt_in_closing_positions,
-        closing_time_sdei.fall_rates_from_closing_positions
-      );
-    }
+    require_gt!(
+      closing_time_sdei.epoch,
+      epoch,
+      ErrorCode::NoDelegateEndingPosition
+    );
+    msg!(
+      "Adding vehnt info to closing time sdei {:?}",
+      vehnt_info_new,
+    );
+    closing_time_sdei.vehnt_in_closing_positions = closing_time_sdei
+      .vehnt_in_closing_positions
+      .checked_add(vehnt_info_new.end_vehnt_correction)
+      .unwrap();
+    closing_time_sdei.fall_rates_from_closing_positions = closing_time_sdei
+      .fall_rates_from_closing_positions
+      .checked_add(vehnt_info_new.end_fall_rate_correction)
+      .unwrap();
+    msg!(
+      "Post addition closing time sdei {} {}",
+      closing_time_sdei.vehnt_in_closing_positions,
+      closing_time_sdei.fall_rates_from_closing_positions
+    );
 
     closing_time_sdei.exit(&id())?;
   }

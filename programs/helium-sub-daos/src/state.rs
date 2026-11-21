@@ -188,6 +188,8 @@ pub struct DaoEpochInfoV0 {
   // is not stored: it is recoverable as (dc_burned * 3 * decimals_factor) /
   // deployer_cap_hnt, or from the public Pyth feed at the epoch timestamp.
   pub deployer_cap_hnt: u64,
+  // The delegation rewards claimed for this epoch. Claims stop at delegation_rewards_issued.
+  pub delegation_rewards_claimed: u64,
 }
 
 impl DaoEpochInfoV0 {

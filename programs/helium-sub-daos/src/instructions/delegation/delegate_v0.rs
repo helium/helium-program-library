@@ -153,7 +153,11 @@ impl AccountMaxSize for SubDaoEpochInfoV0WithDescriminator {
   }
 }
 
-pub fn raw_handler(accounts: &mut DelegationAccounts, bumps: &DelegationBumps) -> Result<()> {
+pub fn raw_handler(
+  accounts: &mut DelegationAccounts,
+  bumps: &DelegationBumps,
+  keep_hnt_amount: Option<u64>,
+) -> Result<()> {
   // load the vehnt information
   let position = &mut accounts.position;
   let registrar = &accounts.registrar;
@@ -169,7 +173,18 @@ pub fn raw_handler(accounts: &mut DelegationAccounts, bumps: &DelegationBumps) -
     position.lockup.effective_end_ts(),
   );
 
-  let vehnt_info = caclulate_vhnt_info(curr_ts, position, voting_mint_config, expiration_ts)?;
+  let vehnt_info = match keep_hnt_amount {
+    Some(amount) => caclulate_vhnt_info(
+      curr_ts,
+      &PositionV0 {
+        amount_deposited_native: amount,
+        ..PositionV0::clone(position)
+      },
+      voting_mint_config,
+      expiration_ts,
+    )?,
+    None => caclulate_vhnt_info(curr_ts, position, voting_mint_config, expiration_ts)?,
+  };
   let VehntInfo {
     has_genesis,
     vehnt_at_curr_ts,
@@ -271,7 +286,11 @@ pub fn raw_handler(accounts: &mut DelegationAccounts, bumps: &DelegationBumps) -
       &Rent::get()?,
       0,
     )?;
-  } else {
+  } else if accounts.genesis_end_sub_dao_epoch_info.key() != accounts.sub_dao_epoch_info.key() {
+    // EDGE CASE: The genesis end could be this epoch. Then the genesis end account is
+    // sub_dao_epoch_info, and the position has no genesis corrections (see genesis_boost_by_epoch).
+    // Do not parse it here: init_if_needed writes its discriminator only when the instruction exits.
+
     // closing can be the same account as genesis end. Make sure to use the proper account
     let genesis_end_sub_dao_epoch_info: &mut Account<SubDaoEpochInfoV0> = if genesis_end_is_closing
     {
@@ -284,36 +303,23 @@ pub fn raw_handler(accounts: &mut DelegationAccounts, bumps: &DelegationBumps) -
       &mut parsed
     };
 
-    // EDGE CASE: The genesis end could be this epoch. Do not override what was done with update_subdao_vehnt
-    if genesis_end_sub_dao_epoch_info.key() == accounts.sub_dao_epoch_info.key() {
-      genesis_end_sub_dao_epoch_info.vehnt_at_epoch_start =
-        accounts.sub_dao_epoch_info.vehnt_at_epoch_start;
-      genesis_end_sub_dao_epoch_info.dc_onboarding_fees_paid =
-        accounts.sub_dao_epoch_info.dc_onboarding_fees_paid;
-      genesis_end_sub_dao_epoch_info.fall_rates_from_closing_positions = accounts
-        .sub_dao_epoch_info
-        .fall_rates_from_closing_positions;
-      genesis_end_sub_dao_epoch_info.vehnt_in_closing_positions =
-        accounts.sub_dao_epoch_info.vehnt_in_closing_positions;
-    } else {
-      genesis_end_sub_dao_epoch_info.fall_rates_from_closing_positions =
-        genesis_end_sub_dao_epoch_info
-          .fall_rates_from_closing_positions
-          .checked_add(genesis_end_fall_rate_correction)
-          .unwrap();
-
-      genesis_end_sub_dao_epoch_info.vehnt_in_closing_positions = genesis_end_sub_dao_epoch_info
-        .vehnt_in_closing_positions
-        .checked_add(genesis_end_vehnt_correction)
+    genesis_end_sub_dao_epoch_info.fall_rates_from_closing_positions =
+      genesis_end_sub_dao_epoch_info
+        .fall_rates_from_closing_positions
+        .checked_add(genesis_end_fall_rate_correction)
         .unwrap();
-    }
+
+    genesis_end_sub_dao_epoch_info.vehnt_in_closing_positions = genesis_end_sub_dao_epoch_info
+      .vehnt_in_closing_positions
+      .checked_add(genesis_end_vehnt_correction)
+      .unwrap();
 
     genesis_end_sub_dao_epoch_info.exit(&id())?;
   }
 
   delegated_position.purged = false;
   delegated_position.start_ts = curr_ts;
-  delegated_position.hnt_amount = position.amount_deposited_native;
+  delegated_position.hnt_amount = keep_hnt_amount.unwrap_or(position.amount_deposited_native);
   delegated_position.last_claimed_epoch = curr_epoch;
   delegated_position.sub_dao = accounts.sub_dao.key();
   delegated_position.mint = accounts.mint.key();
@@ -349,6 +355,7 @@ pub fn handler(ctx: Context<DelegateV0>) -> Result<()> {
       genesis_end_sub_dao_epoch_info: ctx.bumps.genesis_end_sub_dao_epoch_info,
       delegated_position: ctx.bumps.delegated_position,
     },
+    None,
   )?;
   Ok(())
 }

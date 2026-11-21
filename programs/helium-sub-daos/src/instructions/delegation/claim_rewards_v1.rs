@@ -81,6 +81,7 @@ pub struct ClaimRewardsV1<'info> {
   pub hnt_mint: Box<Account<'info, Mint>>,
 
   #[account(
+    mut,
     seeds = ["dao_epoch_info".as_bytes(), dao.key().as_ref(), &args.epoch.to_le_bytes()],
     bump = dao_epoch_info.bump_seed,
     // Ensure that a pre HIP-138 claim can't accidentally be done.
@@ -185,6 +186,33 @@ pub fn handler(ctx: Context<ClaimRewardsV1>, args: ClaimRewardsArgsV0) -> Result
       .unwrap_or(0),
   )
   .unwrap();
+
+  // For an epoch with no claims before delegation_rewards_claimed existed, the claims of one
+  // epoch never add up to more than the epoch issued. A claim that is larger than the
+  // unclaimed rest gets the rest, so the epoch can still be marked claimed.
+  // Accounts created before delegation_rewards_claimed existed read 0 claimed. For an epoch
+  // with claims paid before the upgrade, the cap is then the full delegation_rewards_issued,
+  // not the unclaimed rest. Each claim still pays only its own share.
+  let unclaimed = ctx
+    .accounts
+    .dao_epoch_info
+    .delegation_rewards_issued
+    .saturating_sub(ctx.accounts.dao_epoch_info.delegation_rewards_claimed);
+  if rewards > unclaimed {
+    msg!(
+      "Delegation claim clamped: epoch {} rewards {} allowed {}",
+      args.epoch,
+      rewards,
+      unclaimed
+    );
+  }
+  let rewards = std::cmp::min(rewards, unclaimed);
+  ctx.accounts.dao_epoch_info.delegation_rewards_claimed = ctx
+    .accounts
+    .dao_epoch_info
+    .delegation_rewards_claimed
+    .checked_add(rewards)
+    .ok_or_else(|| error!(ErrorCode::ArithmeticError))?;
 
   delegated_position.set_claimed(args.epoch)?;
 
