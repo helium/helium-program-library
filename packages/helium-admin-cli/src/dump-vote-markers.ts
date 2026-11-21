@@ -3,7 +3,8 @@ import { VoterStakeRegistry } from "@helium/idls/lib/types/voter_stake_registry"
 import { organizationKey } from "@helium/organization-sdk";
 import { init as initProposal } from "@helium/proposal-sdk";
 import { init as initVsr } from "@helium/voter-stake-registry-sdk";
-import { PublicKey } from "@solana/web3.js";
+import { getAccount } from "@solana/spl-token";
+import { Connection, Keypair, PublicKey } from "@solana/web3.js";
 import b58 from "bs58";
 import os from "os";
 import yargs from "yargs/yargs";
@@ -12,6 +13,65 @@ import { loadKeypair } from "./utils";
 type VoteMarkerV0 = anchor.IdlAccounts<VoterStakeRegistry>["voteMarkerV0"] & {
   address: PublicKey;
 };
+
+const HELIUM_RPC_URL = "https://solana-rpc.web.helium.io";
+const LOCAL_RPC_URL = "http://127.0.0.1:8899";
+
+// Prints each position whose active vote count does not equal the number of choices on its
+// live vote markers. A position with a count above that number cannot withdraw, close or
+// transfer.
+async function checkActiveVotes(url: string) {
+  // This mode sends no transactions, so it needs no funded wallet.
+  const provider = new anchor.AnchorProvider(
+    new Connection(url),
+    new anchor.Wallet(Keypair.generate()),
+    {}
+  );
+  const hvsrProgram = await initVsr(provider);
+  const allPositions = await hvsrProgram.account.positionV0.all();
+  const positions = allPositions.filter((p) => p.account.numActiveVotes > 0);
+  const markerChoicesByMint = new Map<string, number>();
+  for (const { account } of await hvsrProgram.account.voteMarkerV0.all()) {
+    if (account.deprecatedRelinquished) continue;
+    const mint = account.mint.toBase58();
+    markerChoicesByMint.set(
+      mint,
+      (markerChoicesByMint.get(mint) ?? 0) + account.choices.length
+    );
+  }
+
+  const mismatches: Record<string, string | number>[] = [];
+  for (const { publicKey, account } of allPositions) {
+    const markerChoices = markerChoicesByMint.get(account.mint.toBase58()) ?? 0;
+    if (account.numActiveVotes === markerChoices) continue;
+
+    const holder = (
+      await provider.connection.getTokenLargestAccounts(account.mint)
+    ).value.find((h) => h.amount === "1");
+    const owner = holder
+      ? (await getAccount(provider.connection, holder.address)).owner.toBase58()
+      : "unknown";
+    mismatches.push({
+      position: publicKey.toBase58(),
+      mint: account.mint.toBase58(),
+      registrar: account.registrar.toBase58(),
+      owner,
+      numActiveVotes: account.numActiveVotes,
+      markerChoices,
+    });
+  }
+  console.table(mismatches);
+
+  const stuck = mismatches.filter((m) => m.numActiveVotes > m.markerChoices);
+  console.log(
+    `${allPositions.length} positions, ${positions.length} with active votes, ` +
+      `${mismatches.length} with a count that does not equal their vote marker choices`
+  );
+  console.log(
+    `Count above the vote marker choices (stuck position): ${stuck.length}\n` +
+      `Count below the vote marker choices: ${mismatches.length - stuck.length}`
+  );
+}
 
 export async function run(args: any = process.argv) {
   const yarg = yargs(args).options({
@@ -22,20 +82,31 @@ export async function run(args: any = process.argv) {
     },
     url: {
       alias: "u",
-      default: "http://127.0.0.1:8899",
-      describe: "The solana url",
+      type: "string",
+      describe: `The solana url. Defaults to ${LOCAL_RPC_URL}, or to ${HELIUM_RPC_URL} with --checkActiveVotes`,
     },
     outputPath: {
       type: "string",
       describe: "The path to the output file",
       default: "vote-markers.json",
     },
+    checkActiveVotes: {
+      type: "boolean",
+      describe:
+        "Read only. Print each position whose active vote count does not equal the choices on its live vote markers",
+      default: false,
+    },
   });
 
   const argv = await yarg.argv;
+  if (argv.checkActiveVotes) {
+    return checkActiveVotes(argv.url ?? HELIUM_RPC_URL);
+  }
+
+  const url = argv.url ?? LOCAL_RPC_URL;
   process.env.ANCHOR_WALLET = argv.wallet;
-  process.env.ANCHOR_PROVIDER_URL = argv.url;
-  anchor.setProvider(anchor.AnchorProvider.local(argv.url));
+  process.env.ANCHOR_PROVIDER_URL = url;
+  anchor.setProvider(anchor.AnchorProvider.local(url));
 
   const provider = anchor.getProvider() as anchor.AnchorProvider;
   const wallet = new anchor.Wallet(loadKeypair(argv.wallet));
