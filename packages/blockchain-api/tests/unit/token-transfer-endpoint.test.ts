@@ -1,10 +1,10 @@
-import { createServer, Server } from "http";
-import { AddressInfo } from "net";
+import { Server } from "http";
 import { ASSOCIATED_TOKEN_PROGRAM_ID } from "@solana/spl-token";
 import { VersionedTransaction } from "@solana/web3.js";
 import { call, ORPCError } from "@orpc/server";
 import { expect } from "chai";
 import { after, afterEach, before, describe, it } from "mocha";
+import { startStubRpc, withContext } from "./helpers/stub-rpc";
 
 /**
  * Type-only, so naming the handler here does not import it: the module reads a
@@ -27,11 +27,6 @@ const DEFAULT_BALANCE = 5_000_000_000;
 const STUB_TX_FEE = 10000;
 /** What the stub reports as rent-exempt minimum for a 0-data wallet. */
 const STUB_MIN_WALLET_RENT = 810624;
-
-const withContext = (value: unknown) => ({
-  context: { apiVersion: "2.0.0", slot: 1 },
-  value,
-});
 
 /**
  * The RPC answers the transfer endpoint needs. Everything it does not answer —
@@ -60,45 +55,7 @@ function rpcResult(method: string, params: unknown[]): unknown {
   }
 }
 
-interface JsonRpcRequest {
-  id: unknown;
-  method: string;
-  params: unknown[];
-}
-
 let server: Server;
-
-function startStubRpc(): Promise<string> {
-  return new Promise((resolve) => {
-    server = createServer((req, res) => {
-      let body = "";
-      req.on("data", (chunk) => (body += chunk));
-      req.on("end", () => {
-        const answer = ({ id, method, params }: JsonRpcRequest) => {
-          const result = rpcResult(method, params ?? []);
-          return result === undefined
-            ? {
-                jsonrpc: "2.0",
-                id,
-                error: { code: -32601, message: `unstubbed: ${method}` },
-              }
-            : { jsonrpc: "2.0", id, result };
-        };
-        const parsed = JSON.parse(body);
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(
-          JSON.stringify(
-            Array.isArray(parsed) ? parsed.map(answer) : answer(parsed)
-          )
-        );
-      });
-    });
-    server.listen(0, "127.0.0.1", () => {
-      const { port } = server.address() as AddressInfo;
-      resolve(`http://127.0.0.1:${port}`);
-    });
-  });
-}
 
 /** The transfer request, with only the fields a case varies spelled out. */
 const request = (extra: Record<string, unknown> = {}) => ({
@@ -150,7 +107,9 @@ describe("POST /tokens/transfer fee payer", () => {
     process.env.PG_PORT = "5432";
     process.env.JUPITER_API_KEY = "test";
     process.env.NO_PG = "true";
-    process.env.SOLANA_RPC_URL = await startStubRpc();
+    const stub = await startStubRpc(rpcResult);
+    server = stub.server;
+    process.env.SOLANA_RPC_URL = stub.url;
     ({ transfer } = await import(
       "../../src/server/api/routers/tokens/procedures/transfer"
     ));

@@ -9,7 +9,10 @@ import {
   PROGRAM_ID as CIRCUIT_BREAKER_PROGRAM_ID,
 } from "@helium/circuit-breaker-sdk";
 import { chunks, HNT_MINT, truthy } from "@helium/spl-utils";
-import { PROGRAM_ID as VSR_PROGRAM_ID } from "@helium/voter-stake-registry-sdk";
+import {
+  init as initVsr,
+  PROGRAM_ID as VSR_PROGRAM_ID,
+} from "@helium/voter-stake-registry-sdk";
 import {
   ASSOCIATED_TOKEN_PROGRAM_ID,
   getAssociatedTokenAddressSync,
@@ -24,12 +27,14 @@ import {
 } from "@solana/web3.js";
 import BN from "bn.js";
 import {
+  epochUnclaimableReason,
   fetchEpochInfos,
   getClaimableEpochRange,
-  isEpochInfoIssued,
 } from "./claimable-epochs";
-import type { HsdProgram } from "./claimable-epochs";
+import type { HsdProgram, UnclaimableReason } from "./claimable-epochs";
 import { MAX_TXS_PER_CALL } from "./constants";
+
+type VsrProgram = Awaited<ReturnType<typeof initVsr>>;
 
 const DAO = daoKey(HNT_MINT)[0];
 const EPOCHS_PER_BATCH = 128;
@@ -59,12 +64,17 @@ export interface ClaimInstructionsResult {
   hasRewards: boolean;
   rewardMints: PublicKey[];
   /**
-   * Epochs that closeDelegationV0 requires claimed but whose rewards have not
-   * been issued yet. The program asserts last_claimed_epoch >= curr_epoch - 1
-   * (capped by lockup end / expiration) and panics otherwise, so a close built
-   * while this is non-empty will fail on-chain.
+   * Epochs that closeDelegationV0 and changeDelegationV0 require claimed but
+   * that a claim cannot pass yet, or ever, with the reason. Both assert
+   * last_claimed_epoch >= curr_epoch - 1 (capped by lockup end / expiration)
+   * and fail otherwise, so a close or change built while this is non-empty will
+   * fail on-chain.
    */
-  unclaimableEpochs: { positionMint: PublicKey; epoch: number }[];
+  unclaimableEpochs: {
+    positionMint: PublicKey;
+    epoch: number;
+    reason: UnclaimableReason;
+  }[];
 }
 
 export interface BuildClaimInstructionsParams {
@@ -72,15 +82,34 @@ export interface BuildClaimInstructionsParams {
   walletPubkey: PublicKey;
   connection: Connection;
   hsdProgram: HsdProgram;
+  vsrProgram: VsrProgram;
 }
 
 export async function buildClaimInstructions(
   params: BuildClaimInstructionsParams,
 ): Promise<ClaimInstructionsResult> {
-  const { positions, walletPubkey, connection, hsdProgram } = params;
+  const { positions, walletPubkey, connection, hsdProgram, vsrProgram } =
+    params;
 
   const clock = await connection.getAccountInfo(SYSVAR_CLOCK_PUBKEY);
-  const unixNow = Number(clock!.data.readBigInt64LE(8 * 4));
+  const clusterNow = new BN(clock!.data.readBigInt64LE(8 * 4).toString());
+
+  // Each position's now is `registrar.clock_unix_timestamp()`: the cluster
+  // clock plus its registrar's time_offset. Read each registrar once.
+  const registrarKeys = new Set(
+    positions.map((p) => p.account.registrar.toBase58()),
+  );
+  const registrarTimeOffsets = new Map(
+    await Promise.all(
+      [...registrarKeys].map(
+        async (key): Promise<[string, BN]> => [
+          key,
+          (await vsrProgram.account.registrar.fetch(new PublicKey(key)))
+            .timeOffset,
+        ],
+      ),
+    ),
+  );
 
   const subDaoKeys = new Set(
     positions.map((p) => p.delegatedPosition.subDao.toBase58()),
@@ -124,7 +153,9 @@ export async function buildClaimInstructions(
     const range = getClaimableEpochRange({
       lockup: position.account.lockup,
       delegatedPosition: position.delegatedPosition,
-      unixNow,
+      unixNow: clusterNow
+        .add(registrarTimeOffsets.get(position.account.registrar.toBase58())!)
+        .toNumber(),
     });
 
     if (range.rawEndEpoch > range.bitmapWindowEnd) {
@@ -190,17 +221,16 @@ export async function buildClaimInstructions(
               const subDaoEpochInfoData = infos[index].subDaoEpochInfo;
               const daoEpochInfoData = infos[index].daoEpochInfo;
 
-              if (
-                !subDaoEpochInfoData ||
-                !isEpochInfoIssued({
-                  subDaoEpochInfo: subDaoEpochInfoData,
-                  daoEpochInfo: daoEpochInfoData,
-                })
-              ) {
+              const reason = epochUnclaimableReason({
+                subDaoEpochInfo: subDaoEpochInfoData,
+                daoEpochInfo: daoEpochInfoData,
+              });
+              if (!subDaoEpochInfoData || reason !== null) {
                 if (requiredForClose) {
                   unclaimableEpochs.push({
                     positionMint: position.mint,
                     epoch: epoch.toNumber(),
+                    reason: reason ?? "unissued",
                   });
                 }
                 return null;

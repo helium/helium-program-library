@@ -25,6 +25,7 @@ import {
   requirePositionOwnership,
   buildClaimInstructions,
   buildBatchedTransactions,
+  blockingEpochMessage,
   TASK_QUEUE,
 } from "../helpers";
 import type { InstructionGroup } from "../helpers";
@@ -86,12 +87,15 @@ export const undelegate = publicProcedure.governance.undelegatePosition.handler(
       walletPubkey,
       connection,
       hsdProgram,
+      vsrProgram,
     });
 
-    if (!claimResult.hasMore && claimResult.unclaimableEpochs.length > 0) {
-      const { epoch } = claimResult.unclaimableEpochs[0];
+    if (claimResult.unclaimableEpochs.length > 0) {
       throw errors.BAD_REQUEST({
-        message: `Rewards for epoch ${epoch} have not been issued yet. Try undelegating again after they are issued.`,
+        message: blockingEpochMessage({
+          ...claimResult.unclaimableEpochs[0],
+          action: "undelegate",
+        }),
       });
     }
 

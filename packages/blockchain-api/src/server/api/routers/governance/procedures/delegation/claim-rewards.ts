@@ -87,6 +87,7 @@ export const claimRewards =
         walletPubkey,
         connection,
         hsdProgram,
+        vsrProgram,
       });
 
       const tag = generateTransactionTag({

@@ -76,6 +76,9 @@ import {
   closeDelegationClaimBotAccounts,
   fetchTaskRentRefunds,
   delegationSubmitsInParallel,
+  epochBlockingDelegation,
+  changedPositionMints,
+  blockingEpochMessage,
 } from "../helpers";
 import type { InstructionGroup } from "../helpers";
 
@@ -306,14 +309,18 @@ export const delegate = publicProcedure.governance.delegatePositions.handler(
       positionCount: positionMints.length,
     });
 
+    // change_delegation_v0 rejects an expired delegation
+    // (CannotExtendExpiredPosition), so a sub-DAO change on one closes it and
+    // delegates afresh, the same as a re-delegation to the same sub-DAO.
     const expiredPositionInfos = positionInfos.filter(
       (info) =>
-        !info.needsChange &&
         info.delegatedPositionAcc &&
-        info.delegatedPositionAcc.expirationTs.lt(info.now),
+        info.delegatedPositionAcc.expirationTs.lte(info.now),
     );
 
     for (const info of expiredPositionInfos) {
+      // A change is already queued for its claims above.
+      if (info.needsChange) continue;
       positionsNeedingClaim.push({
         mint: info.positionMintPubkey,
         pubkey: info.positionPubkey,
@@ -324,19 +331,22 @@ export const delegate = publicProcedure.governance.delegatePositions.handler(
     }
 
     const expiredCloseInstructions: TransactionInstruction[] = [];
+    // close_delegation_v0 opens the old sub-DAO's current epoch info
+    // (init_if_needed), and the wallet pays its rent.
+    const expiredCloseEpochInfoKeys: PublicKey[] = [];
     for (const info of expiredPositionInfos) {
+      const accounts = closeDelegationAccounts({
+        ...positionAccountArgs(info),
+        subDao: info.delegatedPositionAcc!.subDao,
+        expirationTs: info.delegatedPositionAcc!.expirationTs,
+      });
       expiredCloseInstructions.push(
         await hsdProgram.methods
           .closeDelegationV0()
-          .accountsStrict(
-            closeDelegationAccounts({
-              ...positionAccountArgs(info),
-              subDao: info.delegatedPositionAcc!.subDao,
-              expirationTs: info.delegatedPositionAcc!.expirationTs,
-            }),
-          )
+          .accountsStrict(accounts)
           .instruction(),
       );
+      expiredCloseEpochInfoKeys.push(accounts.subDaoEpochInfo);
       info.delegatedPositionAcc = null;
     }
 
@@ -354,7 +364,23 @@ export const delegate = publicProcedure.governance.delegatePositions.handler(
         walletPubkey,
         connection,
         hsdProgram,
+        vsrProgram,
       });
+
+      // closeDelegationV0 and changeDelegationV0 both fail unless every
+      // required epoch is claimed, so an unclaimable one blocks both.
+      const blocking = epochBlockingDelegation({
+        unclaimableEpochs: claimResult.unclaimableEpochs,
+        changedMints: changedPositionMints(positionInfos),
+        closedMints: expiredPositionInfos.map(
+          (info) => info.positionMintPubkey,
+        ),
+      });
+      if (blocking) {
+        throw errors.BAD_REQUEST({
+          message: blockingEpochMessage(blocking),
+        });
+      }
 
       if (claimResult.hasMore) {
         const claimGroups: InstructionGroup[] =
@@ -411,22 +437,8 @@ export const delegate = publicProcedure.governance.delegatePositions.handler(
       }
     }
 
-    // closeDelegationV0 panics if any required epoch is still unclaimed.
-    // changeDelegationV0 tolerates it, so only the expired closes matter here.
-    const expiredMints = new Set(
-      expiredPositionInfos.map((info) => info.positionMintPubkey.toBase58()),
-    );
-    const blocking = claimResult.unclaimableEpochs.find((u) =>
-      expiredMints.has(u.positionMint.toBase58()),
-    );
-    if (blocking) {
-      throw errors.BAD_REQUEST({
-        message: `Rewards for epoch ${blocking.epoch} have not been issued yet. Try delegating again after they are issued.`,
-      });
-    }
-
     const allGroups: InstructionGroup[] = [];
-    const epochInfoKeys: PublicKey[] = [];
+    const epochInfoKeys: PublicKey[] = [...expiredCloseEpochInfoKeys];
 
     // Every automated position queues its own tuktuk task, so all the ids are
     // reserved from one bitmap read up front. Reading the bitmap per position
@@ -777,7 +789,8 @@ export const delegate = publicProcedure.governance.delegatePositions.handler(
       automationCost +
       automationRent +
       epochInfoRent +
-      newDelegations * delegatedPositionRent +
+      // Each expired delegation's close refunds its rent to the wallet before the new delegate lands.
+      (newDelegations - expiredPositionInfos.length) * delegatedPositionRent +
       queuedTasks * claimTaskRent +
       queuedTaskCrankReward +
       (await getMinWalletRentLamports(connection));
