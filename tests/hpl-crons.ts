@@ -37,8 +37,10 @@ import {
 } from "@solana/web3.js";
 import { expect } from "chai";
 import {
+  daoEpochInfoKey,
   daoKey,
   delegatedPositionKey,
+  EPOCH_LENGTH,
   init as initHsd,
 } from "../packages/helium-sub-daos-sdk/src";
 import {
@@ -1258,6 +1260,48 @@ describe("hpl-crons", () => {
             bot.delegationClaimBot
           )
         ).to.equal(null);
+      });
+    });
+
+    describe("queue_delegation_claim_v0", () => {
+      // claim_rewards_v1 writes the dao epoch info. A compiled task fixes the writable flag of
+      // each account when the run queues it.
+      it("queues the claim with a writable dao epoch info", async () => {
+        const { bot, task } = await startedBot();
+        const { taskBitmap, capacity } =
+          await tuktukProgram.account.taskQueueV0.fetch(taskQueue);
+        // The run queues its next run on the first free task id and the claim on the second.
+        const freeTaskIds = nextAvailableTaskIds(taskBitmap, 2, false, capacity);
+        await sendInstructions(provider, [
+          ComputeBudgetProgram.setComputeUnitLimit({ units: 1400000 }),
+          ...(await runTask({
+            program: tuktukProgram,
+            task,
+            crankTurner: me,
+            nextAvailableTaskIds: freeTaskIds,
+          })),
+        ]);
+
+        // The run records the epoch of the claim it queued on the bot.
+        const { lastClaimedEpoch } =
+          await program.account.delegationClaimBotV0.fetch(
+            bot.delegationClaimBot
+          );
+        const daoEpochInfo = daoEpochInfoKey(
+          botDao,
+          lastClaimedEpoch.mul(new anchor.BN(EPOCH_LENGTH))
+        )[0];
+        const claimTask = await tuktukProgram.account.taskV0.fetch(
+          taskKey(taskQueue, freeTaskIds[1])[0]
+        );
+        // A compiled transaction lists its accounts as writable signers, read-only signers,
+        // writable accounts, then read-only accounts.
+        const { numRwSigners, numRoSigners, numRw, accounts } =
+          claimTask.transaction.compiledV0![0];
+        const firstWritable = numRwSigners + numRoSigners;
+        expect(
+          accounts.findIndex((account) => account.equals(daoEpochInfo))
+        ).to.be.within(firstWritable, firstWritable + numRw - 1);
       });
     });
   });
