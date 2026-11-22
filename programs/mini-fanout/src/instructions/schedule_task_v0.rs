@@ -164,7 +164,7 @@ pub fn get_next_time(mini_fanout: &MiniFanoutV0) -> Result<i64> {
 }
 
 /// The first time of `schedule` after the unix timestamp `ts`.
-fn next_time_after(schedule: &str, ts: i64) -> Result<i64> {
+pub(crate) fn next_time_after(schedule: &str, ts: i64) -> Result<i64> {
   let schedule = Schedule::from_str(schedule).map_err(|_| ErrorCode::InvalidSchedule)?;
   let now = &DateTime::<Utc>::from_naive_utc_and_offset(
     DateTime::from_timestamp(ts, 0)

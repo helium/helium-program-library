@@ -66,4 +66,8 @@ pub mod mini_fanout {
   ) -> Result<()> {
     instructions::update_wallet_delegate_v0::handler(ctx, args)
   }
+
+  pub fn resize_mini_fanout_v0(ctx: Context<ResizeMiniFanoutV0>) -> Result<()> {
+    instructions::resize_mini_fanout_v0::handler(ctx)
+  }
 }

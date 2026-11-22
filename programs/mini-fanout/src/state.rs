@@ -30,20 +30,20 @@ pub struct MiniFanoutV0 {
   // next_task above. A fanout that queues no pre task holds this value.
   pub next_pre_task: Pubkey,
   pub pre_task: Option<TransactionSourceV0>,
+  // The first time the next distribution may run. Zero until the first distribution.
+  pub next_distribution_at: i64,
 }
 
-/// The two shapes a pre task may take: a remote transaction the Helium oracle signs, or a
-/// compiled transaction carrying no signer seeds. Storing one holds it to this rule so the
-/// mistake is refused where it is made; queuing holds it again, which is what covers a pre
-/// task already on an account.
+/// The one shape a pre task may take: a remote transaction the Helium oracle signs. A compiled
+/// transaction is refused. Storing one holds it to this rule so the mistake is refused where it
+/// is made; queuing holds a remote transaction to it again, which is what covers a pre task
+/// already on an account.
 pub(crate) fn validate_pre_task(pre_task: &TransactionSourceV0) -> Result<()> {
   match pre_task {
     TransactionSourceV0::RemoteV0 { signer, .. } => {
       require_keys_eq!(*signer, ORACLE_SIGNER, ErrorCode::InvalidPreTask)
     }
-    TransactionSourceV0::CompiledV0(compiled) => {
-      require!(compiled.signer_seeds.is_empty(), ErrorCode::InvalidPreTask)
-    }
+    TransactionSourceV0::CompiledV0(_) => return err!(ErrorCode::InvalidPreTask),
   }
 
   Ok(())
@@ -51,11 +51,15 @@ pub(crate) fn validate_pre_task(pre_task: &TransactionSourceV0) -> Result<()> {
 
 impl MiniFanoutV0 {
   /// The pre task to queue this cycle. Every path that queues one reads it through here rather
-  /// than off the field, so the rule holds whenever the pre task was stored.
+  /// than off the field, so the rule holds whenever the pre task was stored. A compiled pre task
+  /// stored before they were refused reads as no pre task.
   pub fn pre_task_to_queue(&self) -> Result<Option<TransactionSourceV0>> {
     let Some(pre_task) = &self.pre_task else {
       return Ok(None);
     };
+    if matches!(pre_task, TransactionSourceV0::CompiledV0(_)) {
+      return Ok(None);
+    }
     validate_pre_task(pre_task)?;
 
     Ok(Some(pre_task.clone()))
@@ -136,14 +140,12 @@ mod tests {
   }
 
   #[test]
-  fn a_pre_task_is_oracle_signed_or_carries_no_seeds() {
+  fn a_pre_task_is_a_remote_transaction_the_oracle_signs() {
     validate_pre_task(&remote(ORACLE_SIGNER)).expect("the oracle's remote transaction");
-    validate_pre_task(&compiled(vec![])).expect("a compiled transaction with no seeds");
 
     assert!(validate_pre_task(&remote(Pubkey::new_unique())).is_err());
+    assert!(validate_pre_task(&compiled(vec![])).is_err());
     assert!(validate_pre_task(&compiled(vec![vec![b"helium".to_vec(), vec![253]]])).is_err());
-    // An empty group is still a group.
-    assert!(validate_pre_task(&compiled(vec![vec![]])).is_err());
   }
 
   #[test]
@@ -161,18 +163,20 @@ mod tests {
       .pre_task_to_queue()
       .expect("the oracle's remote transaction")
       .is_some());
+    // A compiled pre task stored before they were refused reads as no pre task.
     assert!(stored(Some(compiled(vec![])))
       .pre_task_to_queue()
-      .expect("a compiled transaction with no seeds")
-      .is_some());
+      .expect("a stored compiled transaction")
+      .is_none());
+    assert!(
+      stored(Some(compiled(vec![vec![b"helium".to_vec(), vec![253]]])))
+        .pre_task_to_queue()
+        .expect("a stored compiled transaction with seeds")
+        .is_none()
+    );
 
     assert!(stored(Some(remote(Pubkey::new_unique())))
       .pre_task_to_queue()
       .is_err());
-    assert!(
-      stored(Some(compiled(vec![vec![b"helium".to_vec(), vec![253]]])))
-        .pre_task_to_queue()
-        .is_err()
-    );
   }
 }

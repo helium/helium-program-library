@@ -196,7 +196,7 @@ describe("mini-fanout", () => {
         seed: Buffer.from(fanoutName, "utf-8"),
         shares,
         schedule: "0 0 * * * *",
-        preTask: { compiledV0: [memoPreTask as any] },
+        preTask: null,
       })
       .accounts({
         payer: me,
@@ -290,21 +290,6 @@ describe("mini-fanout", () => {
       await scheduleFor(miniFanout);
     });
 
-    it("queues a compiled pre task carrying no seeds", async () => {
-      const {
-        pubkeys: { miniFanout },
-      } = await initWith({
-        compiledV0: [memoPreTask as any],
-      });
-
-      // The instruction has to survive the round trip, or the refusals below could be passing
-      // because the transaction arrived empty rather than because it was refused.
-      const acc = await program.account.miniFanoutV0.fetch(miniFanout);
-      expect(acc.preTask!.compiledV0![0].instructions.length).to.equal(1);
-      expect(acc.preTask!.compiledV0![0].signerSeeds).to.deep.equal([]);
-      await scheduleFor(miniFanout);
-    });
-
     // Storing is refused, so these never reach a schedule. A pre task already on an account is
     // held to the same rule when it is queued, which mini-fanout-bankrun.ts drives by writing
     // one the program will not store.
@@ -313,6 +298,12 @@ describe("mini-fanout", () => {
         initWith({
           remoteV0: { url: ORACLE_URL, signer: Keypair.generate().publicKey },
         })
+      ).to.eventually.be.rejectedWith(refused);
+    });
+
+    it("refuses to store a compiled pre task carrying no seeds", async () => {
+      await expect(
+        initWith({ compiledV0: [memoPreTask as any] })
       ).to.eventually.be.rejectedWith(refused);
     });
 
@@ -360,7 +351,7 @@ describe("mini-fanout", () => {
           seed: Buffer.from(fanoutName, "utf-8"),
           schedule: EVERY_SECOND,
           shares,
-          preTask: { compiledV0: [memoPreTask as any] },
+          preTask: null,
         })
         .accounts({
           payer: me,
@@ -579,7 +570,7 @@ describe("mini-fanout", () => {
           seed: Buffer.from(fanoutName + "big", "utf-8"),
           schedule: EVERY_SECOND,
           shares,
-          preTask: { compiledV0: [memoPreTask as any] },
+          preTask: null,
         })
         .accounts({
           payer: me,

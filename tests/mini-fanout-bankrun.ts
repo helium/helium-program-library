@@ -112,6 +112,15 @@ describe("mini-fanout under bankrun", () => {
     return { ...transaction, accounts: remainingAccounts.map((a) => a.pubkey) };
   })();
 
+  // The one shape a fanout stores: a remote transaction that the oracle signs. No test runs it,
+  // because a run fetches the URL.
+  const remotePreTask = {
+    remoteV0: {
+      url: "https://hnt-rewards.oracle.helium.io/v1/tuktuk/asset/0",
+      signer: ORACLE_SIGNER,
+    },
+  };
+
   const send = (instructions: anchor.web3.TransactionInstruction[]) =>
     provider.sendAndConfirm(new Transaction().add(...instructions));
 
@@ -213,7 +222,7 @@ describe("mini-fanout under bankrun", () => {
     seed,
     shares,
     funding = FANOUT_AMOUNT,
-    preTask = { compiledV0: [memoPreTask as any] } as any,
+    preTask = remotePreTask as any,
     payer,
     schedule = HOURLY,
   }: {
@@ -296,6 +305,68 @@ describe("mini-fanout under bankrun", () => {
     await overwriteAccountData(ctx, miniFanout, planted);
   }
 
+  /**
+   * Rewrite fields of the fanout in place. It produces a state that no instruction writes, so
+   * only a direct rewrite of the account reaches it.
+   */
+  const rewriteFanout = async (miniFanout: PublicKey, fields: object) => {
+    const acc = await program.account.miniFanoutV0.fetch(miniFanout);
+    const encoded = await program.coder.accounts.encode("miniFanoutV0", {
+      ...acc,
+      ...fields,
+    });
+    const original = await readAccount(ctx, miniFanout);
+    expect(encoded.length).to.be.at.most(original!.length);
+    const rewritten = Buffer.alloc(original!.length);
+    encoded.copy(rewritten);
+    await overwriteAccountData(ctx, miniFanout, rewritten);
+  };
+
+  /** Take `task` off the queue as `me`. It refunds to the rent refund that the task names. */
+  const dequeue = async (task: PublicKey) => {
+    const own = await tuktukProgram.account.taskV0.fetch(task);
+    await tuktukProgram.methods
+      .dequeueTaskV0()
+      .accounts({
+        queueAuthority: me,
+        rentRefund: own.rentRefund,
+        taskQueueAuthority: taskQueueAuthorityKey(taskQueue, me)[0],
+        taskQueue,
+        task,
+      })
+      .rpc();
+    return own;
+  };
+
+  /**
+   * Replace `task` with a task that `me` queues at the same id and that is due now. `alter`
+   * changes the transaction and the free task count. Without it the task keeps both.
+   */
+  const requeueNow = async (
+    task: PublicKey,
+    alter: (own: any) => { transaction: any; freeTasks: number } = (own) => own
+  ) => {
+    const own = await dequeue(task);
+    const { transaction, freeTasks } = alter(own);
+    await tuktukProgram.methods
+      .queueTaskV0({
+        id: own.id,
+        trigger: { now: {} },
+        transaction,
+        crankReward: null,
+        freeTasks,
+        description: own.description,
+      })
+      .accounts({
+        payer: me,
+        queueAuthority: me,
+        taskQueueAuthority: taskQueueAuthorityKey(taskQueue, me)[0],
+        taskQueue,
+        task,
+      })
+      .rpc();
+  };
+
   // dequeue_task_v0 refunds to the task's own rent_refund, which is the payer for a task
   // queue_task_v0 created and the queue itself for one a run returned.
   // Read through banksClient: anchor's fetchNullable goes through BankrunConnectionProxy,
@@ -354,13 +425,14 @@ describe("mini-fanout under bankrun", () => {
     ]);
 
   /**
-   * Run the pre task, then move the clock to the distribution's trigger. distribute_v0 refuses
-   * to run while the pre task account still exists, so the order is the chain's, not a choice.
+   * Move the clock to the distribution's trigger and take the pre task off the queue. A run of
+   * the remote pre task fetches its URL, so a dequeue stands in for the run. distribute_v0
+   * refuses to run while the pre task account still exists.
    */
   async function reachDistribution(task: PublicKey, preTask: PublicKey) {
     const { trigger } = await tuktukProgram.account.taskV0.fetch(task);
     await warpTo(ctx, BigInt(trigger.timestamp![0].toString()));
-    await crank(preTask);
+    await dequeue(preTask);
     return () => crank(task);
   }
 
@@ -413,11 +485,11 @@ describe("mini-fanout under bankrun", () => {
       acc.nextPreTask
     );
     expect(nextPreTask.freeTasks).to.equal(0);
-    expect(nextPreTask.transaction.compiledV0![0].instructions.length).to.equal(
-      1
+    expect(nextPreTask.transaction.remoteV0!.url).to.equal(
+      remotePreTask.remoteV0.url
     );
-    expect(nextPreTask.transaction.compiledV0![0].signerSeeds).to.deep.equal(
-      []
+    expect(nextPreTask.transaction.remoteV0!.signer.toBase58()).to.equal(
+      ORACLE_SIGNER.toBase58()
     );
   });
 
@@ -529,7 +601,51 @@ describe("mini-fanout under bankrun", () => {
     }
   });
 
-  it("refuses to re-queue a stored pre task that does not satisfy the rule", async () => {
+  it("refuses to store a compiled pre task", async () => {
+    expect(
+      await programErrorLogs(
+        program.methods
+          .initializeMiniFanoutV0({
+            seed: Buffer.from("compiled-pre-task", "utf-8"),
+            shares: [shareOf(Keypair.generate().publicKey, 100)],
+            schedule: HOURLY,
+            preTask: { compiledV0: [memoPreTask as any] } as any,
+          })
+          .accounts({ payer: me, owner: me, taskQueue, rentRefund: me, mint })
+          .rpc()
+      )
+    ).to.match(/Error Code: InvalidPreTask\. Error Number: 6011\./);
+  });
+
+  it("queues no pre task for a stored compiled pre task", async () => {
+    const wallet = Keypair.generate();
+    const walletAta = await ataWith(wallet.publicKey, 0);
+
+    const { miniFanout, task, preTask } = await scheduledFanout({
+      seed: "stored-compiled",
+      shares: [shareOf(wallet.publicKey, 100)],
+    });
+
+    // A fanout that stored a compiled pre task before the program refused them.
+    await rewriteFanout(miniFanout, {
+      preTask: { compiledV0: [memoPreTask] },
+    });
+    // The rewrite has to have taken, or the run below would be asserting nothing.
+    const stored = await program.account.miniFanoutV0.fetch(miniFanout);
+    expect(stored.preTask!.compiledV0![0].instructions.length).to.equal(1);
+
+    const distribute = await reachDistribution(task, preTask);
+    await distribute();
+
+    expect(Number(await tokenAmount(ctx, walletAta))).to.equal(FANOUT_AMOUNT);
+    const acc = await program.account.miniFanoutV0.fetch(miniFanout);
+    // The fanout's own key says that there is no next pre task.
+    expect(acc.nextPreTask.toBase58()).to.equal(miniFanout.toBase58());
+    const next = await tuktukProgram.account.taskV0.fetch(acc.nextTask);
+    expect(next.freeTasks).to.equal(1);
+  });
+
+  it("refuses to re-queue a stored remote pre task that the oracle does not sign", async () => {
     const wallet = Keypair.generate();
     await ataWith(wallet.publicKey, 0);
 
@@ -538,30 +654,18 @@ describe("mini-fanout under bankrun", () => {
       shares: [shareOf(wallet.publicKey, 100)],
     });
 
-    // A fanout carrying a pre task neither instruction would store: scheduled while it
-    // conformed, then rewritten underneath. Only bankrun can produce it, and it is what
-    // reaches distribute_v0's read of the pre task with something to refuse.
-    const acc = await program.account.miniFanoutV0.fetch(miniFanout);
-    const encoded = await program.coder.accounts.encode("miniFanoutV0", {
-      ...acc,
-      preTask: {
-        compiledV0: [
-          {
-            ...acc.preTask!.compiledV0![0],
-            signerSeeds: [[Buffer.from("helium", "utf-8"), Buffer.from([253])]],
-          },
-        ],
-      },
+    // A fanout carrying a pre task no instruction would store: scheduled while it conformed,
+    // then rewritten underneath. It is what reaches distribute_v0's read of the pre task with
+    // something to refuse.
+    const signer = Keypair.generate().publicKey;
+    await rewriteFanout(miniFanout, {
+      preTask: { remoteV0: { ...remotePreTask.remoteV0, signer } },
     });
-    const original = await readAccount(ctx, miniFanout);
-    expect(encoded.length).to.be.at.most(original!.length);
-    const rewritten = Buffer.alloc(original!.length);
-    encoded.copy(rewritten);
-    await overwriteAccountData(ctx, miniFanout, rewritten);
-
     // The rewrite has to have taken, or the refusal below would be asserting nothing.
     const stored = await program.account.miniFanoutV0.fetch(miniFanout);
-    expect(stored.preTask!.compiledV0![0].signerSeeds.length).to.equal(1);
+    expect(stored.preTask!.remoteV0!.signer.toBase58()).to.equal(
+      signer.toBase58()
+    );
 
     const distribute = await reachDistribution(task, preTask);
     expect(await programErrorLogs(distribute())).to.match(
@@ -632,6 +736,228 @@ describe("mini-fanout under bankrun", () => {
       /Error Code: InvalidSchedule\. Error Number: 6003\./
     );
     expect(Number(await tokenAmount(ctx, walletAta))).to.equal(0);
+  });
+
+  it("refuses a second distribution before the next scheduled time", async () => {
+    const wallet = Keypair.generate();
+    const walletAta = await ataWith(wallet.publicKey, 0);
+    const { miniFanout, task } = await scheduledFanout({
+      seed: "one-per-period",
+      shares: [shareOf(wallet.publicKey, 100)],
+      preTask: null,
+    });
+    const queued = await tuktukProgram.account.taskV0.fetch(task);
+    const trigger = Number(queued.trigger.timestamp![0].toString());
+    await warpTo(ctx, BigInt(trigger));
+    await crank(task);
+    expect(Number(await tokenAmount(ctx, walletAta))).to.equal(FANOUT_AMOUNT);
+
+    // HOURLY has one time in each hour, so the next time is one hour after the trigger.
+    const acc = await program.account.miniFanoutV0.fetch(miniFanout);
+    expect(acc.nextDistributionAt.toNumber()).to.equal(trigger + 3600);
+
+    // More tokens arrive, and the next task is due now and not at its trigger.
+    await ataWith(miniFanout, FANOUT_AMOUNT, true);
+    await requeueNow(acc.nextTask);
+
+    expect(await programErrorLogs(crank(acc.nextTask))).to.match(
+      /Error Code: TaskNotDue\. Error Number: 6005\./
+    );
+    expect(Number(await tokenAmount(ctx, walletAta))).to.equal(FANOUT_AMOUNT);
+  });
+
+  it("ignores a stored next distribution time that is after the next scheduled time", async () => {
+    const wallet = Keypair.generate();
+    const walletAta = await ataWith(wallet.publicKey, 0);
+    const { miniFanout, task } = await scheduledFanout({
+      seed: "stale-next-time",
+      shares: [shareOf(wallet.publicKey, 100)],
+      preTask: null,
+    });
+
+    // Old bytes where the field now sits. No run of the fanout writes a time this late.
+    const stale = new anchor.BN("9223372036854775807");
+    await rewriteFanout(miniFanout, { nextDistributionAt: stale });
+    const stored = await program.account.miniFanoutV0.fetch(miniFanout);
+    expect(stored.nextDistributionAt.toString()).to.equal(stale.toString());
+
+    const queued = await tuktukProgram.account.taskV0.fetch(task);
+    const trigger = Number(queued.trigger.timestamp![0].toString());
+    await warpTo(ctx, BigInt(trigger));
+    await crank(task);
+
+    expect(Number(await tokenAmount(ctx, walletAta))).to.equal(FANOUT_AMOUNT);
+    // HOURLY has one time in each hour, so the next time is one hour after the trigger.
+    const acc = await program.account.miniFanoutV0.fetch(miniFanout);
+    expect(acc.nextDistributionAt.toNumber()).to.equal(trigger + 3600);
+  });
+
+  it("refuses a recipient account that is not the token account of the share member", async () => {
+    const wallet = Keypair.generate();
+    const { miniFanout, task } = await scheduledFanout({
+      seed: "not-the-ata",
+      shares: [shareOf(wallet.publicKey, 100)],
+      preTask: null,
+    });
+
+    // The same distribution with an empty account in the place of the member's token account.
+    const walletAta = getAssociatedTokenAddressSync(mint, wallet.publicKey);
+    const other = Keypair.generate().publicKey;
+    await requeueNow(task, (own) => {
+      const compiled = own.transaction.compiledV0[0];
+      expect(compiled.accounts.map((a: PublicKey) => a.toBase58())).to.include(
+        walletAta.toBase58()
+      );
+      return {
+        transaction: {
+          compiledV0: [
+            {
+              ...compiled,
+              accounts: compiled.accounts.map((a: PublicKey) =>
+                a.equals(walletAta) ? other : a
+              ),
+            },
+          ],
+        },
+        freeTasks: own.freeTasks,
+      };
+    });
+
+    expect(await programErrorLogs(crank(task))).to.match(
+      /Error Code: InvalidRecipient\. Error Number: 6016\./
+    );
+    const acc = await program.account.miniFanoutV0.fetch(miniFanout);
+    expect(acc.shares[0].totalOwed.toNumber()).to.equal(0);
+  });
+
+  it("refuses free task accounts that the task run did not pass", async () => {
+    const wallet = Keypair.generate();
+    const { miniFanout, task } = await scheduledFanout({
+      seed: "own-free-task",
+      shares: [shareOf(wallet.publicKey, 100)],
+      preTask: null,
+    });
+
+    // The same distribution with one more writable account after the recipient. The account
+    // sits where the fanout reads its next task, before the free task that tuktuk passes.
+    const extra = Keypair.generate().publicKey;
+    await requeueNow(task, (own) => {
+      const compiled = own.transaction.compiledV0[0];
+      const at = compiled.numRwSigners + compiled.numRoSigners + compiled.numRw;
+      const shifted = (index: number) => (index >= at ? index + 1 : index);
+      return {
+        transaction: {
+          compiledV0: [
+            {
+              ...compiled,
+              numRw: compiled.numRw + 1,
+              accounts: [
+                ...compiled.accounts.slice(0, at),
+                extra,
+                ...compiled.accounts.slice(at),
+              ],
+              instructions: compiled.instructions.map((ix: any) => ({
+                ...ix,
+                programIdIndex: shifted(ix.programIdIndex),
+                accounts: Buffer.from([
+                  ...Array.from(ix.accounts as Buffer, shifted),
+                  at,
+                ]),
+              })),
+            },
+          ],
+        },
+        freeTasks: 1,
+      };
+    });
+
+    expect(await programErrorLogs(crank(task))).to.match(
+      /Error Code: InvalidCpiContext\. Error Number: 6010\./
+    );
+    const acc = await program.account.miniFanoutV0.fetch(miniFanout);
+    expect(acc.nextTask.toBase58()).to.equal(task.toBase58());
+  });
+
+  it("resizes a fanout that has no room for the next distribution time", async () => {
+    const wallet = Keypair.generate();
+    const walletAta = await ataWith(wallet.publicKey, 0);
+    const { miniFanout, task } = await scheduledFanout({
+      seed: "no-room",
+      shares: [shareOf(wallet.publicKey, 100)],
+      preTask: null,
+    });
+
+    // The account as it was before the field existed, with no spare bytes: it ends where the
+    // pre task ends, and it holds the rent minimum of that length.
+    const before = await ctx.banksClient.getAccount(miniFanout);
+    const encoded = await program.coder.accounts.encode(
+      "miniFanoutV0",
+      await program.account.miniFanoutV0.fetch(miniFanout)
+    );
+    const short = encoded.subarray(0, encoded.length - 8);
+    const rentOf = (length: number) =>
+      provider.connection.getMinimumBalanceForRentExemption(length);
+    ctx.setAccount(miniFanout, {
+      lamports: await rentOf(short.length),
+      data: short,
+      owner: new PublicKey(before!.owner),
+      executable: before!.executable,
+    });
+
+    const queued = await tuktukProgram.account.taskV0.fetch(task);
+    await warpTo(ctx, BigInt(queued.trigger.timestamp![0].toString()));
+    expect(await programErrorLogs(crank(task))).to.match(
+      /Error Code: AccountDidNotDeserialize\. Error Number: 3003\./
+    );
+
+    // Any payer can resize. `me` pays the transaction fee, so the payer's lamports move only
+    // by the rent of the added bytes.
+    const payer = Keypair.generate();
+    await send([
+      SystemProgram.transfer({
+        fromPubkey: me,
+        toPubkey: payer.publicKey,
+        lamports: 1000000000,
+      }),
+    ]);
+    await program.methods
+      .resizeMiniFanoutV0()
+      .accounts({ payer: payer.publicKey, miniFanout })
+      .signers([payer])
+      .rpc();
+
+    const resized = await ctx.banksClient.getAccount(miniFanout);
+    expect(resized!.data.length).to.equal(short.length + 8);
+    expect(Number(resized!.lamports)).to.equal(await rentOf(short.length + 8));
+    const paid = await ctx.banksClient.getAccount(payer.publicKey);
+    expect(Number(paid!.lamports)).to.equal(
+      1000000000 -
+        ((await rentOf(short.length + 8)) - (await rentOf(short.length)))
+    );
+    const acc = await program.account.miniFanoutV0.fetch(miniFanout);
+    expect(acc.nextDistributionAt.toNumber()).to.equal(0);
+
+    // A fanout that loads is left as it is.
+    await program.methods
+      .resizeMiniFanoutV0()
+      .accounts({ payer: me, miniFanout })
+      .rpc();
+    expect((await readAccount(ctx, miniFanout))!.length).to.equal(
+      short.length + 8
+    );
+
+    // The same task runs. The transfer gives the fanout its crank reward back, and it keeps
+    // this from being byte-identical to the transaction that just failed.
+    await send([
+      ComputeBudgetProgram.setComputeUnitLimit({ units: 1400000 }),
+      SystemProgram.transfer({
+        fromPubkey: me,
+        toPubkey: miniFanout,
+        lamports: 1000000000,
+      }),
+      ...(await runTask({ program: tuktukProgram, task, crankTurner: me })),
+    ]);
+    expect(Number(await tokenAmount(ctx, walletAta))).to.equal(FANOUT_AMOUNT);
   });
 
   it("clears a stale next pre task when it reschedules", async () => {
@@ -1144,10 +1470,6 @@ describe("mini-fanout under bankrun", () => {
 
   describe("a task at the recorded pre task address", () => {
     const ORACLE_URL = "https://hnt-rewards.oracle.helium.io/v1/tuktuk/asset";
-    const otherMemo = compileTransaction(
-      [createMemoInstruction("memo", [])],
-      []
-    );
     // Each shape a pre task takes, beside a different transaction of the same shape.
     const shapes = [
       {
@@ -1155,12 +1477,6 @@ describe("mini-fanout under bankrun", () => {
         preTask: { remoteV0: { url: `${ORACLE_URL}/1`, signer: ORACLE_SIGNER } },
         other: { remoteV0: { url: `${ORACLE_URL}/2`, signer: ORACLE_SIGNER } },
         otherAccounts: [],
-      },
-      {
-        shape: "compiled",
-        preTask: { compiledV0: [memoPreTask] },
-        other: { compiledV0: [otherMemo.transaction] },
-        otherAccounts: otherMemo.remainingAccounts,
       },
     ];
 
@@ -1289,9 +1605,10 @@ describe("mini-fanout under bankrun", () => {
             lamports: 1000000000,
           }),
         ]);
-        const { miniFanout, task } = await fanoutWithPreTask(seed, {
-          compiledV0: [memoPreTask],
-        });
+        const { miniFanout, task } = await fanoutWithPreTask(
+          seed,
+          remotePreTask
+        );
         const own = await tuktukProgram.account.taskV0.fetch(task);
         const taskQueueAuthority = taskQueueAuthorityKey(taskQueue, me)[0];
         await tuktukProgram.methods

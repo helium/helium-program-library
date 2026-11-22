@@ -13,7 +13,7 @@ use tuktuk_program::{
 };
 
 use crate::{
-  errors::ErrorCode, queue_authority_seeds, rent_refund_account, schedule_impl,
+  errors::ErrorCode, next_time_after, queue_authority_seeds, rent_refund_account, schedule_impl,
   schedule_task_v0::ScheduleTaskV0, state::*, task_names, task_runs, MiniFanoutShareArgV0,
   ScheduleTaskArgsV0, MAX_SHARES,
 };
@@ -100,6 +100,11 @@ pub fn handler<'info>(
       crate::errors::ErrorCode::InvalidSchedule
     })?;
     mini_fanout.schedule = schedule;
+    // The next distribution is due no later than the next time of the new schedule.
+    mini_fanout.next_distribution_at = mini_fanout.next_distribution_at.min(next_time_after(
+      &mini_fanout.schedule,
+      Clock::get()?.unix_timestamp,
+    )?);
   }
   resize_to_fit(
     &ctx.accounts.payer.to_account_info(),
