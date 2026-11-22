@@ -381,6 +381,7 @@ export const useAutomateHotspotClaims = ({
                 authority,
                 "entity_claim"
               )[0],
+              nextScheduleTask: cronJobAccount.nextScheduleTask,
             })
             .instruction()
         );

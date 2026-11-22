@@ -289,6 +289,7 @@ export const buildAutomationSetup = async ({
             authority,
             ENTITY_CLAIM_CRON_NAME
           )[0],
+          nextScheduleTask: cronJobAccount!.nextScheduleTask,
         })
         .instruction()
     );

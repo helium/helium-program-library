@@ -24,4 +24,6 @@ pub enum ErrorCode {
   RentRefundAccountNotWritable,
   #[msg("The marker is not closed")]
   MarkerNotRelinquished,
+  #[msg("Task queue is full")]
+  TaskQueueFull,
 }

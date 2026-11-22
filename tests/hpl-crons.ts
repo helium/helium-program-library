@@ -3,6 +3,7 @@ import { Program } from "@anchor-lang/core";
 import { VoterStakeRegistry } from "@helium/idls/lib/types/voter_stake_registry";
 import { NftProxy } from "@helium/modular-governance-idls/lib/types/nft_proxy";
 import { Proposal } from "@helium/modular-governance-idls/lib/types/proposal";
+import { cronJobKey, cronJobNameMappingKey } from "@helium/cron-sdk";
 import { init as initNftProxy } from "@helium/nft-proxy-sdk";
 import { init as initProposal } from "@helium/proposal-sdk";
 import {
@@ -46,6 +47,7 @@ import {
 } from "../packages/helium-sub-daos-sdk/src";
 import {
   delegationClaimBotKey,
+  entityCronAuthorityKey,
   epochTrackerKey,
   init as initHplCrons,
   queueAuthorityKey,
@@ -1824,6 +1826,150 @@ describe("hpl-crons", () => {
           accounts.findIndex((account) => account.equals(daoEpochInfo))
         ).to.be.within(firstWritable, firstWritable + numRw - 1);
       });
+    });
+  });
+
+  describe("requeue_entity_claim_cron_v0", () => {
+    let queueAuthority: PublicKey;
+
+    before(async () => {
+      [queueAuthority] = queueAuthorityKey(anchor.workspace.HplCrons.programId);
+      // An earlier suite of this file may have added the queue authority already.
+      const taskQueueAuthority = taskQueueAuthorityKey(
+        taskQueue,
+        queueAuthority
+      )[0];
+      if (!(await provider.connection.getAccountInfo(taskQueueAuthority))) {
+        await tuktukProgram.methods
+          .addQueueAuthorityV0()
+          .accounts({ payer: me, queueAuthority, taskQueue })
+          .rpc();
+      }
+    });
+
+    const firstFreeTask = async (queue: PublicKey) => {
+      const { taskBitmap, capacity } =
+        await tuktukProgram.account.taskQueueV0.fetch(queue);
+      return taskKey(
+        queue,
+        nextAvailableTaskIds(taskBitmap, 1, false, capacity)[0]
+      )[0];
+    };
+
+    // The localnet has no IDL account for the cron program, so this reads the two CronJobV0
+    // fields that a requeue writes from the account data.
+    const cronJobState = async (cronJob: PublicKey) => {
+      const { data } = (await provider.connection.getAccountInfo(cronJob))!;
+      // discriminator, id, user_cron_jobs, task_queue, authority,
+      // free_tasks_per_transaction, num_tasks_per_queue_call
+      let offset = 8 + 4 + 32 * 3 + 1 + 1;
+      // schedule, name
+      for (let i = 0; i < 2; i++) offset += 4 + data.readUInt32LE(offset);
+      // current_exec_ts, current_transaction_id, num_transactions, next_transaction_id
+      offset += 8 + 4 * 3;
+      return {
+        removedFromQueue: data[offset] === 1,
+        // bump_seed is the byte between the two fields.
+        nextScheduleTask: new PublicKey(
+          data.subarray(offset + 2, offset + 34)
+        ).toBase58(),
+      };
+    };
+
+    // Starts an entity claim cron for a new wallet and runs its schedule task. The cron job
+    // holds only its own rent, so it cannot pay the crank reward and it stands down.
+    const stoodDownCron = async () => {
+      const user = Keypair.generate();
+      const authority = entityCronAuthorityKey(user.publicKey)[0];
+      const cronJob = cronJobKey(authority, 0)[0];
+      const cronJobNameMapping = cronJobNameMappingKey(
+        authority,
+        "entity_claim"
+      )[0];
+      const task = await firstFreeTask(taskQueue);
+      await program.methods
+        // Each minute, so the schedule task can run at once.
+        .initEntityClaimCronV0({ schedule: "0 * * * * *" })
+        .accounts({
+          userAuthority: user.publicKey,
+          taskQueue,
+          cronJob,
+          task,
+          cronJobNameMapping,
+        })
+        .preInstructions([
+          ComputeBudgetProgram.setComputeUnitLimit({ units: 1400000 }),
+        ])
+        .signers([user])
+        .rpc({ skipPreflight: true, commitment: "confirmed" });
+      await sendInstructions(provider, [
+        ComputeBudgetProgram.setComputeUnitLimit({ units: 1400000 }),
+        ...(await runTask({ program: tuktukProgram, task, crankTurner: me })),
+      ]);
+      expect(await cronJobState(cronJob)).to.deep.eq({
+        removedFromQueue: true,
+        nextScheduleTask: PublicKey.default.toBase58(),
+      });
+      return { user, cronJob, cronJobNameMapping };
+    };
+
+    // Requeues `cron` on the first free task of `queue`, and returns that task.
+    const requeue = async (
+      {
+        user,
+        cronJob,
+        cronJobNameMapping,
+      }: { user: Keypair; cronJob: PublicKey; cronJobNameMapping: PublicKey },
+      queue: PublicKey
+    ) => {
+      const task = await firstFreeTask(queue);
+      const { nextScheduleTask } = await cronJobState(cronJob);
+      await program.methods
+        .requeueEntityClaimCronV0()
+        .accounts({
+          userAuthority: user.publicKey,
+          taskQueue: queue,
+          cronJob,
+          task,
+          cronJobNameMapping,
+          nextScheduleTask,
+        })
+        .preInstructions([
+          ComputeBudgetProgram.setComputeUnitLimit({ units: 1400000 }),
+        ])
+        .signers([user])
+        .rpc({ skipPreflight: true, commitment: "confirmed" });
+      return task;
+    };
+
+    it("requeues a stood-down cron and records the schedule task", async () => {
+      const cron = await stoodDownCron();
+
+      const task = await requeue(cron, taskQueue);
+
+      expect(await cronJobState(cron.cronJob)).to.deep.eq({
+        removedFromQueue: false,
+        nextScheduleTask: task.toBase58(),
+      });
+      expect(await provider.connection.getAccountInfo(task)).to.not.be.null;
+    });
+
+    it("refuses a second requeue while the schedule task is queued", async () => {
+      const cron = await stoodDownCron();
+      await requeue(cron, taskQueue);
+
+      expect(await errorOf(requeue(cron, taskQueue))).to.eq(
+        "CronJobNotRemovedFromQueue 6001"
+      );
+    });
+
+    it("refuses a requeue on a non-Helium queue", async () => {
+      const cron = await stoodDownCron();
+      const foreignQueue = await initForeignQueue([queueAuthority]);
+
+      expect(await errorOf(requeue(cron, foreignQueue))).to.eq(
+        "InvalidTaskQueue 6007"
+      );
     });
   });
 });

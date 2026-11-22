@@ -361,6 +361,8 @@ export const INSTRUCTION_CU_TABLE: Record<string, number> = {
   "hcrLPFgFUY6sCUKzqLWxXx5bntDiDCrAZVcrXfx9AHu:e84f95190fa03200": 9083,
   // hpl_crons.requeue_entity_claim_v1 (n=3749, med=26828, max=27552)
   "hcrLPFgFUY6sCUKzqLWxXx5bntDiDCrAZVcrXfx9AHu:76852f41b6df15f5": 27474,
+  // hpl_crons.requeue_entity_claim_cron_v0 (n=2, med=222731, max=222731) [localnet]
+  "hcrLPFgFUY6sCUKzqLWxXx5bntDiDCrAZVcrXfx9AHu:3c3b1b7914ef48fa": 222731,
   // hpl_crons.requeue_wallet_claim_v0 (n=870, med=25507, max=26591)
   "hcrLPFgFUY6sCUKzqLWxXx5bntDiDCrAZVcrXfx9AHu:30728631ae0f54d1": 26461,
   // hpl_crons.close_entity_claim_cron_v0 (n=11, med=33442, max=55887)

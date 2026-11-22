@@ -72,6 +72,7 @@ export async function run(args: any = process.argv) {
             authority,
             "entity_claim"
           )[0],
+          nextScheduleTask: cronJobAcc.nextScheduleTask,
         })
         .instruction(),
       SystemProgram.transfer({
