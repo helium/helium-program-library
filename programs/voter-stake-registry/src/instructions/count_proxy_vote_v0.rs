@@ -6,9 +6,8 @@ use modular_governance::{
     accounts::{ProposalConfigV0, ProposalV0},
   },
 };
-use shared_utils::resize_to_fit_pda;
 
-use crate::{error::VsrError, registrar_seeds, state::*};
+use crate::{error::VsrError, registrar_seeds, state::*, utils::resize_to_fit_pda_with_fallback};
 
 #[derive(Accounts)]
 pub struct CountProxyVoteV0<'info> {
@@ -74,6 +73,11 @@ pub struct CountProxyVoteV0<'info> {
 }
 
 pub fn handler(ctx: Context<CountProxyVoteV0>) -> Result<()> {
+  require!(
+    ctx.accounts.registrar.proposal_namespace == Pubkey::default()
+      || ctx.accounts.proposal.namespace == ctx.accounts.registrar.proposal_namespace,
+    VsrError::ProposalNamespaceNotAllowed
+  );
   let marker = &mut ctx.accounts.marker;
 
   marker.proposal = ctx.accounts.proposal.key();
@@ -183,8 +187,10 @@ pub fn handler(ctx: Context<CountProxyVoteV0>) -> Result<()> {
 
   ctx.accounts.position.registrar_paid_rent = u64::try_from(
     i64::try_from(ctx.accounts.position.registrar_paid_rent).unwrap()
-      + resize_to_fit_pda(
+      + resize_to_fit_pda_with_fallback(
         &ctx.accounts.registrar.to_account_info(),
+        &ctx.accounts.payer.to_account_info(),
+        &ctx.accounts.system_program.to_account_info(),
         &ctx.accounts.position,
       )?,
   )

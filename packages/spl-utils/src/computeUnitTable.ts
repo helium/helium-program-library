@@ -287,6 +287,8 @@ export const INSTRUCTION_CU_TABLE: Record<string, number> = {
   "hvsrNC3NKbcryqDs2DocYHZ9yPKEVzdSjQG6RVtK1s8:8a913c33b9a7a29e": 37226,
   // voter_stake_registry.proxied_vote_v1 (n=3, med=11519, max=11519) [localnet]
   "hvsrNC3NKbcryqDs2DocYHZ9yPKEVzdSjQG6RVtK1s8:beb055c81df8007f": 11519,
+  // voter_stake_registry.relinquish_foreign_vote_v0 (n=2, med=12767, max=12767) [localnet]
+  "hvsrNC3NKbcryqDs2DocYHZ9yPKEVzdSjQG6RVtK1s8:bfc166795030b24d": 12767,
   // voter_stake_registry.relinquish_vote_v1 (n=16, med=68798, max=75401);
   // mainnet costs ~2x the localnet sample it replaced
   "hvsrNC3NKbcryqDs2DocYHZ9yPKEVzdSjQG6RVtK1s8:8ec941e27088f866": 75401,
@@ -298,6 +300,8 @@ export const INSTRUCTION_CU_TABLE: Record<string, number> = {
   "hvsrNC3NKbcryqDs2DocYHZ9yPKEVzdSjQG6RVtK1s8:ade7d9e2b2f79057": 2995,
   // voter_stake_registry.transfer_v0 (n=5, med=25457, max=34455) [localnet]
   "hvsrNC3NKbcryqDs2DocYHZ9yPKEVzdSjQG6RVtK1s8:a2b6c16166557fbd": 34455,
+  // voter_stake_registry.update_registrar_namespace_v0 (n=8, med=3759, max=3759) [localnet]
+  "hvsrNC3NKbcryqDs2DocYHZ9yPKEVzdSjQG6RVtK1s8:13893275b9db0ab8": 3759,
   // voter_stake_registry.vote_v0 (n=1007, med=116367, max=350893);
   // cost scales with the proposal's choice count, so mainnet runs far above
   // the localnet sample it replaced

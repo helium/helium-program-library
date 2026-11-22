@@ -171,4 +171,8 @@ pub enum VsrError {
   NumActiveVotesChanged,
   #[msg("A repair can only lower the active vote count of a position")]
   NumActiveVotesRaised,
+  #[msg("Proposal namespace is not allowed by the registrar")]
+  ProposalNamespaceNotAllowed,
+  #[msg("Proposal is in the namespace of the registrar, or the registrar has no namespace")]
+  ProposalNamespaceNotForeign,
 }

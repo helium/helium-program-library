@@ -220,6 +220,73 @@ describe("voter-stake-registry", () => {
     return { position, mint: mintKeypair.publicKey };
   }
 
+  // Makes a proposal in `Voting` under the given namespace. The proposal program takes any
+  // signer as the namespace.
+  const createVotingProposal = async (
+    namespace: Keypair,
+    voteController: PublicKey
+  ): Promise<{ proposal: PublicKey; proposalConfig: PublicKey }> => {
+    const name = random();
+    const {
+      pubkeys: { proposalConfig },
+    } = await proposalProgram.methods
+      .initializeProposalConfigV0({
+        name,
+        voteController,
+        stateController: me,
+        onVoteHook: PublicKey.default,
+        authority: me,
+      })
+      .rpcAndKeys();
+    const proposal = proposalKey(
+      namespace.publicKey,
+      Buffer.from(name, "utf-8")
+    )[0];
+    await proposalProgram.methods
+      .initializeProposalV0({
+        seed: Buffer.from(name, "utf-8"),
+        maxChoicesPerVoter: 1,
+        name,
+        uri: "https://example.com",
+        choices: [
+          {
+            name: "Yes",
+            uri: null,
+          },
+          {
+            name: "No",
+            uri: null,
+          },
+        ],
+        tags: ["test", "tags"],
+      })
+      .accountsPartial({
+        namespace: namespace.publicKey,
+        proposal,
+        proposalConfig,
+      })
+      .signers([namespace])
+      .rpc({ skipPreflight: true });
+    await proposalProgram.methods
+      .updateStateV0({
+        newState: {
+          voting: {
+            startTs: new anchor.BN(new Date().valueOf() / 1000),
+          } as any,
+        },
+      })
+      .accountsPartial({ proposal, proposalConfig })
+      .rpc({ skipPreflight: true });
+
+    return { proposal, proposalConfig: proposalConfig as PublicKey };
+  };
+
+  const setProposalNamespace = async (proposalNamespace: PublicKey) =>
+    program.methods
+      .updateRegistrarNamespaceV0({ proposalNamespace })
+      .accountsPartial({ registrar, realmAuthority: me, payer: me })
+      .rpc({ skipPreflight: true });
+
   it("should configure a votingMint correctly", async () => {
     const registrarAcc = await program.account.registrar.fetch(registrar);
     console.log(registrarAcc.collection.toBase58());
@@ -263,6 +330,337 @@ describe("voter-stake-registry", () => {
       await getAssociatedTokenAddress(mint, me)
     );
     expect(bal.value.uiAmount).to.eq(1);
+  });
+
+  it("lets the realm authority set the proposal namespace of the registrar", async () => {
+    const proposalNamespace = Keypair.generate().publicKey;
+    const registrarBefore = await program.account.registrar.fetch(registrar);
+    expect(registrarBefore.proposalNamespace.toBase58()).to.eq(
+      PublicKey.default.toBase58()
+    );
+
+    await setProposalNamespace(proposalNamespace);
+
+    const registrarAcc = await program.account.registrar.fetch(registrar);
+    expect(registrarAcc.proposalNamespace.toBase58()).to.eq(
+      proposalNamespace.toBase58()
+    );
+    expect(registrarAcc.proxyConfig.toBase58()).to.eq(proxyConfig!.toBase58());
+  });
+
+  it("does not let another signer set the proposal namespace of the registrar", async () => {
+    const other = Keypair.generate();
+    // This refusal is what the test reads, so it runs preflight. See "should not allow me to
+    // vote twice".
+    await expect(
+      program.methods
+        .updateRegistrarNamespaceV0({ proposalNamespace: other.publicKey })
+        // Anchor resolves the realm authority from the registrar, so the test passes it.
+        .accountsPartial({
+          registrar,
+          realmAuthority: other.publicKey,
+          payer: me,
+        })
+        .signers([other])
+        .rpc()
+    ).to.eventually.be.rejectedWith(
+      /Error Code: ConstraintHasOne\. Error Number: 2001\./
+    );
+
+    const registrarAcc = await program.account.registrar.fetch(registrar);
+    expect(registrarAcc.proposalNamespace.toBase58()).to.eq(
+      PublicKey.default.toBase58()
+    );
+  });
+
+  describe("with a registrar at its rent floor", () => {
+    const payer = Keypair.generate();
+    const delegatee = Keypair.generate();
+    let position: PublicKey;
+    let mint: PublicKey;
+    let proxyAssignment: PublicKey;
+    let proposal: PublicKey;
+    let proposalConfig: PublicKey;
+    let registrarFloor: number;
+
+    const vote = (proposal: PublicKey, proposalConfig: PublicKey) =>
+      program.methods
+        .voteV0({ choice: 0 })
+        .accountsPartial({
+          payer: payer.publicKey,
+          registrar,
+          proposal,
+          proposalConfig,
+          position,
+          stateController: me,
+          onVoteHook: PublicKey.default,
+        })
+        .signers([payer]);
+
+    const proxiedVote = (proposal: PublicKey, proposalConfig: PublicKey) =>
+      program.methods
+        .proxiedVoteV0({ choice: 0 })
+        .accountsPartial({
+          payer: payer.publicKey,
+          proposal,
+          position,
+          voter: delegatee.publicKey,
+          proxyAssignment,
+          proposalConfig,
+          stateController: me,
+          onVoteHook: PublicKey.default,
+        })
+        .signers([delegatee, payer]);
+
+    const lamportsOf = async (account: PublicKey) =>
+      provider.connection.getBalance(account);
+
+    // The lamports that take the position from its balance before the vote to the rent
+    // minimum of its length after the vote. The RPC gives the rent minimum.
+    const positionGrowthSince = async (lamportsBefore: number) => {
+      const positionInfo = await provider.connection.getAccountInfo(position);
+      const rentMinimum =
+        await provider.connection.getMinimumBalanceForRentExemption(
+          positionInfo!.data.length
+        );
+      expect(positionInfo!.lamports).to.eq(rentMinimum);
+      return rentMinimum - lamportsBefore;
+    };
+
+    beforeEach(async () => {
+      // The registrar of the outer setup holds 1 SOL more than its rent. This one holds only
+      // its rent.
+      hntMint = await createMint(provider, 8, me, me);
+      await createAtaAndMint(provider, hntMint, toBN(223_000_000, 8));
+      const {
+        instruction: createRegistrar,
+        pubkeys: { registrar: rkey, collection: ckey },
+      } = await program.methods
+        .initializeRegistrarV0({
+          positionUpdateAuthority: null,
+        })
+        .accountsPartial({
+          realm,
+          realmGoverningTokenMint: hntMint,
+          proxyConfig,
+        })
+        .prepare();
+      registrar = rkey!;
+      collection = ckey!;
+      await sendInstructions(provider, [
+        createRegistrar,
+        await program.methods
+          .configureVotingMintV0({
+            idx: 0,
+            baselineVoteWeightScaledFactor: new anchor.BN(BASELINE * 1e9),
+            maxExtraLockupVoteWeightScaledFactor: new anchor.BN(SCALE * 1e9),
+            genesisVotePowerMultiplier: GENESIS_MULTIPLIER,
+            genesisVotePowerMultiplierExpirationTs: new anchor.BN(
+              oneWeekFromNow
+            ),
+            lockupSaturationSecs: new anchor.BN(MAX_LOCKUP),
+          })
+          .accountsPartial({
+            registrar,
+            mint: hntMint,
+          })
+          .remainingAccounts([
+            {
+              pubkey: hntMint,
+              isSigner: false,
+              isWritable: false,
+            },
+          ])
+          .instruction(),
+        SystemProgram.transfer({
+          fromPubkey: me,
+          toPubkey: payer.publicKey,
+          lamports: LAMPORTS_PER_SOL,
+        }),
+      ]);
+
+      ({ position, mint } = await createAndDeposit(10000, 200));
+      const {
+        pubkeys: { nextProxyAssignment },
+      } = await proxyProgram.methods
+        .assignProxyV0({
+          expirationTime: new anchor.BN(new Date().valueOf() / 1000 + 10000),
+        })
+        .accountsPartial({
+          proxyConfig,
+          asset: mint,
+          recipient: delegatee.publicKey,
+        })
+        .rpcAndKeys({ skipPreflight: true });
+      proxyAssignment = nextProxyAssignment!;
+      ({ proposal, proposalConfig } = await createVotingProposal(
+        Keypair.generate(),
+        registrar
+      ));
+
+      const registrarInfo = await provider.connection.getAccountInfo(registrar);
+      registrarFloor =
+        await provider.connection.getMinimumBalanceForRentExemption(
+          registrarInfo!.data.length
+        );
+      expect(registrarInfo!.lamports).to.eq(registrarFloor);
+    });
+
+    it("takes the position growth of a vote from the payer", async () => {
+      const positionLamports = await lamportsOf(position);
+      const payerLamports = await lamportsOf(payer.publicKey);
+
+      await vote(proposal, proposalConfig).rpc({ skipPreflight: true });
+
+      const growth = await positionGrowthSince(positionLamports);
+      expect(growth).to.be.gt(0);
+      expect(await lamportsOf(registrar)).to.eq(registrarFloor);
+      const positionAcc = await program.account.positionV0.fetch(position);
+      expect(positionAcc.numActiveVotes).to.eq(1);
+      expect(positionAcc.registrarPaidRent.toNumber()).to.eq(0);
+      const markerLamports = await lamportsOf(
+        voteMarkerKey(mint, proposal)[0]
+      );
+      expect(await lamportsOf(payer.publicKey)).to.eq(
+        payerLamports - markerLamports - growth
+      );
+    });
+
+    it("takes the position growth of a vote from the registrar only down to its rent floor", async () => {
+      await sendInstructions(provider, [
+        SystemProgram.transfer({
+          fromPubkey: me,
+          toPubkey: registrar,
+          lamports: 1000,
+        }),
+      ]);
+      const positionLamports = await lamportsOf(position);
+      const payerLamports = await lamportsOf(payer.publicKey);
+
+      await vote(proposal, proposalConfig).rpc({ skipPreflight: true });
+
+      const growth = await positionGrowthSince(positionLamports);
+      expect(growth).to.be.gt(1000);
+      expect(await lamportsOf(registrar)).to.eq(registrarFloor);
+      const positionAcc = await program.account.positionV0.fetch(position);
+      expect(positionAcc.registrarPaidRent.toNumber()).to.eq(1000);
+      const markerLamports = await lamportsOf(
+        voteMarkerKey(mint, proposal)[0]
+      );
+      expect(await lamportsOf(payer.publicKey)).to.eq(
+        payerLamports - markerLamports - (growth - 1000)
+      );
+    });
+
+    it("(v0) takes the marker rent and the position growth of a proxy vote from the payer", async () => {
+      const positionLamports = await lamportsOf(position);
+      const payerLamports = await lamportsOf(payer.publicKey);
+
+      await proxiedVote(proposal, proposalConfig).rpc({ skipPreflight: true });
+
+      const growth = await positionGrowthSince(positionLamports);
+      expect(growth).to.be.gt(0);
+      expect(await lamportsOf(registrar)).to.eq(registrarFloor);
+      const positionAcc = await program.account.positionV0.fetch(position);
+      expect(positionAcc.numActiveVotes).to.eq(1);
+      expect(positionAcc.registrarPaidRent.toNumber()).to.eq(0);
+      const marker = voteMarkerKey(mint, proposal)[0];
+      const markerAcc = await program.account.voteMarkerV0.fetch(marker);
+      expect(markerAcc.rentRefund.toBase58()).to.eq(payer.publicKey.toBase58());
+      expect(await lamportsOf(payer.publicKey)).to.eq(
+        payerLamports - (await lamportsOf(marker)) - growth
+      );
+    });
+
+    it("(v0) takes the position growth of a proxy vote from the registrar only down to its rent floor, after the marker rent", async () => {
+      await proxiedVote(proposal, proposalConfig).rpc({ skipPreflight: true });
+      // Both proposals have 2 choices, so the 2 markers have the same rent.
+      const markerLamports = await lamportsOf(voteMarkerKey(mint, proposal)[0]);
+      const { proposal: proposal2, proposalConfig: proposalConfig2 } =
+        await createVotingProposal(Keypair.generate(), registrar);
+      await sendInstructions(provider, [
+        SystemProgram.transfer({
+          fromPubkey: me,
+          toPubkey: registrar,
+          lamports: markerLamports + 1000,
+        }),
+        SystemProgram.transfer({
+          fromPubkey: me,
+          toPubkey: delegatee.publicKey,
+          lamports: LAMPORTS_PER_SOL,
+        }),
+      ]);
+      const positionLamports = await lamportsOf(position);
+      const voterLamports = await lamportsOf(delegatee.publicKey);
+
+      // The voter is the payer here.
+      await program.methods
+        .proxiedVoteV0({ choice: 0 })
+        .accountsPartial({
+          payer: delegatee.publicKey,
+          proposal: proposal2,
+          position,
+          voter: delegatee.publicKey,
+          proxyAssignment,
+          proposalConfig: proposalConfig2,
+          stateController: me,
+          onVoteHook: PublicKey.default,
+        })
+        .signers([delegatee])
+        .rpc({ skipPreflight: true });
+
+      const growth = await positionGrowthSince(positionLamports);
+      expect(growth).to.be.gt(1000);
+      expect(await lamportsOf(registrar)).to.eq(registrarFloor);
+      const positionAcc = await program.account.positionV0.fetch(position);
+      expect(positionAcc.numActiveVotes).to.eq(2);
+      expect(positionAcc.registrarPaidRent.toNumber()).to.eq(1000);
+      const marker2 = voteMarkerKey(mint, proposal2)[0];
+      const markerAcc = await program.account.voteMarkerV0.fetch(marker2);
+      expect(markerAcc.rentRefund.toBase58()).to.eq(registrar.toBase58());
+      expect(await lamportsOf(marker2)).to.eq(markerLamports);
+      expect(await lamportsOf(delegatee.publicKey)).to.eq(
+        voterLamports - (growth - 1000)
+      );
+    });
+
+    it("(v1) takes the marker rent and the position growth of a counted proxy vote from the payer", async () => {
+      await program.methods
+        .proxiedVoteV1({ choice: 0 })
+        .accountsPartial({ proposal, voter: delegatee.publicKey })
+        .signers([delegatee])
+        .rpc({ skipPreflight: true });
+      const positionLamports = await lamportsOf(position);
+      const payerLamports = await lamportsOf(payer.publicKey);
+
+      await program.methods
+        .countProxyVoteV0()
+        .accountsPartial({
+          payer: payer.publicKey,
+          proposal,
+          position,
+          voter: delegatee.publicKey,
+          proxyAssignment,
+          proposalConfig,
+          stateController: me,
+          onVoteHook: PublicKey.default,
+        })
+        .signers([payer])
+        .rpc({ skipPreflight: true });
+
+      const growth = await positionGrowthSince(positionLamports);
+      expect(growth).to.be.gt(0);
+      expect(await lamportsOf(registrar)).to.eq(registrarFloor);
+      const positionAcc = await program.account.positionV0.fetch(position);
+      expect(positionAcc.numActiveVotes).to.eq(1);
+      expect(positionAcc.registrarPaidRent.toNumber()).to.eq(0);
+      const marker = voteMarkerKey(mint, proposal)[0];
+      const markerAcc = await program.account.voteMarkerV0.fetch(marker);
+      expect(markerAcc.rentRefund.toBase58()).to.eq(payer.publicKey.toBase58());
+      expect(await lamportsOf(payer.publicKey)).to.eq(
+        payerLamports - (await lamportsOf(marker)) - growth
+      );
+    });
   });
 
   describe("with proposal", async () => {
@@ -445,6 +843,293 @@ describe("voter-stake-registry", () => {
           acc.choices[0].weight,
           0.00001
         );
+      });
+    });
+
+    describe("with a proposal in another namespace", () => {
+      const delegatee = Keypair.generate();
+      const foreignNamespace = Keypair.generate();
+      let position: PublicKey;
+      let mint: PublicKey;
+      let proxyAssignment: PublicKey;
+      let foreignProposal: PublicKey;
+      let foreignProposalConfig: PublicKey;
+
+      const vote = (proposal: PublicKey, proposalConfig: PublicKey) =>
+        program.methods.voteV0({ choice: 0 }).accountsPartial({
+          registrar,
+          proposal,
+          proposalConfig,
+          position,
+          stateController: me,
+          onVoteHook: PublicKey.default,
+        });
+
+      const proxiedVote = (proposal: PublicKey, proposalConfig: PublicKey) =>
+        program.methods
+          .proxiedVoteV0({ choice: 0 })
+          .accountsPartial({
+            proposal,
+            position,
+            voter: delegatee.publicKey,
+            proxyAssignment,
+            proposalConfig,
+            stateController: me,
+            onVoteHook: PublicKey.default,
+          })
+          .signers([delegatee]);
+
+      const proxiedVoteV1 = (proposal: PublicKey) =>
+        program.methods
+          .proxiedVoteV1({ choice: 0 })
+          .accountsPartial({ proposal, voter: delegatee.publicKey })
+          .signers([delegatee]);
+
+      const countProxyVote = (proposal: PublicKey, proposalConfig: PublicKey) =>
+        program.methods.countProxyVoteV0().accountsPartial({
+          proposal,
+          position,
+          voter: delegatee.publicKey,
+          proxyAssignment,
+          proposalConfig,
+          stateController: me,
+          onVoteHook: PublicKey.default,
+        });
+
+      const relinquishForeignVote = (
+        proposal: PublicKey,
+        owner: PublicKey,
+        rentRefund: PublicKey
+      ) =>
+        program.methods.relinquishForeignVoteV0().accountsPartial({
+          registrar,
+          position,
+          mint,
+          tokenAccount: getAssociatedTokenAddressSync(mint, me),
+          owner,
+          marker: voteMarkerKey(mint, proposal)[0],
+          proposal,
+          rentRefund,
+        });
+
+      beforeEach(async () => {
+        ({ position, mint } = await createAndDeposit(10000, 200));
+        const {
+          pubkeys: { nextProxyAssignment },
+        } = await proxyProgram.methods
+          .assignProxyV0({
+            expirationTime: new anchor.BN(new Date().valueOf() / 1000 + 10000),
+          })
+          .accountsPartial({
+            proxyConfig,
+            asset: mint,
+            recipient: delegatee.publicKey,
+          })
+          .rpcAndKeys({ skipPreflight: true });
+        proxyAssignment = nextProxyAssignment!;
+        ({ proposal: foreignProposal, proposalConfig: foreignProposalConfig } =
+          await createVotingProposal(foreignNamespace, registrar));
+      });
+
+      it("allows a vote on it while the registrar has no proposal namespace", async () => {
+        await vote(foreignProposal, foreignProposalConfig).rpc({
+          skipPreflight: true,
+        });
+
+        const positionAcc = await program.account.positionV0.fetch(position);
+        expect(positionAcc.numActiveVotes).to.eq(1);
+        const markerAcc = await program.account.voteMarkerV0.fetch(
+          voteMarkerKey(mint, foreignProposal)[0]
+        );
+        expect(markerAcc.choices).to.deep.eq([0]);
+      });
+
+      // These refusals are what the tests read, so they run preflight. See "should not allow
+      // me to vote twice".
+      it("allows a vote only on a proposal in the proposal namespace of the registrar", async () => {
+        await setProposalNamespace(me);
+
+        await expect(
+          vote(foreignProposal, foreignProposalConfig).rpc()
+        ).to.eventually.be.rejectedWith(
+          /Error Code: ProposalNamespaceNotAllowed\. Error Number: 6065\./
+        );
+        expect(
+          await program.account.voteMarkerV0.fetchNullable(
+            voteMarkerKey(mint, foreignProposal)[0]
+          )
+        ).to.be.null;
+
+        await vote(proposal!, proposalConfig!).rpc({ skipPreflight: true });
+        const positionAcc = await program.account.positionV0.fetch(position);
+        expect(positionAcc.numActiveVotes).to.eq(1);
+      });
+
+      it("(v0) allows a proxy vote only on a proposal in the proposal namespace of the registrar", async () => {
+        await setProposalNamespace(me);
+
+        await expect(
+          proxiedVote(foreignProposal, foreignProposalConfig).rpc()
+        ).to.eventually.be.rejectedWith(
+          /Error Code: ProposalNamespaceNotAllowed\. Error Number: 6065\./
+        );
+        expect(
+          await program.account.voteMarkerV0.fetchNullable(
+            voteMarkerKey(mint, foreignProposal)[0]
+          )
+        ).to.be.null;
+
+        await proxiedVote(proposal!, proposalConfig!).rpc({
+          skipPreflight: true,
+        });
+        const positionAcc = await program.account.positionV0.fetch(position);
+        expect(positionAcc.numActiveVotes).to.eq(1);
+      });
+
+      it("(v1) counts a proxy vote only on a proposal in the proposal namespace of the registrar", async () => {
+        await setProposalNamespace(me);
+
+        await proxiedVoteV1(foreignProposal).rpc({ skipPreflight: true });
+        await expect(
+          countProxyVote(foreignProposal, foreignProposalConfig).rpc()
+        ).to.eventually.be.rejectedWith(
+          /Error Code: ProposalNamespaceNotAllowed\. Error Number: 6065\./
+        );
+        expect(
+          await program.account.voteMarkerV0.fetchNullable(
+            voteMarkerKey(mint, foreignProposal)[0]
+          )
+        ).to.be.null;
+
+        await proxiedVoteV1(proposal!).rpc({ skipPreflight: true });
+        await countProxyVote(proposal!, proposalConfig!).rpc({
+          skipPreflight: true,
+        });
+        const positionAcc = await program.account.positionV0.fetch(position);
+        expect(positionAcc.numActiveVotes).to.eq(1);
+      });
+
+      it("returns the marker rent to the registrar when the owner relinquishes a proxy vote on it", async () => {
+        await proxiedVote(foreignProposal, foreignProposalConfig).rpc({
+          skipPreflight: true,
+        });
+        const marker = voteMarkerKey(mint, foreignProposal)[0];
+        const markerAcc = await program.account.voteMarkerV0.fetch(marker);
+        expect(markerAcc.rentRefund.toBase58()).to.eq(registrar.toBase58());
+        const markerLamports = await provider.connection.getBalance(marker);
+        await setProposalNamespace(me);
+        const registrarBalance = await provider.connection.getBalance(
+          registrar
+        );
+
+        await relinquishForeignVote(foreignProposal, me, registrar).rpc({
+          skipPreflight: true,
+        });
+
+        expect(await provider.connection.getBalance(registrar)).to.eq(
+          registrarBalance + markerLamports
+        );
+        expect(await program.account.voteMarkerV0.fetchNullable(marker)).to.be
+          .null;
+        const positionAcc = await program.account.positionV0.fetch(position);
+        expect(positionAcc.numActiveVotes).to.eq(0);
+      });
+
+      describe("with a vote on it", () => {
+        let marker: PublicKey;
+
+        beforeEach(async () => {
+          await vote(foreignProposal, foreignProposalConfig).rpc({
+            skipPreflight: true,
+          });
+          marker = voteMarkerKey(mint, foreignProposal)[0];
+        });
+
+        it("lets the owner relinquish the vote after the registrar has a proposal namespace", async () => {
+          await setProposalNamespace(me);
+          await program.methods
+            .setTimeOffsetV0(new anchor.BN(201 * SECS_PER_DAY))
+            .accountsPartial({ registrar })
+            .rpc({ skipPreflight: true });
+          const positionBefore = await program.account.positionV0.fetch(
+            position
+          );
+          expect(positionBefore.numActiveVotes).to.eq(1);
+          expect(
+            positionBefore.recentProposals.map((p) => p.proposal.toBase58())
+          ).to.deep.eq([foreignProposal.toBase58()]);
+          // The lockup is over, so only the vote holds the tokens. This refusal is what the
+          // test reads, so it runs preflight. See "should not allow me to vote twice".
+          await expect(
+            program.methods
+              .withdrawV0({ amount: toBN(10000, 8) })
+              .accountsPartial({ position, depositMint: hntMint })
+              .rpc()
+          ).to.eventually.be.rejectedWith(
+            /caused by account: position\. Error Code: ConstraintRaw\. Error Number: 2003\./
+          );
+
+          await relinquishForeignVote(foreignProposal, me, me).rpc({
+            skipPreflight: true,
+          });
+
+          const positionAcc = await program.account.positionV0.fetch(position);
+          expect(positionAcc.numActiveVotes).to.eq(0);
+          expect(positionAcc.recentProposals).to.be.empty;
+          expect(await program.account.voteMarkerV0.fetchNullable(marker)).to.be
+            .null;
+          await program.methods
+            .withdrawV0({ amount: toBN(10000, 8) })
+            .accountsPartial({ position, depositMint: hntMint })
+            .rpc({ skipPreflight: true });
+          expect(
+            (
+              await program.account.positionV0.fetch(position)
+            ).amountDepositedNative.toNumber()
+          ).to.eq(0);
+        });
+
+        // These refusals are what the tests read, so they run preflight. See "should not
+        // allow me to vote twice".
+        it("does not let the owner relinquish the vote while the registrar has no proposal namespace", async () => {
+          await expect(
+            relinquishForeignVote(foreignProposal, me, me).rpc()
+          ).to.eventually.be.rejectedWith(
+            /Error Code: ProposalNamespaceNotForeign\. Error Number: 6066\./
+          );
+
+          const positionAcc = await program.account.positionV0.fetch(position);
+          expect(positionAcc.numActiveVotes).to.eq(1);
+        });
+
+        it("does not let the owner relinquish the vote when the proposal is in the proposal namespace of the registrar", async () => {
+          await setProposalNamespace(foreignNamespace.publicKey);
+
+          await expect(
+            relinquishForeignVote(foreignProposal, me, me).rpc()
+          ).to.eventually.be.rejectedWith(
+            /Error Code: ProposalNamespaceNotForeign\. Error Number: 6066\./
+          );
+
+          const positionAcc = await program.account.positionV0.fetch(position);
+          expect(positionAcc.numActiveVotes).to.eq(1);
+        });
+
+        it("does not let another signer relinquish the vote", async () => {
+          const other = Keypair.generate();
+          await setProposalNamespace(me);
+
+          await expect(
+            relinquishForeignVote(foreignProposal, other.publicKey, me)
+              .signers([other])
+              .rpc()
+          ).to.eventually.be.rejectedWith(
+            /Error Code: ConstraintTokenOwner\. Error Number: 2015\./
+          );
+
+          const positionAcc = await program.account.positionV0.fetch(position);
+          expect(positionAcc.numActiveVotes).to.eq(1);
+        });
       });
     });
 

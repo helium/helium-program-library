@@ -200,6 +200,7 @@ pub fn handler(ctx: Context<InitializeRegistrarV0>, args: InitializeRegistrarArg
     reserved1: [0; 4],
     reserved2: [0; 3],
     voting_mints: Vec::new(),
+    proposal_namespace: Pubkey::default(),
     proxy_config: ctx
       .accounts
       .proxy_config
