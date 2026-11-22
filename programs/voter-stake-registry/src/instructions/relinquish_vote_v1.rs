@@ -68,12 +68,18 @@ pub fn handler(ctx: Context<RelinquishVoteV1>, args: RelinquishVoteArgsV1) -> Re
   let marker = &mut ctx.accounts.marker;
   marker.proposal = ctx.accounts.proposal.key();
   marker.voter = ctx.accounts.voter.key();
-  ctx.accounts.position.num_active_votes -= 1;
+  marker.proxy_index = 0;
 
   require!(
     marker.choices.contains(&args.choice),
     VsrError::NoVoteForThisChoice
   );
+  ctx.accounts.position.num_active_votes = ctx
+    .accounts
+    .position
+    .num_active_votes
+    .checked_sub(1)
+    .ok_or(VsrError::NoVoteForThisChoice)?;
 
   marker.choices = marker
     .choices

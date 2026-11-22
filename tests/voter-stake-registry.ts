@@ -1540,6 +1540,102 @@ describe("voter-stake-registry", () => {
         expect(markerA?.proxyIndex).to.eq(0);
       });
 
+      describe("after the owner relinquishes a counted proxy vote", () => {
+        let marker: PublicKey;
+
+        const countProxyVote = () =>
+          program.methods.countProxyVoteV0().accountsPartial({
+            proposal,
+            position,
+            voter: delegatee.publicKey,
+            proxyAssignment,
+            proposalConfig,
+            stateController: me,
+            onVoteHook: PublicKey.default,
+          });
+
+        const relinquishVote = () =>
+          program.methods.relinquishVoteV1({ choice: 0 }).accountsPartial({
+            proposal,
+            position,
+            stateController: me,
+            onVoteHook: PublicKey.default,
+            proposalConfig,
+            registrar,
+          });
+
+        beforeEach(async () => {
+          await program.methods
+            .proxiedVoteV1({ choice: 0 })
+            .accountsPartial({ proposal, voter: delegatee.publicKey })
+            .signers([delegatee])
+            .rpc({ skipPreflight: true });
+          await countProxyVote().rpc({ skipPreflight: true });
+          marker = voteMarkerKey(mint, proposal!)[0];
+          // The assignment of the first proxy after the owner has index 1.
+          const markerAcc = await program.account.voteMarkerV0.fetch(marker);
+          expect(markerAcc.proxyIndex).to.eq(1);
+
+          await relinquishVote().rpc({ skipPreflight: true });
+        });
+
+        it("gives the marker to the owner", async () => {
+          const markerAcc = await program.account.voteMarkerV0.fetch(marker);
+          expect(markerAcc.choices).to.be.empty;
+          expect(markerAcc.voter.toBase58()).to.eq(me.toBase58());
+          expect(markerAcc.proxyIndex).to.eq(0);
+        });
+
+        it("does not count the proxy vote again", async () => {
+          await expect(
+            countProxyVote().rpc()
+          ).to.eventually.be.rejectedWith(
+            /AnchorError caused by account: proxy_assignment\. Error Code: ConstraintRaw\. Error Number: 2003\./
+          );
+
+          const markerAcc = await program.account.voteMarkerV0.fetch(marker);
+          expect(markerAcc.choices).to.be.empty;
+          const acct = await proposalProgram.account.proposalV0.fetch(
+            proposal!
+          );
+          expect(acct.choices[0].weight.toNumber()).to.eq(0);
+          const positionAcc = await program.account.positionV0.fetch(position);
+          expect(positionAcc.numActiveVotes).to.eq(0);
+        });
+
+        it("does not let the proxy relinquish the vote", async () => {
+          await expect(
+            program.methods
+              .proxiedRelinquishVoteV0({ choice: 0 })
+              .accountsPartial({
+                mint,
+                proposal,
+                position,
+                voter: delegatee.publicKey,
+                proxyAssignment,
+                proposalConfig,
+                stateController: me,
+                onVoteHook: PublicKey.default,
+              })
+              .signers([delegatee])
+              .rpc()
+          ).to.eventually.be.rejectedWith(
+            /AnchorError caused by account: proxy_assignment\. Error Code: ConstraintRaw\. Error Number: 2003\./
+          );
+        });
+
+        it("does not let the owner relinquish a choice that is not on the marker", async () => {
+          await expect(
+            relinquishVote().rpc()
+          ).to.eventually.be.rejectedWith(
+            /Error Code: NoVoteForThisChoice\. Error Number: 6059\./
+          );
+
+          const positionAcc = await program.account.positionV0.fetch(position);
+          expect(positionAcc.numActiveVotes).to.eq(0);
+        });
+      });
+
       it("allows the original owner to undelegate", async () => {
         const toUnProxy = proxyAssignmentKey(
           proxyConfig!,
