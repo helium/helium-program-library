@@ -1,5 +1,6 @@
 import { publicProcedure } from "../../../procedures";
 import { planSolTransfer } from "./helpers/plan-sol-transfer";
+import { carriedPreTask } from "./helpers/carried-pre-task";
 import { env } from "@/lib/env";
 import { createSolanaConnection, getCluster, loadKeypair } from "@/lib/solana";
 import { connectToDb } from "@/lib/utils/db";
@@ -94,7 +95,7 @@ import {
   getClientIp,
   parseRateLimit,
 } from "@/lib/utils/rate-limit";
-import { TASK_QUEUE_ID } from "@/lib/constants/tuktuk";
+import { preTaskUrl, TASK_QUEUE_ID } from "@/lib/constants/tuktuk";
 import { AssetOwner, HotspotOwnership } from "@/lib/models/hotspot";
 import { Recipient } from "@/lib/models/recipient";
 import { MiniFanout } from "@/lib/models/mini-fanout";
@@ -686,7 +687,11 @@ export const migrate = publicProcedure.migration.migrate.handler(
             seed: assetPubkey.toBuffer(),
             shares: newShares,
             schedule: miniFanoutAccount.schedule,
-            preTask: miniFanoutAccount.preTask,
+            preTask: carriedPreTask({
+              preTask: miniFanoutAccount.preTask,
+              url: preTaskUrl(assetId),
+              signer: new PublicKey(env.ORACLE_SIGNER),
+            }),
           })
           .accounts({
             payer: feePayer,
