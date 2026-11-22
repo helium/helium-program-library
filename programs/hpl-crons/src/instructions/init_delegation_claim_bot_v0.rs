@@ -4,7 +4,7 @@ use helium_sub_daos::DelegatedPositionV0;
 use tuktuk_program::TaskQueueV0;
 use voter_stake_registry::state::PositionV0;
 
-use crate::DelegationClaimBotV0;
+use crate::{error::ErrorCode, DelegationClaimBotV0, HELIUM_TASK_QUEUE};
 
 #[derive(Accounts)]
 pub struct InitDelegationClaimBotV0<'info> {
@@ -18,6 +18,7 @@ pub struct InitDelegationClaimBotV0<'info> {
     space = 8 + 60 + DelegationClaimBotV0::INIT_SPACE,
   )]
   pub delegation_claim_bot: Box<Account<'info, DelegationClaimBotV0>>,
+  #[account(constraint = task_queue.key() == HELIUM_TASK_QUEUE @ ErrorCode::InvalidTaskQueue)]
   pub task_queue: Box<Account<'info, TaskQueueV0>>,
   #[account(
     has_one = position,

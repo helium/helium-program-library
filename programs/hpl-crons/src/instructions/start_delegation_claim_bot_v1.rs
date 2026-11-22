@@ -20,7 +20,7 @@ use tuktuk_program::{
 use super::FIFTEEN_MINUTES;
 use crate::{
   error::ErrorCode, rent_refund_account, task_names, DelegationClaimBotV0,
-  StartDelegationClaimBotArgsV0, EPOCH_LENGTH,
+  StartDelegationClaimBotArgsV0, EPOCH_LENGTH, HELIUM_TASK_QUEUE,
 };
 
 const HNT_EPOCH: u64 = 20117;
@@ -42,7 +42,7 @@ pub struct StartDelegationClaimBotV1<'info> {
     has_one = rent_refund,
   )]
   pub delegation_claim_bot: Box<Account<'info, DelegationClaimBotV0>>,
-  #[account(mut)]
+  #[account(mut, constraint = task_queue.key() == HELIUM_TASK_QUEUE @ ErrorCode::InvalidTaskQueue)]
   pub task_queue: Box<Account<'info, TaskQueueV0>>,
   #[account(
     seeds = [b"task_queue_authority", task_queue.key().as_ref(), queue_authority.key().as_ref()],

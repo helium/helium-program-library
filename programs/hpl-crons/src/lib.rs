@@ -12,6 +12,30 @@ pub use state::*;
 
 declare_id!("hcrLPFgFUY6sCUKzqLWxXx5bntDiDCrAZVcrXfx9AHu");
 
+// A TESTING build substitutes test values for production ones, so it must never be
+// mistaken for a deployable program on any cluster. TESTING on its own can arrive from an
+// inherited environment; HELIUM_TEST_BUILD is set only by a build that means to be a test
+// build. A deployable program refuses to compile when the two disagree.
+#[cfg(all(not(feature = "no-entrypoint"), not(feature = "idl-build"), not(test)))]
+const _: () = {
+  if option_env!("TESTING").is_some() && option_env!("HELIUM_TEST_BUILD").is_none() {
+    panic!(
+      "TESTING is set without HELIUM_TEST_BUILD; a deployable program must not use test values. A deliberate test build sets both."
+    );
+  }
+};
+
+const TESTING: bool = option_env!("TESTING").is_some();
+/// The Helium task queue: tuktuk queue id 0 under config HGBov…, on every cluster.
+/// A test build uses the first queue a fresh localnet creates: id 14, because the dumped
+/// config accounts/HGBovqKte26DbEMBma3T1TvvdmAFYSSgjncRoKECqfXq.json has next_task_queue_id = 14.
+/// If that dump is refreshed, recompute this value.
+pub const HELIUM_TASK_QUEUE: Pubkey = if TESTING {
+  pubkey!("BqeunqUKRY9p9anSvzXmwcfTZUHFWVEJbeei73NGmWPk")
+} else {
+  pubkey!("H39gEszvsi6AT4rYBiJTuZHJSF5hMHy6CKGTd7wzhsg7")
+};
+
 const EPOCH_LENGTH: u64 = 60 * 60 * 24;
 
 pub fn current_epoch(unix_timestamp: i64) -> u64 {

@@ -15,7 +15,7 @@ use tuktuk_program::{
 };
 
 use super::FIFTEEN_MINUTES;
-use crate::{error::ErrorCode, DelegationClaimBotV0, EPOCH_LENGTH};
+use crate::{error::ErrorCode, DelegationClaimBotV0, EPOCH_LENGTH, HELIUM_TASK_QUEUE};
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Default)]
 pub struct StartDelegationClaimBotArgsV0 {
@@ -39,7 +39,7 @@ pub struct StartDelegationClaimBotV0<'info> {
     constraint = !delegation_claim_bot.queued @ ErrorCode::TaskAlreadyExists,
   )]
   pub delegation_claim_bot: Box<Account<'info, DelegationClaimBotV0>>,
-  #[account(mut)]
+  #[account(mut, constraint = task_queue.key() == HELIUM_TASK_QUEUE @ ErrorCode::InvalidTaskQueue)]
   pub task_queue: Box<Account<'info, TaskQueueV0>>,
   #[account(
     seeds = [b"task_queue_authority", task_queue.key().as_ref(), queue_authority.key().as_ref()],

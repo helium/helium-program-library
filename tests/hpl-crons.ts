@@ -90,7 +90,14 @@ describe("hpl-crons", () => {
     const config = await tuktukProgram.account.tuktukConfigV0.fetch(
       tuktukConfig
     );
+    expect(config.nextTaskQueueId).to.eq(
+      14,
+      "hpl-crons tests need a fresh validator: HELIUM_TASK_QUEUE is queue id 14 in a TESTING build"
+    );
     taskQueue = taskQueueKey(tuktukConfig, config.nextTaskQueueId)[0];
+    expect(taskQueue.toBase58()).to.eq(
+      "BqeunqUKRY9p9anSvzXmwcfTZUHFWVEJbeei73NGmWPk"
+    );
     await tuktukProgram.methods
       .initializeTaskQueueV0({
         name: taskQueueName,
@@ -225,6 +232,51 @@ describe("hpl-crons", () => {
       new VersionedTransaction(message),
       { commitment: "confirmed", replaceRecentBlockhash: true }
     );
+  };
+
+  /** The anchor error name and number of a failed run. */
+  const errorOf = async (run: Promise<unknown>) => {
+    try {
+      await run;
+    } catch (e: any) {
+      const errorCode = e?.error?.errorCode;
+      // Anything without an anchor error code is an infra failure, not a program verdict.
+      if (!errorCode) throw e;
+      return `${errorCode.code} ${errorCode.number}`;
+    }
+  };
+
+  // Creates the next task queue, which is not the Helium task queue, with `authorities` as its
+  // queue authorities.
+  const initForeignQueue = async (authorities: PublicKey[]) => {
+    const config = await tuktukProgram.account.tuktukConfigV0.fetch(
+      tuktukConfig
+    );
+    const name = `foreign-${Math.random().toString(36).substring(2, 15)}`;
+    const queue = taskQueueKey(tuktukConfig, config.nextTaskQueueId)[0];
+    await tuktukProgram.methods
+      .initializeTaskQueueV0({
+        name,
+        minCrankReward: new anchor.BN(1),
+        capacity: 100,
+        lookupTables: [],
+        staleTaskAge: 10000,
+      })
+      .accounts({
+        tuktukConfig,
+        payer: me,
+        updateAuthority: me,
+        taskQueue: queue,
+        taskQueueNameMapping: taskQueueNameMappingKey(tuktukConfig, name)[0],
+      })
+      .rpc();
+    for (const queueAuthority of authorities) {
+      await tuktukProgram.methods
+        .addQueueAuthorityV0()
+        .accounts({ payer: me, queueAuthority, taskQueue: queue })
+        .rpc();
+    }
+    return queue;
   };
 
   // Regression test for the mainnet outage where queue_end_epoch blew the 32KB
@@ -394,6 +446,29 @@ describe("hpl-crons", () => {
     expect(epochAfter.toString()).to.equal(
       epochBefore.add(new anchor.BN(1)).toString()
     );
+  });
+
+  it("refuses to point the tracker at a non-Helium queue", async () => {
+    const [epochTracker] = epochTrackerKey(dao);
+    const foreignQueue = await initForeignQueue([]);
+
+    expect(
+      await errorOf(
+        program.methods
+          .updateEpochTracker({
+            epoch: null,
+            authority: null,
+            taskQueue: foreignQueue,
+          })
+          .accountsStrict({
+            authority: me,
+            epochTracker,
+          })
+          .rpc({ skipPreflight: true, commitment: "confirmed" })
+      )
+    ).to.eq("InvalidTaskQueue 6007");
+    const tracker = await program.account.epochTrackerV0.fetch(epochTracker);
+    expect(tracker.taskQueue.toBase58()).to.eq(taskQueue.toBase58());
   });
 
   describe("queue authority task rent", () => {
@@ -587,6 +662,76 @@ describe("hpl-crons", () => {
             .rpc({ skipPreflight: true }),
         );
       });
+
+      // The queue's owner adds the queue authority to it, so only the address of the queue
+      // is left to refuse it.
+      it("refuses each float-paid queue instruction on a non-Helium queue", async () => {
+        const foreignQueue = await initForeignQueue([queueAuthority]);
+        const tasks = [0, 1, 2, 3].map((id) => taskKey(foreignQueue, id)[0]);
+        const triggerTs = new anchor.BN(0);
+
+        const refusals = {
+          queue_wallet_claim_v0: await errorOf(
+            program.methods
+              .queueWalletClaimV0({ freeTaskId: 0 })
+              .accounts({
+                payer: me,
+                wallet: me,
+                taskQueue: foreignQueue,
+                task: tasks[0],
+              })
+              .rpc({ skipPreflight: true, commitment: "confirmed" }),
+          ),
+          queue_proxy_vote_v0: await errorOf(
+            program.methods
+              .queueProxyVoteV0({ freeTaskId: 1 })
+              .accountsPartial({
+                payer: me,
+                voter: me,
+                marker: proxyMarker,
+                taskQueue: foreignQueue,
+                task: tasks[1],
+              })
+              .rpc({ skipPreflight: true, commitment: "confirmed" }),
+          ),
+          queue_relinquish_expired_vote_marker_v0: await errorOf(
+            program.methods
+              .queueRelinquishExpiredVoteMarkerV0({ freeTaskId: 2, triggerTs })
+              .accounts({
+                payer: me,
+                marker: voteMarker,
+                position,
+                taskQueue: foreignQueue,
+                task: tasks[2],
+              })
+              .rpc({ skipPreflight: true, commitment: "confirmed" }),
+          ),
+          queue_relinquish_expired_proxy_vote_marker_v0: await errorOf(
+            program.methods
+              .queueRelinquishExpiredProxyVoteMarkerV0({
+                freeTaskId: 3,
+                triggerTs,
+              })
+              .accounts({
+                payer: me,
+                marker: proxyMarker,
+                taskQueue: foreignQueue,
+                task: tasks[3],
+              })
+              .rpc({ skipPreflight: true, commitment: "confirmed" }),
+          ),
+        };
+
+        expect(refusals).to.deep.eq({
+          queue_wallet_claim_v0: "InvalidTaskQueue 6007",
+          queue_proxy_vote_v0: "InvalidTaskQueue 6007",
+          queue_relinquish_expired_vote_marker_v0: "InvalidTaskQueue 6007",
+          queue_relinquish_expired_proxy_vote_marker_v0: "InvalidTaskQueue 6007",
+        });
+        expect(
+          await provider.connection.getMultipleAccountsInfo(tasks),
+        ).to.deep.eq([null, null, null, null]);
+      });
     });
   });
 
@@ -667,7 +812,7 @@ describe("hpl-crons", () => {
       proxyProgram = await initNftProxy(provider);
 
       hntMint = await createMint(provider, 8, me, me);
-      await createAtaAndMint(provider, hntMint, toBN(2000, 8));
+      await createAtaAndMint(provider, hntMint, toBN(2100, 8));
       ({ registrar } = await initVsr(
         vsrProgram,
         proxyProgram,
@@ -772,18 +917,6 @@ describe("hpl-crons", () => {
       pubkey: PublicKey,
       isWritable = true
     ): AccountMeta => ({ pubkey, isWritable, isSigner: false });
-
-    /** The anchor error name and number of a failed run. */
-    const errorOf = async (run: Promise<unknown>) => {
-      try {
-        await run;
-      } catch (e: any) {
-        const errorCode = e?.error?.errorCode;
-        // Anything without an anchor error code is an infra failure, not a program verdict.
-        if (!errorCode) throw e;
-        return `${errorCode.code} ${errorCode.number}`;
-      }
-    };
 
     /**
      * start_delegation_claim_bot_v1 on the next free task id, with `payer` paying for the new
@@ -965,6 +1098,66 @@ describe("hpl-crons", () => {
         .rpc({ skipPreflight: true, commitment: "confirmed" });
       return lamportsHeldBy(task);
     };
+
+    it("refuses init_epoch_tracker and init_delegation_claim_bot_v0 on a non-Helium queue", async () => {
+      const foreignQueue = await initForeignQueue([]);
+      const { dao: untrackedDao } = await initTestDao(
+        hsdProgram,
+        provider,
+        100,
+        me
+      );
+      const { position } = await createPosition(
+        vsrProgram,
+        provider,
+        registrar,
+        hntMint,
+        { lockupPeriods: 183, lockupAmount: 100 }
+      );
+      const { mint } = await vsrProgram.account.positionV0.fetch(position);
+      await hsdProgram.methods
+        .delegateV0()
+        .accountsPartial({ position, subDao, positionAuthority: me })
+        .rpc({ skipPreflight: true });
+      const delegatedPosition = delegatedPositionKey(position)[0];
+
+      const refusals = {
+        init_epoch_tracker: await errorOf(
+          program.methods
+            .initEpochTracker()
+            .accounts({
+              payer: me,
+              dao: untrackedDao,
+              authority: me,
+              taskQueue: foreignQueue,
+            })
+            .rpc({ skipPreflight: true, commitment: "confirmed" })
+        ),
+        init_delegation_claim_bot_v0: await errorOf(
+          program.methods
+            .initDelegationClaimBotV0()
+            .accountsPartial({
+              payer: me,
+              delegationClaimBot: delegationClaimBotKey(
+                foreignQueue,
+                delegatedPosition
+              )[0],
+              taskQueue: foreignQueue,
+              delegatedPosition,
+              position,
+              positionAuthority: me,
+              mint,
+              positionTokenAccount: getAssociatedTokenAddressSync(mint, me),
+            })
+            .rpc({ skipPreflight: true, commitment: "confirmed" })
+        ),
+      };
+
+      expect(refusals).to.deep.eq({
+        init_epoch_tracker: "InvalidTaskQueue 6007",
+        init_delegation_claim_bot_v0: "InvalidTaskQueue 6007",
+      });
+    });
 
     // The clients find the remaining account with this helper.
     it("gives the rent refund a task names as a writable remaining account, and none with no task", async () => {

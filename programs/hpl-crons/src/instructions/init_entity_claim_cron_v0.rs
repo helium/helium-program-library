@@ -9,6 +9,8 @@ use tuktuk_program::{
   TaskQueueAuthorityV0, TaskQueueV0,
 };
 
+use crate::{error::ErrorCode, HELIUM_TASK_QUEUE};
+
 #[derive(AnchorSerialize, AnchorDeserialize)]
 pub struct InitEntityClaimCronArgsV0 {
   pub schedule: String,
@@ -51,7 +53,7 @@ pub struct InitEntityClaimCronV0<'info> {
   #[account(mut)]
   /// CHECK: Via CPI
   pub cron_job_name_mapping: AccountInfo<'info>,
-  #[account(mut)]
+  #[account(mut, constraint = task_queue.key() == HELIUM_TASK_QUEUE @ ErrorCode::InvalidTaskQueue)]
   pub task_queue: Box<Account<'info, TaskQueueV0>>,
   /// CHECK: Initialized in CPI
   #[account(mut)]

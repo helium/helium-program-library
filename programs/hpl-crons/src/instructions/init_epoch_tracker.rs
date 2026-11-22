@@ -2,7 +2,7 @@ use anchor_lang::prelude::*;
 use helium_sub_daos::DaoV0;
 use tuktuk_program::TaskQueueV0;
 
-use crate::{current_epoch, EpochTrackerV0};
+use crate::{current_epoch, error::ErrorCode, EpochTrackerV0, HELIUM_TASK_QUEUE};
 
 #[derive(Accounts)]
 pub struct InitEpochTracker<'info> {
@@ -20,6 +20,7 @@ pub struct InitEpochTracker<'info> {
   /// CHECK: The authority to set
   pub authority: AccountInfo<'info>,
   /// Stored as the only task queue allowed to advance this tracker's epoch.
+  #[account(constraint = task_queue.key() == HELIUM_TASK_QUEUE @ ErrorCode::InvalidTaskQueue)]
   pub task_queue: Box<Account<'info, TaskQueueV0>>,
   pub system_program: Program<'info, System>,
 }
