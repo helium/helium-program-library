@@ -98,7 +98,7 @@ export const INSTRUCTION_CU_TABLE: Record<string, number> = {
   // helium_entity_manager.initialize_data_only_v0 (n=4, med=219009, max=277706) [localnet]
   "hemjuPXBpNvggtaUnN1MwT3wrdhttKEfosTcc2P9Pg8:1351db1e0a220c50": 277706,
   // helium_entity_manager.initialize_maker_v0 (n=74, med=165444, max=195444) [localnet]
-  "hemjuPXBpNvggtaUnN1MwT3wrdhttKEfosTcc2P9Pg8:cc1a3e8670c9a2a0": 183444,
+  "hemjuPXBpNvggtaUnN1MwT3wrdhttKEfosTcc2P9Pg8:cc1a3e8670c9a2a0": 195444,
   // helium_entity_manager.initialize_rewardable_entity_config_v0 (n=17, med=18827, max=25836) [localnet]
   "hemjuPXBpNvggtaUnN1MwT3wrdhttKEfosTcc2P9Pg8:ae32200f8f070b98": 25836,
   // helium_entity_manager.issue_data_only_entity_v0 (n=1, med=173032, max=173032)
