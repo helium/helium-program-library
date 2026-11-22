@@ -216,8 +216,9 @@ jobs:
   # These suites fake every RPC, so they need no chain and no anchor build.
   # setup-ts would build @helium/idls, which needs target/types; the filtered
   # turbo run builds only the four packages the suites import. automation-hooks
-  # and voter-stake-registry-hooks run their suites directly: their dependency
-  # graphs need an anchor build, and their tests load only source through swc.
+  # runs its suite directly: its dependency graph needs an anchor build, and its
+  # tests load only source through swc. Suites that load a built workspace SDK
+  # run in test-sdk-unit instead.
   # tuktuk-dca-service and tokens-to-rent-service run their suites directly too.
   # The tokens-to-rent-service modules import @helium/spl-utils, which the
   # turbo run below builds first (test depends on build).
@@ -248,9 +249,9 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm turbo run test --filter=@helium/spl-utils --filter=@helium/sus --filter=@helium/account-fetch-cache
       - run: pnpm --filter @helium/automation-hooks test
-      - run: pnpm --filter @helium/voter-stake-registry-hooks test
       - run: pnpm --filter @helium/tuktuk-dca-service test
       - run: pnpm --filter @helium/tokens-to-rent-service test
+      - run: pnpm --filter @helium/distributor-oracle test
 
   test-testing-guard:
     name: TESTING Build Guard
@@ -469,6 +470,27 @@ jobs:
           target-artifact: anchor-build
       - uses: ./.github/actions/setup-ts/
       - run: pnpm --filter @helium/helium-vote-service test
+
+  # These suites fake every RPC, but they load built workspace SDKs (helium-sub-daos-sdk and
+  # others), and those compile @helium/idls from the anchor build.
+  test-sdk-unit:
+    needs: [build, build-ts]
+    name: Test voter-stake-registry-hooks and helium-admin-cli Unit
+    if: ${{ !(github.event_name == 'push' && github.ref_name == 'develop') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/build-anchor/
+        with:
+          testing: true
+          target-artifact: anchor-build
+      - uses: ./.github/actions/setup-ts/
+      - run: pnpm --filter @helium/voter-stake-registry-hooks test
+      - run: pnpm --filter @helium/helium-admin-cli test
+      - run: pnpm --filter @helium/hpl-crons-sdk test
 
   test-blockchain-api-unit:
     needs: [build, build-ts]
