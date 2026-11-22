@@ -401,6 +401,8 @@ export const INSTRUCTION_CU_TABLE: Record<string, number> = {
   "hcrLPFgFUY6sCUKzqLWxXx5bntDiDCrAZVcrXfx9AHu:a7cdabd11aa26a5c": 70141,
   // hpl_crons.queue_relinquish_expired_proxy_vote_marker_v0 (n=5, med=58129, max=61477)
   "hcrLPFgFUY6sCUKzqLWxXx5bntDiDCrAZVcrXfx9AHu:20974d436927fd12": 61477,
+  // hpl_crons.close_relinquish_task_v0 (n=3, med=1583, max=1583) [localnet]
+  "hcrLPFgFUY6sCUKzqLWxXx5bntDiDCrAZVcrXfx9AHu:de6b88b52b0f4359": 1583,
   // voter_stake_registry.relinquish_expired_vote_v0 (n=1810, med=7073, max=10481).
   // A closed position adds a find_program_address: about
   // 4949 + 1500 x (256 - bump) CU (localnet: 31949 at bump 238). Sized so the

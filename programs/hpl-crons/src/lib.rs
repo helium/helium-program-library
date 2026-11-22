@@ -42,6 +42,14 @@ pub fn current_epoch(unix_timestamp: i64) -> u64 {
   (unix_timestamp / (EPOCH_LENGTH as i64)).try_into().unwrap()
 }
 
+/// The longest a relinquish task may wait for its trigger.
+pub const MAX_RELINQUISH_DELAY_SECONDS: i64 = 30 * 24 * 60 * 60;
+
+/// The trigger time of a relinquish task: `requested`, held between `now` and the delay cap.
+pub fn relinquish_trigger_ts(now: i64, requested: i64) -> i64 {
+  requested.clamp(now, now.saturating_add(MAX_RELINQUISH_DELAY_SECONDS))
+}
+
 /// The largest task account these instructions decode.
 const MAX_TASK_LEN: usize = 2048;
 
@@ -240,5 +248,44 @@ pub mod hpl_crons {
     args: ReturnPythTaskArgsV0,
   ) -> Result<tuktuk_program::RunTaskReturnV0> {
     return_pyth_task_v0::handler(ctx, args)
+  }
+
+  pub fn close_relinquish_task_v0(ctx: Context<CloseRelinquishTaskV0>) -> Result<()> {
+    close_relinquish_task_v0::handler(ctx)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  const NOW: i64 = 1_800_000_000;
+  // 30 days of 86 400 seconds.
+  const CAP: i64 = 2_592_000;
+
+  #[test]
+  fn relinquish_trigger_before_now_moves_to_now() {
+    assert_eq!(relinquish_trigger_ts(NOW, 0), NOW);
+    assert_eq!(relinquish_trigger_ts(NOW, NOW - 1), NOW);
+    assert_eq!(relinquish_trigger_ts(NOW, i64::MIN), NOW);
+  }
+
+  #[test]
+  fn relinquish_trigger_inside_the_window_is_kept() {
+    assert_eq!(relinquish_trigger_ts(NOW, NOW), NOW);
+    assert_eq!(relinquish_trigger_ts(NOW, NOW + 604_800), NOW + 604_800);
+    assert_eq!(relinquish_trigger_ts(NOW, NOW + CAP), NOW + CAP);
+  }
+
+  #[test]
+  fn relinquish_trigger_past_the_cap_moves_to_the_cap() {
+    assert_eq!(relinquish_trigger_ts(NOW, NOW + CAP + 1), NOW + CAP);
+    assert_eq!(relinquish_trigger_ts(NOW, i64::MAX), NOW + CAP);
+  }
+
+  #[test]
+  fn relinquish_trigger_cap_does_not_overflow() {
+    assert_eq!(relinquish_trigger_ts(i64::MAX - 5, i64::MAX), i64::MAX);
+    assert_eq!(relinquish_trigger_ts(i64::MAX - 5, 0), i64::MAX - 5);
   }
 }

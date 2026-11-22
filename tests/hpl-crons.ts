@@ -2,6 +2,7 @@ import * as anchor from "@anchor-lang/core";
 import { Program } from "@anchor-lang/core";
 import { VoterStakeRegistry } from "@helium/idls/lib/types/voter_stake_registry";
 import { NftProxy } from "@helium/modular-governance-idls/lib/types/nft_proxy";
+import { Proposal } from "@helium/modular-governance-idls/lib/types/proposal";
 import { init as initNftProxy } from "@helium/nft-proxy-sdk";
 import { init as initProposal } from "@helium/proposal-sdk";
 import {
@@ -56,6 +57,7 @@ import { HeliumSubDaos } from "../target/types/helium_sub_daos";
 import { HplCrons } from "../target/types/hpl_crons";
 import { initTestDao, initTestSubdao } from "./utils/daos";
 import { ensureVSRIdl } from "./utils/fixtures";
+import { getUnixTimestamp } from "./utils/solana";
 import { createPosition, initVotingProposal, initVsr } from "./utils/vsr";
 
 describe("hpl-crons", () => {
@@ -483,11 +485,8 @@ describe("hpl-crons", () => {
         SystemProgram.transfer({ fromPubkey: me, toPubkey: to, lamports }),
       ]);
 
-    // Queues a task on the first free task id through `queue`, and returns the task account's
-    // size and rent_refund.
-    const queueTask = async (
-      queue: (taskId: number, task: PublicKey) => Promise<unknown>,
-    ) => {
+    // The first free task id and its task account.
+    const freeTask = async () => {
       while (
         await provider.connection.getAccountInfo(
           taskKey(taskQueue, nextTaskId)[0],
@@ -495,11 +494,20 @@ describe("hpl-crons", () => {
       )
         nextTaskId++;
       const id = nextTaskId++;
-      const task = taskKey(taskQueue, id)[0];
+      return { id, task: taskKey(taskQueue, id)[0] };
+    };
+
+    // Queues a task on the first free task id through `queue`, and returns the task account,
+    // its size, its rent_refund and its trigger.
+    const queueTask = async (
+      queue: (taskId: number, task: PublicKey) => Promise<unknown>,
+    ) => {
+      const { id, task } = await freeTask();
       await queue(id, task);
       const info = await provider.connection.getAccountInfo(task);
-      const { rentRefund } = await tuktukProgram.account.taskV0.fetch(task);
-      return { space: info!.data.length, rentRefund };
+      const { rentRefund, trigger } =
+        await tuktukProgram.account.taskV0.fetch(task);
+      return { task, space: info!.data.length, rentRefund, trigger };
     };
 
     // Queues three tasks through `queue`, all the same size. The queue authority pays a task's
@@ -564,40 +572,19 @@ describe("hpl-crons", () => {
     // The vote tasks read a proxy marker, and a vote marker with the position that voted.
     describe("vote tasks", () => {
       let vsrProgram: Program<VoterStakeRegistry>;
+      let proposalProgram: Program<Proposal>;
+      let registrar: PublicKey;
       let proxyMarker: PublicKey;
       let voteMarker: PublicKey;
       let position: PublicKey;
 
-      before(async () => {
-        vsrProgram = await initVsrProgram(
-          provider,
-          anchor.workspace.VoterStakeRegistry.programId,
-          anchor.workspace.VoterStakeRegistry.idl,
-        );
-        const proxyProgram = await initNftProxy(provider);
-        const proposalProgram = await initProposal(provider);
-        const hntMint = await createMint(provider, 8, me, me);
-        await createAtaAndMint(provider, hntMint, toBN(1000, 8));
-        const { registrar } = await initVsr(
-          vsrProgram,
-          proxyProgram,
-          provider,
-          me,
-          hntMint,
-          me,
-        );
+      // A marker takes one relinquish task, so each call votes on a new proposal.
+      const newVoteMarker = async () => {
         const { proposalConfig, proposal } = await initVotingProposal(
           proposalProgram,
           registrar,
           me,
         );
-        ({ position } = await createPosition(
-          vsrProgram,
-          provider,
-          registrar,
-          hntMint,
-          { lockupPeriods: 200, lockupAmount: 100 },
-        ));
         const vote = await vsrProgram.methods
           .voteV0({ choice: 0 })
           .accountsPartial({
@@ -609,12 +596,53 @@ describe("hpl-crons", () => {
             onVoteHook: PublicKey.default,
           })
           .rpcAndKeys({ skipPreflight: true });
-        voteMarker = vote.pubkeys.marker!;
+        return { marker: vote.pubkeys.marker!, proposal, proposalConfig };
+      };
+      const newProxyMarker = async () => {
+        const { proposalConfig, proposal } = await initVotingProposal(
+          proposalProgram,
+          registrar,
+          me,
+        );
         const proxiedVote = await vsrProgram.methods
           .proxiedVoteV1({ choice: 0 })
           .accountsPartial({ proposal, voter: me })
           .rpcAndKeys({ skipPreflight: true });
-        proxyMarker = proxiedVote.pubkeys.marker!;
+        return {
+          marker: proxiedVote.pubkeys.marker!,
+          proposal,
+          proposalConfig,
+        };
+      };
+
+      before(async () => {
+        vsrProgram = await initVsrProgram(
+          provider,
+          anchor.workspace.VoterStakeRegistry.programId,
+          anchor.workspace.VoterStakeRegistry.idl,
+        );
+        const proxyProgram = await initNftProxy(provider);
+        proposalProgram = await initProposal(provider);
+        const hntMint = await createMint(provider, 8, me, me);
+        await createAtaAndMint(provider, hntMint, toBN(1000, 8));
+        ({ registrar } = await initVsr(
+          vsrProgram,
+          proxyProgram,
+          provider,
+          me,
+          hntMint,
+          me,
+        ));
+        ({ position } = await createPosition(
+          vsrProgram,
+          provider,
+          registrar,
+          hntMint,
+          { lockupPeriods: 200, lockupAmount: 100 },
+        ));
+        // These two markers never get a relinquish task.
+        ({ marker: voteMarker } = await newVoteMarker());
+        ({ marker: proxyMarker } = await newProxyMarker());
       });
 
       it("has the queue authority pay a proxy vote task's rent only when it stays rent exempt", async () => {
@@ -633,34 +661,334 @@ describe("hpl-crons", () => {
         );
       });
 
-      it("has the queue authority pay a relinquish expired vote marker task's rent only when it stays rent exempt", async () => {
-        await expectQueueAuthorityPaysOnlyWhenRentExempt((freeTaskId, task) =>
-          program.methods
-            .queueRelinquishExpiredVoteMarkerV0({
+      const relinquishTaskKey = (marker: PublicKey) =>
+        PublicKey.findProgramAddressSync(
+          [Buffer.from("relinquish_task"), marker.toBuffer()],
+          program.programId,
+        )[0];
+
+      // A queue call for the relinquish task of `marker`. `payer` defaults to me, the voter of
+      // every marker here.
+      const voteRelinquish = (
+        marker: PublicKey,
+        triggerTs: anchor.BN,
+        freeTaskId: number,
+        task: PublicKey,
+        payer?: Keypair,
+      ) =>
+        program.methods
+          .queueRelinquishExpiredVoteMarkerV0({ freeTaskId, triggerTs })
+          .accounts({
+            payer: payer?.publicKey ?? me,
+            marker,
+            position,
+            taskQueue,
+            task,
+          })
+          .signers(payer ? [payer] : []);
+      const proxyRelinquish = (
+        marker: PublicKey,
+        triggerTs: anchor.BN,
+        freeTaskId: number,
+        task: PublicKey,
+        payer?: Keypair,
+      ) =>
+        program.methods
+          .queueRelinquishExpiredProxyVoteMarkerV0({ freeTaskId, triggerTs })
+          .accounts({
+            payer: payer?.publicKey ?? me,
+            marker,
+            taskQueue,
+            task,
+          })
+          .signers(payer ? [payer] : []);
+
+      // Queue the relinquish task of `marker` on the first free task id.
+      const queueVoteRelinquish = (
+        marker: PublicKey,
+        triggerTs: anchor.BN,
+        payer?: Keypair,
+      ) =>
+        queueTask((freeTaskId, task) =>
+          voteRelinquish(marker, triggerTs, freeTaskId, task, payer).rpc({
+            skipPreflight: true,
+          }),
+        );
+      const queueProxyRelinquish = (
+        marker: PublicKey,
+        triggerTs: anchor.BN,
+        payer?: Keypair,
+      ) =>
+        queueTask((freeTaskId, task) =>
+          proxyRelinquish(marker, triggerTs, freeTaskId, task, payer).rpc({
+            skipPreflight: true,
+          }),
+        );
+
+      // The size of the task account that `queue` would create.
+      const simulatedTaskSpace = async (
+        queue:
+          | ReturnType<typeof voteRelinquish>
+          | ReturnType<typeof proxyRelinquish>,
+        task: PublicKey,
+      ) => {
+        const message = new TransactionMessage({
+          payerKey: me,
+          recentBlockhash: (await provider.connection.getLatestBlockhash())
+            .blockhash,
+          instructions: [await queue.instruction()],
+        }).compileToV0Message();
+        const { value } = await provider.connection.simulateTransaction(
+          new VersionedTransaction(message),
+          {
+            replaceRecentBlockhash: true,
+            accounts: { encoding: "base64", addresses: [task.toBase58()] },
+          },
+        );
+        return Buffer.from(value.accounts![0]!.data[0], "base64").length;
+      };
+
+      // Queues relinquish tasks of one size, each for a new marker. tuktuk sizes a task up to
+      // the last address its instructions use, and the address order changes from marker to
+      // marker. So this simulates each task, and skips the markers whose task has another size.
+      const sameSizeRelinquish = (
+        newMarker: () => Promise<{ marker: PublicKey }>,
+        relinquish: typeof voteRelinquish | typeof proxyRelinquish,
+      ) => {
+        let size: number | undefined;
+        return async (freeTaskId: number, task: PublicKey) => {
+          while (true) {
+            const { marker } = await newMarker();
+            const queue = relinquish(
+              marker,
+              new anchor.BN(0),
               freeTaskId,
-              triggerTs: new anchor.BN(0),
-            })
-            .accounts({
-              payer: me,
-              marker: voteMarker,
-              position,
-              taskQueue,
               task,
-            })
-            .rpc({ skipPreflight: true }),
+            );
+            const space = await simulatedTaskSpace(queue, task);
+            size ??= space;
+            if (space === size) return queue.rpc({ skipPreflight: true });
+          }
+        };
+      };
+
+      it("has the queue authority pay a relinquish expired vote marker task's rent only when it stays rent exempt", async () => {
+        await expectQueueAuthorityPaysOnlyWhenRentExempt(
+          sameSizeRelinquish(newVoteMarker, voteRelinquish),
         );
       });
 
       it("has the queue authority pay a relinquish expired proxy vote marker task's rent only when it stays rent exempt", async () => {
-        await expectQueueAuthorityPaysOnlyWhenRentExempt((freeTaskId, task) =>
-          program.methods
+        await expectQueueAuthorityPaysOnlyWhenRentExempt(
+          sameSizeRelinquish(newProxyMarker, proxyRelinquish),
+        );
+      });
+
+      const I64_MAX = new anchor.BN("9223372036854775807");
+      // 30 days.
+      const MAX_RELINQUISH_DELAY = 30 * 24 * 60 * 60;
+
+      // How many seconds after the clock the task from `queue` triggers. The clock moves while
+      // `queue` runs, so the delay is known only as a range.
+      const triggerDelay = async (queue: () => Promise<{ trigger: any }>) => {
+        const before = Number(await getUnixTimestamp(provider));
+        const { trigger } = await queue();
+        const after = Number(await getUnixTimestamp(provider));
+        const timestamp = Number(trigger.timestamp[0].toString());
+        return { atLeast: timestamp - after, atMost: timestamp - before };
+      };
+
+      it("clamps a relinquish trigger to the delay cap", async () => {
+        const { marker } = await newVoteMarker();
+        const { atLeast, atMost } = await triggerDelay(() =>
+          queueVoteRelinquish(marker, I64_MAX),
+        );
+        expect(MAX_RELINQUISH_DELAY).to.be.within(atLeast, atMost);
+      });
+
+      it("clamps a proxy relinquish trigger to the delay cap", async () => {
+        const { marker } = await newProxyMarker();
+        const { atLeast, atMost } = await triggerDelay(() =>
+          queueProxyRelinquish(marker, I64_MAX),
+        );
+        expect(MAX_RELINQUISH_DELAY).to.be.within(atLeast, atMost);
+      });
+
+      it("clamps a proxy relinquish trigger to now or later", async () => {
+        const { marker } = await newProxyMarker();
+        const { atLeast, atMost } = await triggerDelay(() =>
+          queueProxyRelinquish(marker, new anchor.BN(0)),
+        );
+        expect(0).to.be.within(atLeast, atMost);
+      });
+
+      it("clamps a requeued relinquish trigger to the delay cap", async () => {
+        const { atLeast, atMost } = await triggerDelay(
+          async () =>
+            (
+              await program.methods
+                .requeueRelinquishExpiredVoteMarkerV0({ triggerTs: I64_MAX })
+                .accounts({ marker: voteMarker, position })
+                .view()
+            ).tasks[0],
+        );
+        expect(MAX_RELINQUISH_DELAY).to.be.within(atLeast, atMost);
+      });
+
+      it("refuses a second relinquish task for one marker", async () => {
+        const { marker } = await newProxyMarker();
+        await queueProxyRelinquish(marker, new anchor.BN(0));
+
+        const { id, task } = await freeTask();
+        let logs: string[] = [];
+        try {
+          await program.methods
             .queueRelinquishExpiredProxyVoteMarkerV0({
-              freeTaskId,
+              freeTaskId: id,
               triggerTs: new anchor.BN(0),
             })
-            .accounts({ payer: me, marker: proxyMarker, taskQueue, task })
-            .rpc({ skipPreflight: true }),
+            .accounts({ payer: me, marker, taskQueue, task })
+            .rpc({ skipPreflight: true, commitment: "confirmed" });
+        } catch (e: any) {
+          logs = e.logs ?? [];
+        }
+
+        // The system program refuses to create the marker's relinquish task account again.
+        const relinquishTask = relinquishTaskKey(marker).toBase58();
+        expect(
+          logs.filter(
+            (log) =>
+              log.includes(relinquishTask) && log.includes("already in use"),
+          ),
+        ).to.have.length(1);
+        expect(await provider.connection.getAccountInfo(task)).to.be.null;
+      });
+
+      it("has the payer pay the rent when the payer is not the proxy marker's voter", async () => {
+        const stranger = Keypair.generate();
+        await fund(stranger.publicKey, LAMPORTS_PER_SOL);
+        const { marker } = await newProxyMarker();
+        let threshold = 0;
+
+        const { space, rentRefund } = await queueTask(
+          async (freeTaskId, task) => {
+            const queue = proxyRelinquish(
+              marker,
+              new anchor.BN(0),
+              freeTaskId,
+              task,
+              stranger,
+            );
+            // The queue authority holds exactly enough to pay for this task.
+            threshold =
+              (await rent(await simulatedTaskSpace(queue, task))) +
+              (await rent(0));
+            await fund(
+              queueAuthority,
+              threshold - (await balance(queueAuthority)),
+            );
+            await queue.rpc({ skipPreflight: true });
+          },
         );
+
+        // The payer is not the voter, so the payer pays.
+        expect((await rent(space)) + (await rent(0))).to.eq(threshold);
+        expect(rentRefund.toBase58()).to.eq(stranger.publicKey.toBase58());
+        expect(await balance(queueAuthority)).to.eq(threshold);
+      });
+
+      const endProposal = ({
+        proposal,
+        proposalConfig,
+      }: {
+        proposal: PublicKey;
+        proposalConfig: PublicKey;
+      }) =>
+        proposalProgram.methods
+          .updateStateV0({ newState: { cancelled: {} } })
+          .accountsPartial({ proposal, proposalConfig })
+          .rpc({ skipPreflight: true });
+
+      it("closes the relinquish task account once the marker is gone", async () => {
+        const payer = Keypair.generate();
+        await fund(payer.publicKey, LAMPORTS_PER_SOL);
+        const vote = await newVoteMarker();
+        await queueVoteRelinquish(vote.marker, new anchor.BN(0), payer);
+
+        const relinquishTask = relinquishTaskKey(vote.marker);
+        const info = await provider.connection.getAccountInfo(relinquishTask);
+        // A discriminator, 60 spare bytes, two addresses and a bump.
+        expect(info!.data.length).to.eq(8 + 60 + 32 + 32 + 1);
+        expect(info!.lamports).to.eq(await rent(133));
+
+        const close = () =>
+          program.methods
+            .closeRelinquishTaskV0()
+            .accounts({ relinquishTask })
+            .rpc({ skipPreflight: true, commitment: "confirmed" });
+        expect(await errorOf(close())).to.eq("MarkerNotRelinquished 6010");
+        expect(await provider.connection.getAccountInfo(relinquishTask)).to.not
+          .be.null;
+
+        await endProposal(vote);
+        await vsrProgram.methods
+          .relinquishExpiredVoteV0()
+          .accounts({
+            marker: vote.marker,
+            position,
+            proposal: vote.proposal,
+            rentRefund: me,
+          })
+          .rpc({ skipPreflight: true });
+        const payerBalance = await balance(payer.publicKey);
+        await close();
+
+        expect(await provider.connection.getAccountInfo(relinquishTask)).to.be
+          .null;
+        expect(await balance(payer.publicKey)).to.eq(
+          payerBalance + info!.lamports,
+        );
+      });
+
+      it("runs a relinquish task that closes the marker and its relinquish task account", async () => {
+        const vote = await newVoteMarker();
+        const proxy = await newProxyMarker();
+        const queued = [
+          {
+            ...vote,
+            ...(await queueVoteRelinquish(vote.marker, new anchor.BN(0))),
+          },
+          {
+            ...proxy,
+            ...(await queueProxyRelinquish(proxy.marker, new anchor.BN(0))),
+          },
+        ];
+
+        const left: boolean[][] = [];
+        for (const { marker, task, ...proposal } of queued) {
+          await endProposal(proposal);
+          await sendInstructions(provider, [
+            ComputeBudgetProgram.setComputeUnitLimit({ units: 1400000 }),
+            ...(await runTask({
+              program: tuktukProgram,
+              task,
+              crankTurner: me,
+            })),
+          ]);
+          const accounts = await provider.connection.getMultipleAccountsInfo([
+            marker,
+            relinquishTaskKey(marker),
+            task,
+          ]);
+          left.push(accounts.map((account) => account !== null));
+        }
+
+        // For the vote marker and for the proxy marker: no marker, no relinquish task account
+        // and no task are left.
+        expect(left).to.deep.eq([
+          [false, false, false],
+          [false, false, false],
+        ]);
       });
 
       // The queue's owner adds the queue authority to it, so only the address of the queue

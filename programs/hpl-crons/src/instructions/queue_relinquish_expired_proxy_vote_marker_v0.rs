@@ -1,7 +1,8 @@
 use crate::{
   error::ErrorCode,
+  relinquish_trigger_ts,
   task_rent::{queue_authority_can_pay, task_space},
-  HELIUM_TASK_QUEUE,
+  RelinquishTaskV0, HELIUM_TASK_QUEUE,
 };
 use anchor_lang::{
   prelude::*,
@@ -51,40 +52,69 @@ pub struct QueueRelinquishExpiredProxyVoteMarkerV0<'info> {
   pub task: AccountInfo<'info>,
   pub tuktuk_program: Program<'info, Tuktuk>,
   pub system_program: Program<'info, System>,
+  #[account(
+    init,
+    payer = payer,
+    space = 8 + 60 + RelinquishTaskV0::INIT_SPACE,
+    seeds = [b"relinquish_task", marker.key().as_ref()],
+    bump,
+  )]
+  pub relinquish_task: Box<Account<'info, RelinquishTaskV0>>,
 }
 
 pub fn handler(
   ctx: Context<QueueRelinquishExpiredProxyVoteMarkerV0>,
   args: QueueRelinquishExpiredProxyVoteMarkerArgsV0,
 ) -> Result<()> {
+  ctx.accounts.relinquish_task.set_inner(RelinquishTaskV0 {
+    marker: ctx.accounts.marker.key(),
+    rent_refund: ctx.accounts.payer.key(),
+    bump_seed: ctx.bumps.relinquish_task,
+  });
+
   let (compiled_tx, _) = compile_transaction(
-    vec![Instruction {
-      program_id: voter_stake_registry::ID,
-      accounts: RelinquishExpiredProxyVoteV0 {
-        marker: ctx.accounts.marker.key(),
-        proposal: ctx.accounts.marker.proposal.key(),
-        system_program: system_program::ID,
-        rent_refund: ctx.accounts.marker.rent_refund.key(),
-      }
-      .to_account_metas(None)
-      .to_vec(),
-      data: voter_stake_registry::instruction::RelinquishExpiredProxyVoteV0 {}.data(),
-    }],
+    vec![
+      Instruction {
+        program_id: voter_stake_registry::ID,
+        accounts: RelinquishExpiredProxyVoteV0 {
+          marker: ctx.accounts.marker.key(),
+          proposal: ctx.accounts.marker.proposal.key(),
+          system_program: system_program::ID,
+          rent_refund: ctx.accounts.marker.rent_refund.key(),
+        }
+        .to_account_metas(None)
+        .to_vec(),
+        data: voter_stake_registry::instruction::RelinquishExpiredProxyVoteV0 {}.data(),
+      },
+      Instruction {
+        program_id: crate::ID,
+        accounts: crate::__client_accounts_close_relinquish_task_v0::CloseRelinquishTaskV0 {
+          relinquish_task: ctx.accounts.relinquish_task.key(),
+          marker: ctx.accounts.marker.key(),
+          rent_refund: ctx.accounts.payer.key(),
+        }
+        .to_account_metas(None)
+        .to_vec(),
+        data: crate::instruction::CloseRelinquishTaskV0.data(),
+      },
+    ],
     vec![],
   )
   .unwrap();
 
-  // The queue authority pays the task's rent when it can do so and stay rent exempt;
-  // otherwise the payer does. This makes voting cheaper for users.
+  // The queue authority pays the task's rent when the payer is the marker's voter and it can
+  // do so and stay rent exempt; otherwise the payer does. This makes voting cheaper for users.
   let mut payer = ctx.accounts.payer.to_account_info();
   let description = "relinquish expired proxy vote marker".to_string();
   let transaction = TransactionSourceV0::CompiledV0(compiled_tx);
   let space = task_space(&transaction, &description);
-  if queue_authority_can_pay(
-    ctx.accounts.queue_authority.lamports(),
-    space,
-    &Rent::get()?,
-  ) {
+  if ctx.accounts.payer.key() == ctx.accounts.marker.voter
+    && queue_authority_can_pay(
+      ctx.accounts.queue_authority.lamports(),
+      space,
+      &Rent::get()?,
+    )
+  {
     payer = ctx.accounts.queue_authority.to_account_info();
     transfer(
       CpiContext::new_with_signer(
@@ -112,7 +142,10 @@ pub fn handler(
       &[&["queue_authority".as_bytes(), &[ctx.bumps.queue_authority]]],
     ),
     QueueTaskArgsV0 {
-      trigger: TriggerV0::Timestamp(args.trigger_ts),
+      trigger: TriggerV0::Timestamp(relinquish_trigger_ts(
+        Clock::get()?.unix_timestamp,
+        args.trigger_ts,
+      )),
       transaction,
       crank_reward: None,
       free_tasks: 0,

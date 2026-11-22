@@ -23,3 +23,12 @@ pub struct DelegationClaimBotV0 {
   pub queued: bool,
   pub next_task: Pubkey,
 }
+
+/// Exists while a relinquish task is queued for `marker`, so a marker has one such task.
+#[account]
+#[derive(Default, InitSpace)]
+pub struct RelinquishTaskV0 {
+  pub marker: Pubkey,
+  pub rent_refund: Pubkey,
+  pub bump_seed: u8,
+}
