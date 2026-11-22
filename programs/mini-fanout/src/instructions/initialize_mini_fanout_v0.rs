@@ -176,7 +176,7 @@ pub fn handler(
   });
 
   if let Some(pre_task) = &mini_fanout.pre_task {
-    validate_pre_task(pre_task)?;
+    validate_pre_task(pre_task, &mini_fanout.seed)?;
   }
 
   Ok(())

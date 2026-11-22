@@ -231,12 +231,20 @@ describe("mini-fanout", () => {
   });
 
   describe("pre task shapes", () => {
-    const ORACLE_URL = "https://hnt-rewards.oracle.helium.io/v1/tuktuk/asset/1";
+    const ORACLE_URL = "https://hnt-rewards.oracle.helium.io/v1/tuktuk";
+    // The asset the fanout is for. Its id is the seed of the fanout, and a remote pre task
+    // fetches the oracle route of it.
+    let asset: PublicKey;
+    const assetUrl = () => `${ORACLE_URL}/asset/${asset.toBase58()}`;
+
+    beforeEach(() => {
+      asset = Keypair.generate().publicKey;
+    });
 
     const initWith = (preTask: any) =>
       program.methods
         .initializeMiniFanoutV0({
-          seed: Buffer.from(fanoutName, "utf-8"),
+          seed: asset.toBuffer(),
           shares,
           schedule: "0 0 * * * *",
           preTask,
@@ -280,7 +288,7 @@ describe("mini-fanout", () => {
       const {
         pubkeys: { miniFanout },
       } = await initWith({
-        remoteV0: { url: ORACLE_URL, signer: ORACLE_SIGNER },
+        remoteV0: { url: assetUrl(), signer: ORACLE_SIGNER },
       });
 
       const acc = await program.account.miniFanoutV0.fetch(miniFanout);
@@ -296,7 +304,18 @@ describe("mini-fanout", () => {
     it("refuses to store a remote pre task signed by anyone else", async () => {
       await expect(
         initWith({
-          remoteV0: { url: ORACLE_URL, signer: Keypair.generate().publicKey },
+          remoteV0: { url: assetUrl(), signer: Keypair.generate().publicKey },
+        })
+      ).to.eventually.be.rejectedWith(refused);
+    });
+
+    it("refuses to store a remote pre task that fetches another URL", async () => {
+      await expect(
+        initWith({
+          remoteV0: {
+            url: `${ORACLE_URL}/wallet/${asset.toBase58()}`,
+            signer: ORACLE_SIGNER,
+          },
         })
       ).to.eventually.be.rejectedWith(refused);
     });

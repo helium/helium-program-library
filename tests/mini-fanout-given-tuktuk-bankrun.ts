@@ -28,6 +28,7 @@ import {
 } from "@solana/web3.js";
 import { BankrunProvider } from "anchor-bankrun";
 import { expect } from "chai";
+import { createHash } from "crypto";
 import { copyFileSync } from "fs";
 import { join } from "path";
 import { ProgramTestContext } from "solana-bankrun";
@@ -56,6 +57,8 @@ const HOURLY = "0 0 * * * *";
 const ORACLE_SIGNER = new PublicKey(
   "orc1TYY5L4B4ZWDEMayTqu99ikPM9bQo9fqzoaCPP5Q",
 );
+// shared_utils::ORACLE_URL of the same build.
+const ORACLE_URL = "https://hnt-rewards.oracle.helium.io";
 
 /** Print the program logs of a failed transaction, which mocha leaves out, then rethrow the error. */
 const withLogs = async <T>(run: Promise<T>): Promise<T> => {
@@ -79,13 +82,18 @@ describe("mini-fanout against a given tuktuk binary", () => {
 
   const queueAuthority = queueAuthorityKey()[0];
 
-  // The one shape a pre task may take: a remote transaction that the oracle signs.
-  const remotePreTask = {
+  // The asset a fanout is for. Its id is the seed of the fanout.
+  const assetOf = (seed: string) =>
+    new PublicKey(createHash("sha256").update(seed).digest());
+
+  // The one shape a pre task may take: a remote transaction that the oracle signs, fetched from
+  // the oracle route of the fanout's asset.
+  const remotePreTask = (seed: string) => ({
     remoteV0: {
-      url: "https://hnt-rewards.oracle.helium.io/v1/tuktuk/asset/0",
+      url: `${ORACLE_URL}/v1/tuktuk/asset/${assetOf(seed).toBase58()}`,
       signer: ORACLE_SIGNER,
     },
-  };
+  });
 
   const send = (instructions: anchor.web3.TransactionInstruction[]) =>
     provider.sendAndConfirm(new Transaction().add(...instructions));
@@ -176,7 +184,7 @@ describe("mini-fanout against a given tuktuk binary", () => {
       pubkeys: { miniFanout },
     } = await program.methods
       .initializeMiniFanoutV0({
-        seed: Buffer.from(seed, "utf-8"),
+        seed: assetOf(seed).toBuffer(),
         shares: [
           {
             wallet: Keypair.generate().publicKey,
@@ -184,7 +192,7 @@ describe("mini-fanout against a given tuktuk binary", () => {
           },
         ],
         schedule: HOURLY,
-        preTask: remotePreTask as any,
+        preTask: remotePreTask(seed) as any,
       })
       .accounts({ payer: me, owner: me, taskQueue, rentRefund: me, mint })
       .rpcAndKeys();

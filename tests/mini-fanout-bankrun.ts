@@ -33,6 +33,7 @@ import {
 import { BankrunProvider } from "anchor-bankrun";
 import { ProgramTestContext } from "solana-bankrun";
 import { expect } from "chai";
+import { createHash } from "crypto";
 import { queueAuthorityKey } from "../packages/mini-fanout-sdk/src";
 import { MiniFanout } from "../target/types/mini_fanout";
 import {
@@ -53,6 +54,8 @@ const TUKTUK = new PublicKey("tuktukUrfhXT6ZT77QTU8RQtvgL967uRuVagWF57zVA");
 const ORACLE_SIGNER = new PublicKey(
   "orc1TYY5L4B4ZWDEMayTqu99ikPM9bQo9fqzoaCPP5Q"
 );
+// shared_utils::ORACLE_URL of the same build.
+const ORACLE_URL = "https://hnt-rewards.oracle.helium.io";
 // tuktuk's config, and the IDL account `initTuktuk` reads to build its Program. Both are what
 // `Anchor.toml` clones for the localnet suites, so both suites run against the same tuktuk.
 const TUKTUK_CONFIG = tuktukConfigKey()[0];
@@ -112,14 +115,18 @@ describe("mini-fanout under bankrun", () => {
     return { ...transaction, accounts: remainingAccounts.map((a) => a.pubkey) };
   })();
 
-  // The one shape a fanout stores: a remote transaction that the oracle signs. No test runs it,
-  // because a run fetches the URL.
-  const remotePreTask = {
+  // The asset a fanout is for. Its id is the seed of the fanout.
+  const assetOf = (seed: string) =>
+    new PublicKey(createHash("sha256").update(seed).digest());
+
+  // The one shape a fanout stores: a remote transaction that the oracle signs, fetched from the
+  // oracle route of the fanout's asset. No test runs it, because a run fetches the URL.
+  const remotePreTask = (seed: string) => ({
     remoteV0: {
-      url: "https://hnt-rewards.oracle.helium.io/v1/tuktuk/asset/0",
+      url: `${ORACLE_URL}/v1/tuktuk/asset/${assetOf(seed).toBase58()}`,
       signer: ORACLE_SIGNER,
     },
-  };
+  });
 
   const send = (instructions: anchor.web3.TransactionInstruction[]) =>
     provider.sendAndConfirm(new Transaction().add(...instructions));
@@ -222,7 +229,7 @@ describe("mini-fanout under bankrun", () => {
     seed,
     shares,
     funding = FANOUT_AMOUNT,
-    preTask = remotePreTask as any,
+    preTask = remotePreTask(seed) as any,
     payer,
     schedule = HOURLY,
   }: {
@@ -237,7 +244,7 @@ describe("mini-fanout under bankrun", () => {
       pubkeys: { miniFanout },
     } = await program.methods
       .initializeMiniFanoutV0({
-        seed: Buffer.from(seed, "utf-8"),
+        seed: assetOf(seed).toBuffer(),
         shares,
         schedule,
         preTask,
@@ -388,10 +395,11 @@ describe("mini-fanout under bankrun", () => {
     isSigner: false,
   });
 
-  /** Reschedule through `update_mini_fanout_v0`, changing nothing but the task ids. */
+  /** Reschedule through `update_mini_fanout_v0`, changing the task ids and, when given, the schedule. */
   async function rescheduleViaUpdate(
     miniFanout: PublicKey,
-    remainingAccounts: AccountMeta[] = []
+    remainingAccounts: AccountMeta[] = [],
+    schedule: string | null = null
   ) {
     const { taskBitmap, capacity } =
       await tuktukProgram.account.taskQueueV0.fetch(taskQueue);
@@ -402,7 +410,7 @@ describe("mini-fanout under bankrun", () => {
       capacity
     );
     await program.methods
-      .updateMiniFanoutV0({ shares: null, schedule: null, newTaskId, newPreTaskId })
+      .updateMiniFanoutV0({ shares: null, schedule, newTaskId, newPreTaskId })
       .preInstructions([
         ComputeBudgetProgram.setComputeUnitLimit({ units: 1400000 }),
       ])
@@ -486,7 +494,7 @@ describe("mini-fanout under bankrun", () => {
     );
     expect(nextPreTask.freeTasks).to.equal(0);
     expect(nextPreTask.transaction.remoteV0!.url).to.equal(
-      remotePreTask.remoteV0.url
+      remotePreTask("distributes").remoteV0.url
     );
     expect(nextPreTask.transaction.remoteV0!.signer.toBase58()).to.equal(
       ORACLE_SIGNER.toBase58()
@@ -617,6 +625,39 @@ describe("mini-fanout under bankrun", () => {
     ).to.match(/Error Code: InvalidPreTask\. Error Number: 6011\./);
   });
 
+  it("refuses to store a remote pre task that fetches another URL", async () => {
+    const asset = assetOf("another-url");
+    const storing = (seed: Buffer, url: string) =>
+      programErrorLogs(
+        program.methods
+          .initializeMiniFanoutV0({
+            seed,
+            shares: [shareOf(Keypair.generate().publicKey, 100)],
+            schedule: HOURLY,
+            preTask: { remoteV0: { url, signer: ORACLE_SIGNER } },
+          })
+          .accounts({ payer: me, owner: me, taskQueue, rentRefund: me, mint })
+          .rpc()
+      );
+    const refused = /Error Code: InvalidPreTask\. Error Number: 6011\./;
+
+    // The route of another asset, the route that claims for a wallet, and another host.
+    for (const url of [
+      remotePreTask("another-asset").remoteV0.url,
+      `${ORACLE_URL}/v1/tuktuk/wallet/${asset.toBase58()}`,
+      `https://example.com/v1/tuktuk/asset/${asset.toBase58()}`,
+    ]) {
+      expect(await storing(asset.toBuffer(), url)).to.match(refused);
+    }
+    // A seed that is not an asset id has no route.
+    expect(
+      await storing(
+        asset.toBuffer().subarray(0, 31),
+        remotePreTask("another-url").remoteV0.url
+      )
+    ).to.match(refused);
+  });
+
   it("queues no pre task for a stored compiled pre task", async () => {
     const wallet = Keypair.generate();
     const walletAta = await ataWith(wallet.publicKey, 0);
@@ -645,6 +686,38 @@ describe("mini-fanout under bankrun", () => {
     expect(next.freeTasks).to.equal(1);
   });
 
+  it("queues no pre task for a stored remote pre task that fetches another URL", async () => {
+    const wallet = Keypair.generate();
+    const walletAta = await ataWith(wallet.publicKey, 0);
+
+    const { miniFanout, task, preTask } = await scheduledFanout({
+      seed: "stored-other-url",
+      shares: [shareOf(wallet.publicKey, 100)],
+    });
+
+    // A fanout that stored the oracle route that claims for a wallet before the program held
+    // the URL to the route of the fanout's asset.
+    const url = `${ORACLE_URL}/v1/tuktuk/wallet/${assetOf(
+      "stored-other-url"
+    ).toBase58()}`;
+    await rewriteFanout(miniFanout, {
+      preTask: { remoteV0: { url, signer: ORACLE_SIGNER } },
+    });
+    // The rewrite has to have taken, or the run below would be asserting nothing.
+    const stored = await program.account.miniFanoutV0.fetch(miniFanout);
+    expect(stored.preTask!.remoteV0!.url).to.equal(url);
+
+    const distribute = await reachDistribution(task, preTask);
+    await distribute();
+
+    expect(Number(await tokenAmount(ctx, walletAta))).to.equal(FANOUT_AMOUNT);
+    const acc = await program.account.miniFanoutV0.fetch(miniFanout);
+    // The fanout's own key says that there is no next pre task.
+    expect(acc.nextPreTask.toBase58()).to.equal(miniFanout.toBase58());
+    const next = await tuktukProgram.account.taskV0.fetch(acc.nextTask);
+    expect(next.freeTasks).to.equal(1);
+  });
+
   it("refuses to re-queue a stored remote pre task that the oracle does not sign", async () => {
     const wallet = Keypair.generate();
     await ataWith(wallet.publicKey, 0);
@@ -659,7 +732,9 @@ describe("mini-fanout under bankrun", () => {
     // something to refuse.
     const signer = Keypair.generate().publicKey;
     await rewriteFanout(miniFanout, {
-      preTask: { remoteV0: { ...remotePreTask.remoteV0, signer } },
+      preTask: {
+        remoteV0: { ...remotePreTask("stored-before").remoteV0, signer },
+      },
     });
     // The rewrite has to have taken, or the refusal below would be asserting nothing.
     const stored = await program.account.miniFanoutV0.fetch(miniFanout);
@@ -790,6 +865,78 @@ describe("mini-fanout under bankrun", () => {
     // HOURLY has one time in each hour, so the next time is one hour after the trigger.
     const acc = await program.account.miniFanoutV0.fetch(miniFanout);
     expect(acc.nextDistributionAt.toNumber()).to.equal(trigger + 3600);
+  });
+
+  it("holds a fanout moved to an earlier schedule to the next time of that schedule", async () => {
+    const wallet = Keypair.generate();
+    const walletAta = await ataWith(wallet.publicKey, 0);
+    const { miniFanout, task } = await scheduledFanout({
+      seed: "earlier-schedule",
+      shares: [shareOf(wallet.publicKey, 100)],
+      preTask: null,
+      schedule: "0 0 0 * * *",
+    });
+    const queued = await tuktukProgram.account.taskV0.fetch(task);
+    const trigger = Number(queued.trigger.timestamp![0].toString());
+    await warpTo(ctx, BigInt(trigger));
+    await crank(task);
+    expect(Number(await tokenAmount(ctx, walletAta))).to.equal(FANOUT_AMOUNT);
+
+    // The daily time is midnight, which is also a time of HOURLY. So the next time of the new
+    // schedule is one hour after the trigger, and the next time of the old one is a day after.
+    await rescheduleViaUpdate(miniFanout, [], HOURLY);
+
+    // More tokens arrive, and the next task is due now and not at its trigger.
+    const acc = await program.account.miniFanoutV0.fetch(miniFanout);
+    await ataWith(miniFanout, FANOUT_AMOUNT, true);
+    await requeueNow(acc.nextTask);
+    expect(await programErrorLogs(crank(acc.nextTask))).to.match(
+      /Error Code: TaskNotDue\. Error Number: 6005\./
+    );
+    expect(Number(await tokenAmount(ctx, walletAta))).to.equal(FANOUT_AMOUNT);
+
+    // The memo only keeps this from being byte-identical to the transaction that just failed.
+    await warpTo(ctx, BigInt(trigger + 3600));
+    await send([
+      ComputeBudgetProgram.setComputeUnitLimit({ units: 1400000 }),
+      ...(await runTask({
+        program: tuktukProgram,
+        task: acc.nextTask,
+        crankTurner: me,
+      })),
+      createMemoInstruction("new schedule time", []),
+    ]);
+    expect(Number(await tokenAmount(ctx, walletAta))).to.equal(
+      2 * FANOUT_AMOUNT
+    );
+  });
+
+  it("charges the fanout one crank reward for each task a distribution queues", async () => {
+    const wallet = Keypair.generate();
+    await ataWith(wallet.publicKey, 0);
+    const lamportsOf = async (address: PublicKey) =>
+      Number((await ctx.banksClient.getAccount(address))!.lamports);
+
+    // The min crank reward of this task queue is 1 lamport.
+    const alone = await scheduledFanout({
+      seed: "one-crank-reward",
+      shares: [shareOf(wallet.publicKey, 100)],
+      preTask: null,
+    });
+    const { trigger } = await tuktukProgram.account.taskV0.fetch(alone.task);
+    await warpTo(ctx, BigInt(trigger.timestamp![0].toString()));
+    const aloneBefore = await lamportsOf(alone.miniFanout);
+    await crank(alone.task);
+    expect(aloneBefore - (await lamportsOf(alone.miniFanout))).to.equal(1);
+
+    const paired = await scheduledFanout({
+      seed: "two-crank-rewards",
+      shares: [shareOf(wallet.publicKey, 100)],
+    });
+    const distribute = await reachDistribution(paired.task, paired.preTask);
+    const pairedBefore = await lamportsOf(paired.miniFanout);
+    await distribute();
+    expect(pairedBefore - (await lamportsOf(paired.miniFanout))).to.equal(2);
   });
 
   it("refuses a recipient account that is not the token account of the share member", async () => {
@@ -1469,13 +1616,12 @@ describe("mini-fanout under bankrun", () => {
   });
 
   describe("a task at the recorded pre task address", () => {
-    const ORACLE_URL = "https://hnt-rewards.oracle.helium.io/v1/tuktuk/asset";
     // Each shape a pre task takes, beside a different transaction of the same shape.
     const shapes = [
       {
         shape: "remote",
-        preTask: { remoteV0: { url: `${ORACLE_URL}/1`, signer: ORACLE_SIGNER } },
-        other: { remoteV0: { url: `${ORACLE_URL}/2`, signer: ORACLE_SIGNER } },
+        preTask: remotePreTask,
+        other: remotePreTask("another-asset"),
         otherAccounts: [],
       },
     ];
@@ -1488,12 +1634,15 @@ describe("mini-fanout under bankrun", () => {
         (await program.account.miniFanoutV0.fetch(miniFanout)).preTask
       );
 
-    /** A scheduled fanout that stores `preTask`, with its own pre task queued. */
-    async function fanoutWithPreTask(seed: string, preTask: any) {
+    /** A scheduled fanout that stores `preTask` of its seed, with its own pre task queued. */
+    async function fanoutWithPreTask(
+      seed: string,
+      preTask: (seed: string) => any
+    ) {
       const { miniFanout, preTask: task } = await scheduledFanout({
         seed,
         shares: [shareOf(Keypair.generate().publicKey, 100)],
-        preTask,
+        preTask: preTask(seed),
       });
       // The queued pre task equals the pre task the fanout stores.
       expect(await transactionOf(task)).to.equal(
