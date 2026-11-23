@@ -2,7 +2,7 @@
   "address": "1azyuavdMyvsivtNxPoz6SucD18eDHeXzFCUPq5XU7w",
   "metadata": {
     "name": "lazy_distributor",
-    "version": "0.3.0",
+    "version": "0.3.12",
     "spec": "0.1.0",
     "description": "Created with Anchor"
   },
@@ -1266,34 +1266,6 @@
       ]
     },
     {
-      "name": "temp_update_matching_destination",
-      "discriminator": [
-        190,
-        245,
-        242,
-        31,
-        223,
-        18,
-        229,
-        223
-      ],
-      "accounts": [
-        {
-          "name": "authority",
-          "signer": true,
-          "address": "hprdnjkbziK8NqhThmAn5Gu4XqrBbctX8du4PfJdgvW"
-        },
-        {
-          "name": "original_recipient"
-        },
-        {
-          "name": "recipient",
-          "writable": true
-        }
-      ],
-      "args": []
-    },
-    {
       "name": "update_compression_destination_v0",
       "discriminator": [
         117,
@@ -1565,6 +1537,36 @@
       "code": 6011,
       "name": "DummyInstruction",
       "msg": "Don't use the dummy instruction"
+    },
+    {
+      "code": 6012,
+      "name": "MissingApprover",
+      "msg": "Approver signature is required but was not provided"
+    },
+    {
+      "code": 6013,
+      "name": "InvalidApprover",
+      "msg": "Invalid approver"
+    },
+    {
+      "code": 6014,
+      "name": "InvalidRemoteTask",
+      "msg": "Remote task transaction must run under a tuktuk remote task signed by this oracle"
+    },
+    {
+      "code": 6015,
+      "name": "RemoteTaskHashMismatch",
+      "msg": "Remote task signature does not match the running task and its accounts"
+    },
+    {
+      "code": 6016,
+      "name": "RemoteRewardNotSigned",
+      "msg": "Remote task signature does not authorize this reward"
+    },
+    {
+      "code": 6017,
+      "name": "InvalidMerkleTree",
+      "msg": "Merkle tree account is not a concurrent merkle tree"
     }
   ],
   "types": [
@@ -1589,7 +1591,7 @@
             "name": "config",
             "type": {
               "defined": {
-                "name": "circuit_breaker::state::WindowedCircuitBreakerConfigV0"
+                "name": "WindowedCircuitBreakerConfigV0"
               }
             }
           },
@@ -1789,7 +1791,7 @@
             "name": "window_config",
             "type": {
               "defined": {
-                "name": "lazy_distributor::circuit_breaker::WindowedCircuitBreakerConfigV0"
+                "name": "WindowedCircuitBreakerConfigV0"
               }
             }
           },
@@ -1975,6 +1977,20 @@
       }
     },
     {
+      "name": "ThresholdType",
+      "type": {
+        "kind": "enum",
+        "variants": [
+          {
+            "name": "Percent"
+          },
+          {
+            "name": "Absolute"
+          }
+        ]
+      }
+    },
+    {
       "name": "UpdateCompressionDestinationArgsV0",
       "type": {
         "kind": "struct",
@@ -2064,21 +2080,7 @@
       }
     },
     {
-      "name": "circuit_breaker::state::ThresholdType",
-      "type": {
-        "kind": "enum",
-        "variants": [
-          {
-            "name": "Percent"
-          },
-          {
-            "name": "Absolute"
-          }
-        ]
-      }
-    },
-    {
-      "name": "circuit_breaker::state::WindowedCircuitBreakerConfigV0",
+      "name": "WindowedCircuitBreakerConfigV0",
       "type": {
         "kind": "struct",
         "fields": [
@@ -2090,45 +2092,7 @@
             "name": "threshold_type",
             "type": {
               "defined": {
-                "name": "circuit_breaker::state::ThresholdType"
-              }
-            }
-          },
-          {
-            "name": "threshold",
-            "type": "u64"
-          }
-        ]
-      }
-    },
-    {
-      "name": "lazy_distributor::circuit_breaker::ThresholdType",
-      "type": {
-        "kind": "enum",
-        "variants": [
-          {
-            "name": "Percent"
-          },
-          {
-            "name": "Absolute"
-          }
-        ]
-      }
-    },
-    {
-      "name": "lazy_distributor::circuit_breaker::WindowedCircuitBreakerConfigV0",
-      "type": {
-        "kind": "struct",
-        "fields": [
-          {
-            "name": "window_size_seconds",
-            "type": "u64"
-          },
-          {
-            "name": "threshold_type",
-            "type": {
-              "defined": {
-                "name": "lazy_distributor::circuit_breaker::ThresholdType"
+                "name": "ThresholdType"
               }
             }
           },

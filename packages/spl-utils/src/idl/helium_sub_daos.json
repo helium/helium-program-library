@@ -2,11 +2,34 @@
   "address": "hdaoVTCqhfHHo75XdAMxBKdUqvq1i5bF23sisBqVgGR",
   "metadata": {
     "name": "helium_sub_daos",
-    "version": "0.2.19",
+    "version": "0.2.51",
     "spec": "0.1.0",
     "description": "Created with Anchor"
   },
   "instructions": [
+    {
+      "name": "add_recent_proposal_to_dao_v0",
+      "discriminator": [
+        64,
+        233,
+        120,
+        46,
+        172,
+        83,
+        84,
+        163
+      ],
+      "accounts": [
+        {
+          "name": "proposal"
+        },
+        {
+          "name": "dao",
+          "writable": true
+        }
+      ],
+      "args": []
+    },
     {
       "name": "admin_set_dc_onboarding_fees_paid",
       "discriminator": [
@@ -272,6 +295,21 @@
         {
           "name": "no_emit_program",
           "address": "noEmmgLmQdk6DLiPV8CSwQv3qQDyGEhz9m5A4zhtByv"
+        },
+        {
+          "name": "hnt_price_oracle",
+          "docs": [
+            "TESTING dormant-path calls may omit it), but in production the handler requires it to",
+            "be present and pinned to the canonical HNT_PYTH_PRICE_FEED account. Requiring and",
+            "pinning it — rather than treating omission as \"go dormant\" — is what stops a",
+            "permissionless caller from front-running the cron and suppressing the backstop by",
+            "omitting or substituting the price (M-02/I-04). The price *contents* still fail safe:",
+            "a malformed, unverified, stale, or non-positive price makes the backstop dormant for",
+            "the epoch (handled in read_hnt_price) rather than halting reward issuance. The pinned",
+            "account is maintained continuously on-chain, so its presence is always satisfiable on",
+            "the honest path."
+          ],
+          "optional": true
         }
       ],
       "args": [
@@ -284,6 +322,164 @@
           }
         }
       ]
+    },
+    {
+      "name": "change_delegation_v0",
+      "discriminator": [
+        129,
+        236,
+        105,
+        74,
+        176,
+        190,
+        246,
+        116
+      ],
+      "accounts": [
+        {
+          "name": "payer",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "position",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  112,
+                  111,
+                  115,
+                  105,
+                  116,
+                  105,
+                  111,
+                  110
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "mint"
+              }
+            ],
+            "program": {
+              "kind": "account",
+              "path": "vsr_program"
+            }
+          }
+        },
+        {
+          "name": "mint",
+          "relations": [
+            "position"
+          ]
+        },
+        {
+          "name": "position_token_account"
+        },
+        {
+          "name": "position_authority",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "registrar",
+          "relations": [
+            "position",
+            "dao"
+          ]
+        },
+        {
+          "name": "dao",
+          "relations": [
+            "old_sub_dao",
+            "sub_dao"
+          ]
+        },
+        {
+          "name": "old_sub_dao",
+          "writable": true
+        },
+        {
+          "name": "old_sub_dao_epoch_info",
+          "writable": true
+        },
+        {
+          "name": "old_closing_time_sub_dao_epoch_info",
+          "writable": true
+        },
+        {
+          "name": "old_genesis_end_sub_dao_epoch_info",
+          "writable": true
+        },
+        {
+          "name": "sub_dao",
+          "writable": true
+        },
+        {
+          "name": "sub_dao_epoch_info",
+          "writable": true
+        },
+        {
+          "name": "closing_time_sub_dao_epoch_info",
+          "writable": true
+        },
+        {
+          "name": "genesis_end_sub_dao_epoch_info",
+          "writable": true
+        },
+        {
+          "name": "delegated_position",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  100,
+                  101,
+                  108,
+                  101,
+                  103,
+                  97,
+                  116,
+                  101,
+                  100,
+                  95,
+                  112,
+                  111,
+                  115,
+                  105,
+                  116,
+                  105,
+                  111,
+                  110
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "position"
+              }
+            ]
+          }
+        },
+        {
+          "name": "vsr_program",
+          "address": "hvsrNC3NKbcryqDs2DocYHZ9yPKEVzdSjQG6RVtK1s8"
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        },
+        {
+          "name": "proxy_config",
+          "relations": [
+            "registrar"
+          ]
+        }
+      ],
+      "args": []
     },
     {
       "name": "claim_rewards_v0",
@@ -734,6 +930,7 @@
         },
         {
           "name": "dao_epoch_info",
+          "writable": true,
           "pda": {
             "seeds": [
               {
@@ -2181,6 +2378,16 @@
         },
         {
           "name": "prev_sub_dao_epoch_info"
+        },
+        {
+          "name": "supplement_vault",
+          "writable": true,
+          "optional": true
+        },
+        {
+          "name": "council_vault",
+          "writable": true,
+          "optional": true
         }
       ],
       "args": [
@@ -2588,139 +2795,6 @@
         }
       ],
       "args": []
-    },
-    {
-      "name": "temp_remove_mint_and_freeze_authorities",
-      "discriminator": [
-        199,
-        134,
-        0,
-        70,
-        74,
-        144,
-        169,
-        251
-      ],
-      "accounts": [
-        {
-          "name": "authority",
-          "signer": true,
-          "relations": [
-            "dao"
-          ]
-        },
-        {
-          "name": "dao",
-          "relations": [
-            "iot_sub_dao",
-            "mobile_sub_dao"
-          ]
-        },
-        {
-          "name": "hnt_mint",
-          "writable": true,
-          "relations": [
-            "dao"
-          ]
-        },
-        {
-          "name": "iot_sub_dao"
-        },
-        {
-          "name": "mobile_sub_dao"
-        },
-        {
-          "name": "mobile_mint",
-          "writable": true,
-          "address": "mb1eu7TzEc71KxDpsmsKoucSSuuoGLv1drys1oP2jh6"
-        },
-        {
-          "name": "iot_mint",
-          "writable": true,
-          "address": "iotEVVZLEywoTn1QdwNPddxPWszn3zFhEot3MfL9fns"
-        },
-        {
-          "name": "token_program",
-          "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
-        }
-      ],
-      "args": []
-    },
-    {
-      "name": "temp_update_sub_dao_epoch_info",
-      "discriminator": [
-        63,
-        246,
-        136,
-        76,
-        116,
-        86,
-        16,
-        51
-      ],
-      "accounts": [
-        {
-          "name": "sub_dao_epoch_info",
-          "writable": true,
-          "pda": {
-            "seeds": [
-              {
-                "kind": "const",
-                "value": [
-                  115,
-                  117,
-                  98,
-                  95,
-                  100,
-                  97,
-                  111,
-                  95,
-                  101,
-                  112,
-                  111,
-                  99,
-                  104,
-                  95,
-                  105,
-                  110,
-                  102,
-                  111
-                ]
-              },
-              {
-                "kind": "account",
-                "path": "sub_dao"
-              },
-              {
-                "kind": "arg",
-                "path": "args.epoch"
-              }
-            ]
-          }
-        },
-        {
-          "name": "sub_dao"
-        },
-        {
-          "name": "authority",
-          "writable": true,
-          "signer": true
-        },
-        {
-          "name": "system_program",
-          "address": "11111111111111111111111111111111"
-        }
-      ],
-      "args": [
-        {
-          "name": "args",
-          "type": {
-            "defined": {
-              "name": "TempUpdateSubDaoEpochInfoArgs"
-            }
-          }
-        }
-      ]
     },
     {
       "name": "track_dc_burn_v0",
@@ -3668,6 +3742,19 @@
   ],
   "accounts": [
     {
+      "name": "AccountWindowedCircuitBreakerV0",
+      "discriminator": [
+        134,
+        11,
+        69,
+        100,
+        90,
+        132,
+        174,
+        187
+      ]
+    },
+    {
       "name": "DaoEpochInfoV0",
       "discriminator": [
         11,
@@ -3888,9 +3975,99 @@
       "code": 6017,
       "name": "InvalidMarker",
       "msg": "Invalid vote marker"
+    },
+    {
+      "code": 6018,
+      "name": "InvalidChangeDelegationSubDao",
+      "msg": "Must change delegation to a different sub dao"
+    },
+    {
+      "code": 6019,
+      "name": "ClaimBeforeChangeDelegation",
+      "msg": "This position has mobile/iot rewards that need to be claimed before changing delegation"
+    },
+    {
+      "code": 6020,
+      "name": "CannotExtendExpiredPosition",
+      "msg": "Cannot extend an expired position"
+    },
+    {
+      "code": 6021,
+      "name": "SupplementVaultMissing",
+      "msg": "Supplement window is active but no supplement vault was provided"
+    },
+    {
+      "code": 6022,
+      "name": "InvalidSupplementVault",
+      "msg": "Supplement vault does not match the configured supplement vault token account"
+    },
+    {
+      "code": 6023,
+      "name": "CouncilVaultMissing",
+      "msg": "Supplement window is active but no Council compensation vault was provided"
+    },
+    {
+      "code": 6024,
+      "name": "InvalidCouncilVault",
+      "msg": "Council compensation vault does not match the configured Council fanout token account"
+    },
+    {
+      "code": 6025,
+      "name": "PriceOracleMissing",
+      "msg": "HNT price oracle account is required for the backstop but was not supplied"
+    },
+    {
+      "code": 6026,
+      "name": "InvalidPriceOracle",
+      "msg": "HNT price oracle account does not match the canonical HNT Pyth price feed"
+    },
+    {
+      "code": 6027,
+      "name": "MobileEpochInfoMissing",
+      "msg": "The Mobile sub-DAO epoch-info accounts required by the backstop were not supplied"
     }
   ],
   "types": [
+    {
+      "name": "AccountWindowedCircuitBreakerV0",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "token_account",
+            "type": "pubkey"
+          },
+          {
+            "name": "authority",
+            "type": "pubkey"
+          },
+          {
+            "name": "owner",
+            "type": "pubkey"
+          },
+          {
+            "name": "config",
+            "type": {
+              "defined": {
+                "name": "WindowedCircuitBreakerConfigV0"
+              }
+            }
+          },
+          {
+            "name": "last_window",
+            "type": {
+              "defined": {
+                "name": "WindowV0"
+              }
+            }
+          },
+          {
+            "name": "bump_seed",
+            "type": "u8"
+          }
+        ]
+      }
+    },
     {
       "name": "AdminSetDcOnboardingFeesPaidArgs",
       "type": {
@@ -4036,7 +4213,7 @@
               "array": [
                 {
                   "defined": {
-                    "name": "helium_sub_daos::state::RecentProposal"
+                    "name": "RecentProposal"
                   }
                 },
                 4
@@ -4061,6 +4238,14 @@
           },
           {
             "name": "smoothed_hnt_burned",
+            "type": "u64"
+          },
+          {
+            "name": "deployer_cap_hnt",
+            "type": "u64"
+          },
+          {
+            "name": "delegation_rewards_claimed",
             "type": "u64"
           }
         ]
@@ -4145,7 +4330,7 @@
               "array": [
                 {
                   "defined": {
-                    "name": "helium_sub_daos::state::RecentProposal"
+                    "name": "RecentProposal"
                   }
                 },
                 4
@@ -4205,7 +4390,7 @@
             "type": {
               "vec": {
                 "defined": {
-                  "name": "helium_sub_daos::state::RecentProposal"
+                  "name": "RecentProposal"
                 }
               }
             }
@@ -4359,9 +4544,29 @@
             "name": "kind",
             "type": {
               "defined": {
-                "name": "voter_stake_registry::state::lockup::LockupKind"
+                "name": "LockupKind"
               }
             }
+          }
+        ]
+      }
+    },
+    {
+      "name": "LockupKind",
+      "repr": {
+        "kind": "rust"
+      },
+      "type": {
+        "kind": "enum",
+        "variants": [
+          {
+            "name": "None"
+          },
+          {
+            "name": "Cliff"
+          },
+          {
+            "name": "Constant"
           }
         ]
       }
@@ -4476,7 +4681,7 @@
             "type": {
               "vec": {
                 "defined": {
-                  "name": "voter_stake_registry::state::position::RecentProposal"
+                  "name": "RecentProposal"
                 }
               }
             }
@@ -4634,6 +4839,22 @@
       }
     },
     {
+      "name": "RecentProposal",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "proposal",
+            "type": "pubkey"
+          },
+          {
+            "name": "ts",
+            "type": "i64"
+          }
+        ]
+      }
+    },
+    {
       "name": "Registrar",
       "type": {
         "kind": "struct",
@@ -4707,6 +4928,10 @@
                 }
               }
             }
+          },
+          {
+            "name": "proposal_namespace",
+            "type": "pubkey"
           }
         ]
       }
@@ -4720,7 +4945,7 @@
             "name": "kind",
             "type": {
               "defined": {
-                "name": "helium_sub_daos::instructions::delegation::reset_lockup_v0::LockupKind"
+                "name": "LockupKind"
               }
             }
           },
@@ -4927,30 +5152,6 @@
           {
             "name": "active_device_authority",
             "type": "pubkey"
-          }
-        ]
-      }
-    },
-    {
-      "name": "TempUpdateSubDaoEpochInfoArgs",
-      "type": {
-        "kind": "struct",
-        "fields": [
-          {
-            "name": "vehnt_in_closing_positions",
-            "type": {
-              "option": "u128"
-            }
-          },
-          {
-            "name": "fall_rates_from_closing_positions",
-            "type": {
-              "option": "u128"
-            }
-          },
-          {
-            "name": "epoch",
-            "type": "u64"
           }
         ]
       }
@@ -5239,78 +5440,6 @@
           {
             "name": "threshold",
             "type": "u64"
-          }
-        ]
-      }
-    },
-    {
-      "name": "helium_sub_daos::instructions::delegation::reset_lockup_v0::LockupKind",
-      "repr": {
-        "kind": "rust"
-      },
-      "type": {
-        "kind": "enum",
-        "variants": [
-          {
-            "name": "None"
-          },
-          {
-            "name": "Cliff"
-          },
-          {
-            "name": "Constant"
-          }
-        ]
-      }
-    },
-    {
-      "name": "helium_sub_daos::state::RecentProposal",
-      "type": {
-        "kind": "struct",
-        "fields": [
-          {
-            "name": "proposal",
-            "type": "pubkey"
-          },
-          {
-            "name": "ts",
-            "type": "i64"
-          }
-        ]
-      }
-    },
-    {
-      "name": "voter_stake_registry::state::lockup::LockupKind",
-      "repr": {
-        "kind": "rust"
-      },
-      "type": {
-        "kind": "enum",
-        "variants": [
-          {
-            "name": "None"
-          },
-          {
-            "name": "Cliff"
-          },
-          {
-            "name": "Constant"
-          }
-        ]
-      }
-    },
-    {
-      "name": "voter_stake_registry::state::position::RecentProposal",
-      "type": {
-        "kind": "struct",
-        "fields": [
-          {
-            "name": "proposal",
-            "type": "pubkey"
-          },
-          {
-            "name": "ts",
-            "type": "i64"
           }
         ]
       }
