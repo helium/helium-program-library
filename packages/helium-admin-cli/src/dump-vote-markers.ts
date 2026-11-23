@@ -8,6 +8,7 @@ import { Connection, Keypair, PublicKey } from "@solana/web3.js";
 import b58 from "bs58";
 import os from "os";
 import yargs from "yargs/yargs";
+import { HELIUM_REGISTRAR_NAMESPACES } from "./update-registrar-namespace";
 import { loadKeypair } from "./utils";
 
 type VoteMarkerV0 = anchor.IdlAccounts<VoterStakeRegistry>["voteMarkerV0"] & {
@@ -73,6 +74,104 @@ async function checkActiveVotes(url: string) {
   );
 }
 
+// Returns the vote markers on `registrar` whose proposal is not in `proposalNamespace`. A
+// proposal with no account is in no namespace.
+export const foreignVoteMarkers = <
+  M extends { registrar: PublicKey; proposal: PublicKey },
+>({
+  markers,
+  registrar,
+  proposalNamespace,
+  namespaceByProposal,
+}: {
+  markers: M[];
+  registrar: PublicKey;
+  proposalNamespace: PublicKey;
+  namespaceByProposal: Map<string, PublicKey | null>;
+}): M[] =>
+  markers.filter(
+    (marker) =>
+      marker.registrar.equals(registrar) &&
+      !namespaceByProposal
+        .get(marker.proposal.toBase58())
+        ?.equals(proposalNamespace)
+  );
+
+// Prints each vote marker on a Helium registrar whose proposal is outside the proposal
+// namespace of that registrar, and the lamports of each registrar with its rent floor.
+const detectForeignMarkers = async (url: string) => {
+  // This mode sends no transactions, so it needs no funded wallet.
+  const provider = new anchor.AnchorProvider(
+    new Connection(url),
+    new anchor.Wallet(Keypair.generate()),
+    {}
+  );
+  const hvsrProgram = await initVsr(provider);
+  const proposalProgram = await initProposal(provider);
+  const markers = (await hvsrProgram.account.voteMarkerV0.all()).map(
+    ({ publicKey, account }) => ({ ...account, address: publicKey })
+  );
+  const proposalKeys = Array.from(
+    new Set(markers.map((marker) => marker.proposal.toBase58()))
+  );
+  const proposals =
+    await proposalProgram.account.proposalV0.fetchMultiple(proposalKeys);
+  const proposalByKey = new Map(
+    proposalKeys.map((key, index) => [key, proposals[index]])
+  );
+  const namespaceByProposal = new Map(
+    proposalKeys.map((key, index) => [key, proposals[index]?.namespace ?? null])
+  );
+
+  for (const {
+    name,
+    registrar,
+    proposalNamespace,
+  } of HELIUM_REGISTRAR_NAMESPACES) {
+    const foreign = foreignVoteMarkers({
+      markers,
+      registrar,
+      proposalNamespace,
+      namespaceByProposal,
+    });
+    console.table(
+      foreign.map((marker) => {
+        const proposal = proposalByKey.get(marker.proposal.toBase58());
+        return {
+          marker: marker.address.toBase58(),
+          mint: marker.mint.toBase58(),
+          proposal: marker.proposal.toBase58(),
+          proposalNamespace: proposal
+            ? proposal.namespace.toBase58()
+            : "no account",
+          proposalState: proposal
+            ? Object.keys(proposal.state)[0]
+            : "no account",
+          rentRefund: marker.rentRefund.toBase58(),
+          rentRefundIsRegistrar: marker.rentRefund.equals(registrar),
+        };
+      })
+    );
+    const registrarInfo = await provider.connection.getAccountInfo(registrar);
+    const balance = registrarInfo
+      ? `${
+          registrarInfo.lamports
+        } lamports, rent floor ${await provider.connection.getMinimumBalanceForRentExemption(
+          registrarInfo.data.length
+        )}`
+      : "no account";
+    console.log(
+      `${name} registrar ${registrar.toBase58()} (${balance}): ` +
+        `${
+          markers.filter((marker) => marker.registrar.equals(registrar)).length
+        } vote markers, ` +
+        `${
+          foreign.length
+        } on a proposal outside the namespace ${proposalNamespace.toBase58()}`
+    );
+  }
+};
+
 export async function run(args: any = process.argv) {
   const yarg = yargs(args).options({
     wallet: {
@@ -83,7 +182,7 @@ export async function run(args: any = process.argv) {
     url: {
       alias: "u",
       type: "string",
-      describe: `The solana url. Defaults to ${LOCAL_RPC_URL}, or to ${HELIUM_RPC_URL} with --checkActiveVotes`,
+      describe: `The solana url. Defaults to ${LOCAL_RPC_URL}, or to ${HELIUM_RPC_URL} with --checkActiveVotes or --detectForeignMarkers`,
     },
     outputPath: {
       type: "string",
@@ -96,11 +195,25 @@ export async function run(args: any = process.argv) {
         "Read only. Print each position whose active vote count does not equal the choices on its live vote markers",
       default: false,
     },
+    detectForeignMarkers: {
+      type: "boolean",
+      describe:
+        "Read only. Print each vote marker on a Helium registrar whose proposal is outside the proposal namespace of that registrar",
+      default: false,
+    },
   });
 
   const argv = await yarg.argv;
+  if (argv.checkActiveVotes && argv.detectForeignMarkers) {
+    throw new Error(
+      "Pass only one of --checkActiveVotes and --detectForeignMarkers"
+    );
+  }
   if (argv.checkActiveVotes) {
     return checkActiveVotes(argv.url ?? HELIUM_RPC_URL);
+  }
+  if (argv.detectForeignMarkers) {
+    return detectForeignMarkers(argv.url ?? HELIUM_RPC_URL);
   }
 
   const url = argv.url ?? LOCAL_RPC_URL;
