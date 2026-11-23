@@ -1281,9 +1281,10 @@ describe("dc-auto-topoff under bankrun", () => {
       orders: number,
       overrides: Record<string, unknown> = {},
       dcaMintFunding = 1_000_000_000n,
+      swapPayerLamports = 1_000_000_000,
     ) {
       const perOrder = await hntPerOrder(swapAmount);
-      return autoTopOffWith(50_000_000, 1_000_000_000, dcaMintFunding, {
+      return autoTopOffWith(50_000_000, swapPayerLamports, dcaMintFunding, {
         dcaSwapAmount: swapAmount,
         // The fixture funds the HNT account with 10 HNT.
         hntThreshold: new anchor.BN(10_00000000).add(perOrder.muln(orders)),
@@ -1365,6 +1366,72 @@ describe("dc-auto-topoff under bankrun", () => {
         1,
         "the first order fires now, so one order always fits the slot",
       );
+    });
+
+    it("buys no more orders than a DCA may hold", async () => {
+      // Daily, and a 60 second interval leaves room for 1440 orders, so neither the slot nor
+      // the balance caps a gap that is 1001 orders wide.
+      const { autoTopOff, hntTask } = await gapOf(
+        1001,
+        { dcaIntervalSeconds: new anchor.BN(60) },
+        BigInt(swapAmount.muln(1001).toString()),
+      );
+      const task = await tuktukProgram.account.taskV0.fetch(hntTask);
+      await warpTo(ctx, BigInt(task.trigger.timestamp![0].toString()) + 1n);
+      await crank(hntTask);
+
+      const dca = await dcaAt(autoTopOff, 0);
+      expect(dca.initialNumOrders).to.equal(
+        1000,
+        "a DCA holds at most 1000 orders",
+      );
+    });
+
+    it("pays a crank reward for each order after the first", async () => {
+      const setMinCrankReward = (lamports: number) =>
+        tuktukProgram.methods
+          .updateTaskQueueV0({
+            minCrankReward: new anchor.BN(lamports),
+            capacity: null,
+            lookupTables: null,
+            updateAuthority: null,
+            staleTaskAge: null,
+          })
+          .accountsPartial({ payer: me, updateAuthority: me, taskQueue })
+          .rpc();
+
+      /** What a run that opens a DCA of `orders` orders takes from the top off. */
+      const spentOn = async (orders: number) => {
+        // The swap payer holds less than the DCA's rent, so the top off pays the difference.
+        // It is below its own rent exemption before and after the run, which is the one state
+        // the runtime lets its balance fall in.
+        const { autoTopOff, hntTask } = await gapOf(
+          orders,
+          {},
+          BigInt(swapAmount.muln(orders).toString()),
+          500_000,
+        );
+        const task = await tuktukProgram.account.taskV0.fetch(hntTask);
+        await warpTo(ctx, BigInt(task.trigger.timestamp![0].toString()) + 1n);
+        const before = await lamportsOf(autoTopOff);
+        await crank(hntTask);
+        expect((await dcaAt(autoTopOff, 0)).initialNumOrders).to.equal(orders);
+        return before - (await lamportsOf(autoTopOff));
+      };
+
+      // More than a lamport, so a reward paid per order differs from a count of orders.
+      const reward = 7;
+      await setMinCrankReward(reward);
+      try {
+        const oneOrder = await spentOn(1);
+        const fourOrders = await spentOn(4);
+        expect(fourOrders - oneOrder).to.equal(
+          3 * reward,
+          "three further orders are three further crank rewards",
+        );
+      } finally {
+        await setMinCrankReward(1);
+      }
     });
   });
 
@@ -1516,7 +1583,8 @@ describe("dc-auto-topoff under bankrun", () => {
         .rpc();
     }
 
-    it("refuses an interval of zero, which would come due never", async () => {
+    it("refuses an interval below the tuktuk-dca minimum", async () => {
+      // The minimum of a TESTING build is one second.
       const { autoTopOff } = await autoTopOffWith(50_000_000, 1_000_000_000, 0n);
       await expectError(
         "InvalidDcaInterval",

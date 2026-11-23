@@ -15,7 +15,10 @@ use tuktuk_program::{
   TaskQueueAuthorityV0,
 };
 
-use crate::{errors::ErrorCode, queue_authority_seeds, rent_refund_account, state::*, task_names};
+use crate::{
+  check_dca_interval, errors::ErrorCode, queue_authority_seeds, rent_refund_account, state::*,
+  task_names,
+};
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Debug)]
 pub struct UpdateAutoTopOffArgsV0 {
@@ -131,9 +134,7 @@ pub fn handler<'info>(
     auto_top_off.dca_swap_amount = dca_swap_amount;
   }
   if let Some(dca_interval_seconds) = args.dca_interval_seconds {
-    // The HNT leg divides the slot by this to size a DCA, and a DCA whose orders never come
-    // due drains nothing.
-    require_gt!(dca_interval_seconds, 0, ErrorCode::InvalidDcaInterval);
+    check_dca_interval(dca_interval_seconds)?;
     auto_top_off.dca_interval_seconds = dca_interval_seconds;
   }
   if let Some(dca_input_price_oracle) = args.dca_input_price_oracle {

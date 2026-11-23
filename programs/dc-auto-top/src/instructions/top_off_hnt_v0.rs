@@ -13,7 +13,7 @@ use tuktuk_dca::{
   },
   program::TuktukDca,
   state::DcaV0,
-  InitializeDcaArgsV0,
+  InitializeDcaArgsV0, MAX_NUM_ORDERS, MIN_INTERVAL_SECONDS,
 };
 use tuktuk_program::{tuktuk, RunTaskReturnV0, TaskReturnV0, TransactionSourceV0, TriggerV0};
 
@@ -307,37 +307,11 @@ pub fn handler<'info>(
 
     if num_orders > 0 {
       let swap_amount_per_order = auto_top_off.dca_swap_amount;
-      let interval_seconds = auto_top_off.dca_interval_seconds;
+      // An interval below the DCA minimum is raised to it, as the DCA program requires.
+      let interval_seconds = auto_top_off.dca_interval_seconds.max(MIN_INTERVAL_SECONDS);
       let dca_signer = auto_top_off.dca_signer;
       let dca_index = auto_top_off.dca_index;
       drop(auto_top_off);
-
-      // Calculate rent needed for DCA account and associated token account
-      let dca_space = 8 + std::mem::size_of::<DcaV0>() + 64 + dca_url.len();
-      let dca_rent = Rent::get()?.minimum_balance(dca_space);
-
-      // Calculate rent for associated token account (165 bytes)
-      let ata_rent = Rent::get()?.minimum_balance(165);
-
-      let total_rent = dca_rent + ata_rent;
-      let rent_needed = total_rent.saturating_sub(ctx.accounts.dca_custom_signer.lamports());
-
-      // Rent is all-or-nothing, so it is checked rather than debited: debiting past the
-      // account's own rent exemption reverts the run, and a reverted run never reschedules,
-      // so a shortfall would stop the leg rather than skip a day.
-      //
-      // A DCA refunds its rent to the custom signer when it drains and closes, so in steady
-      // state rent_needed is 0. An abandoned DCA never refunds, so each replacement draws
-      // fresh rent from here.
-      let spendable = auto_top_off_info.lamports().saturating_sub(min_rent_exempt);
-      let rent_ok = spendable >= rent_needed;
-      if !rent_ok {
-        msg!(
-          "Skipping DCA: needs {} lamports rent, {} available above rent exemption",
-          rent_needed,
-          spendable
-        );
-      }
 
       // The run buys the part of the gap it can pay for now and finish before the next run:
       // the whole gap when the balance and the slot both cover it, and the largest prefix of
@@ -359,14 +333,50 @@ pub fn handler<'info>(
       } else {
         slot_seconds.div_ceil(interval_seconds)
       };
-      // The count is a u32 on the wire, so anything past that is another ceiling on it.
-      let orders = u32::try_from(num_orders.min(affordable).min(within_slot)).unwrap_or(u32::MAX);
+      // The count is a u32 on the wire, so anything past that is another ceiling on it, and so
+      // is the most orders a DCA holds.
+      let orders = u32::try_from(num_orders.min(affordable).min(within_slot))
+        .unwrap_or(u32::MAX)
+        .min(MAX_NUM_ORDERS);
       if orders == 0 {
         msg!(
           "Skipping DCA: {} dca_mint at {} per order buys no order inside {} seconds",
           ctx.accounts.dca_mint_account.amount,
           swap_amount_per_order,
           slot_seconds
+        );
+      }
+
+      // Calculate rent needed for DCA account and associated token account
+      let dca_space = 8 + std::mem::size_of::<DcaV0>() + 64;
+      let dca_rent = Rent::get()?.minimum_balance(dca_space);
+
+      // Calculate rent for associated token account (165 bytes)
+      let ata_rent = Rent::get()?.minimum_balance(165);
+
+      // The DCA pays the crank reward of each order after the first, and holds those rewards
+      // from the start.
+      let crank_funds = min_crank_reward
+        .checked_mul(u64::from(orders.saturating_sub(1)))
+        .ok_or(ErrorCode::ArithmeticError)?;
+
+      let total_rent = dca_rent + ata_rent + crank_funds;
+      let rent_needed = total_rent.saturating_sub(ctx.accounts.dca_custom_signer.lamports());
+
+      // Rent is all-or-nothing, so it is checked rather than debited: debiting past the
+      // account's own rent exemption reverts the run, and a reverted run never reschedules,
+      // so a shortfall would stop the leg rather than skip a day.
+      //
+      // A DCA refunds its rent to the custom signer when it drains and closes, so in steady
+      // state rent_needed is 0. An abandoned DCA never refunds, so each replacement draws
+      // fresh rent from here.
+      let spendable = auto_top_off_info.lamports().saturating_sub(min_rent_exempt);
+      let rent_ok = spendable >= rent_needed;
+      if !rent_ok {
+        msg!(
+          "Skipping DCA: needs {} lamports rent, {} available above rent exemption",
+          rent_needed,
+          spendable
         );
       }
 

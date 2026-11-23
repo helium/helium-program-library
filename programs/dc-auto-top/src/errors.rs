@@ -29,7 +29,7 @@ pub enum ErrorCode {
   #[msg("Next task must be a free task the run was given")]
   InvalidFreeTask,
 
-  #[msg("DCA interval seconds must be greater than zero")]
+  #[msg("DCA interval seconds is below the tuktuk-dca minimum")]
   InvalidDcaInterval,
 
   #[msg("DCA mint and DCA mint account must be passed together")]

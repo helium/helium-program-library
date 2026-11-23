@@ -82,6 +82,14 @@ export function setDcaServerSkipLend(skip: boolean) {
   skipLend = skip;
 }
 
+// An account the running server lists after `check_repay_v0`'s own, so it reaches the
+// instruction ahead of the free task tuktuk appends.
+let extraCheckRepayAccount: PublicKey | undefined;
+
+export const setDcaServerExtraCheckRepayAccount = (account?: PublicKey) => {
+  extraCheckRepayAccount = account;
+};
+
 export interface DcaServerConfig {
   program: Program<TuktukDca>;
   provider: anchor.AnchorProvider;
@@ -224,8 +232,15 @@ export async function createDcaServer(
 
       const checkRepayIx = await program.methods
         .checkRepayV0({})
-        .accounts({ dca })
+        .accounts({ dca, taskQueue: dcaAccount.taskQueue })
         .instruction();
+      if (extraCheckRepayAccount) {
+        checkRepayIx.keys.push({
+          pubkey: extraCheckRepayAccount,
+          isSigner: false,
+          isWritable: false,
+        });
+      }
 
       // Built with the service's own `wrapRoute`, so this suite exercises the same pin-and-wrap
       // path the service runs rather than a copy of it. Both run through `swap_v0`, making the

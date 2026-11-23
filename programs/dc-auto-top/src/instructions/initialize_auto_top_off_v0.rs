@@ -10,7 +10,7 @@ use clockwork_cron::Schedule;
 use data_credits::{DataCreditsV0, DelegatedDataCreditsV0};
 use helium_sub_daos::{DaoV0, SubDaoV0};
 use pyth_solana_receiver_sdk::price_update::PriceUpdateV2;
-use tuktuk_dca::{DCA_SIGNER, DCA_URL};
+use tuktuk_dca::{DCA_SIGNER, DCA_URL, MIN_INTERVAL_SECONDS};
 use tuktuk_program::TaskQueueV0;
 
 use crate::{errors::ErrorCode, state::*};
@@ -113,9 +113,7 @@ pub fn handler(
   require_eq!(args.dca_signer, DCA_SIGNER, ErrorCode::InvalidDcaSigner);
   require!(args.dca_url == DCA_URL, ErrorCode::InvalidDcaUrl);
 
-  // The HNT leg divides the slot by this to size a DCA, and a DCA whose orders never come due
-  // drains nothing.
-  require_gt!(args.dca_interval_seconds, 0, ErrorCode::InvalidDcaInterval);
+  check_dca_interval(args.dca_interval_seconds)?;
 
   let mut auto_top_off = ctx.accounts.auto_top_off.load_init()?;
   let arr = args.schedule.as_bytes();
@@ -170,4 +168,30 @@ pub fn handler(
   };
 
   Ok(())
+}
+
+/// The HNT leg divides the slot by this to size a DCA, and tuktuk-dca refuses a DCA whose
+/// orders come due more often than its minimum.
+pub fn check_dca_interval(dca_interval_seconds: u64) -> Result<()> {
+  require_gte!(
+    dca_interval_seconds,
+    MIN_INTERVAL_SECONDS,
+    ErrorCode::InvalidDcaInterval
+  );
+  Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// The floor is the tuktuk-dca minimum itself, not a lower bound of this program's own.
+  #[test]
+  fn refuses_an_interval_below_the_dca_minimum() {
+    assert_eq!(
+      check_dca_interval(MIN_INTERVAL_SECONDS - 1).unwrap_err(),
+      ErrorCode::InvalidDcaInterval.into()
+    );
+    assert_eq!(check_dca_interval(MIN_INTERVAL_SECONDS), Ok(()));
+  }
 }

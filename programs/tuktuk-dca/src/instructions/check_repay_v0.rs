@@ -8,7 +8,7 @@ use tuktuk_program::{
 use crate::{
   dca_seeds,
   errors::ErrorCode,
-  instructions::lend_v0::{dca_task_url, verify_running_in_tuktuk},
+  instructions::lend_v0::{dca_task_url, min_crank_reward, verify_running_in_tuktuk},
   state::*,
   TESTING,
 };
@@ -27,6 +27,7 @@ pub struct CheckRepayV0<'info> {
     has_one = next_task,
     has_one = input_account,
     has_one = rent_refund,
+    has_one = task_queue,
   )]
   pub dca: AccountLoader<'info, DcaV0>,
   #[account(
@@ -61,6 +62,9 @@ pub struct CheckRepayV0<'info> {
   /// the supplied Sysvar could be anything else.
   #[account(address = IX_ID)]
   pub instruction_sysvar: AccountInfo<'info>,
+  /// CHECK: read as a tuktuk task queue for its crank reward; bound by has_one on dca
+  #[account(mut)]
+  pub task_queue: UncheckedAccount<'info>,
 }
 
 pub fn handler(ctx: Context<CheckRepayV0>, _args: CheckRepayArgsV0) -> Result<RunTaskReturnV0> {
@@ -68,7 +72,7 @@ pub fn handler(ctx: Context<CheckRepayV0>, _args: CheckRepayArgsV0) -> Result<Ru
   let mut dca = ctx.accounts.dca.load_mut()?;
   // The binding comes before the state check so that a call from outside the DCA's own task is
   // refused as InvalidCpiContext rather than LendNotCalled.
-  verify_running_in_tuktuk(
+  let run_task_accounts = verify_running_in_tuktuk(
     ctx.accounts.instruction_sysvar.to_account_info(),
     dca_key,
     &dca,
@@ -188,17 +192,53 @@ pub fn handler(ctx: Context<CheckRepayV0>, _args: CheckRepayArgsV0) -> Result<Ru
 
   // Schedule next task if there are orders remaining
   if dca.num_orders > 0 {
+    drop(dca);
+
+    // The task queue pays a crank turner for the task this returns, and the DCA pays the task
+    // queue that reward. A DCA that cannot pay stays open with its orders and queues nothing.
+    let crank_reward = min_crank_reward(&ctx.accounts.task_queue)?;
+    let dca_info = ctx.accounts.dca.to_account_info();
+    let spare = dca_info
+      .lamports()
+      .saturating_sub(Rent::get()?.minimum_balance(dca_info.data_len()));
+    if spare < crank_reward {
+      msg!(
+        "Not queueing the next order: it needs {} lamports, {} available above rent exemption",
+        crank_reward,
+        spare
+      );
+      return Ok(RunTaskReturnV0 {
+        tasks: vec![],
+        accounts: vec![],
+      });
+    }
+
+    // tuktuk queues the returned task into the free task, the last account of the run.
+    let free_task = ctx
+      .remaining_accounts
+      .first()
+      .ok_or(ErrorCode::MissingNextTask)?
+      .key();
+    require_keys_eq!(
+      free_task,
+      run_task_accounts
+        .last()
+        .ok_or(ErrorCode::InvalidCpiContext)?
+        .pubkey,
+      ErrorCode::InvalidCpiContext
+    );
+
+    dca_info.sub_lamports(crank_reward)?;
+    ctx.accounts.task_queue.add_lamports(crank_reward)?;
+
+    let mut dca = ctx.accounts.dca.load_mut()?;
     let now = Clock::get()?.unix_timestamp;
     let next_time = now
       .checked_add(dca.interval_seconds as i64)
       .ok_or(ErrorCode::ArithmeticError)?;
 
     dca.queued_at = now;
-    dca.next_task = ctx
-      .remaining_accounts
-      .first()
-      .ok_or(ErrorCode::MissingNextTask)?
-      .key();
+    dca.next_task = free_task;
 
     Ok(RunTaskReturnV0 {
       tasks: vec![TaskReturnV0 {

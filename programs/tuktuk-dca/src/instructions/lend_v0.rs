@@ -3,7 +3,7 @@ use anchor_lang::{
   solana_program::sysvar::instructions::{get_instruction_relative, ID as IX_ID},
 };
 use anchor_spl::token::{transfer, Token, TokenAccount, Transfer};
-use tuktuk_program::{tuktuk, types::TransactionSourceV0, TaskV0};
+use tuktuk_program::{tuktuk, types::TransactionSourceV0, TaskQueueV0, TaskV0};
 
 use crate::{dca_seeds, errors::ErrorCode, state::*};
 
@@ -59,12 +59,23 @@ pub fn dca_task_url(dca_key: Pubkey, dca: &DcaV0) -> Result<String> {
   Ok(format!("{}/{}", dca_url, dca_key))
 }
 
+/// The crank reward tuktuk gives a task that names none, read from the task queue.
+pub fn min_crank_reward(task_queue: &AccountInfo) -> Result<u64> {
+  require_keys_eq!(
+    *task_queue.owner,
+    tuktuk::ID,
+    anchor_lang::error::ErrorCode::AccountOwnedByWrongProgram
+  );
+  let data = task_queue.try_borrow_data()?;
+  Ok(TaskQueueV0::try_deserialize(&mut &data[..])?.min_crank_reward)
+}
+
 pub fn verify_running_in_tuktuk(
   instruction_sysvar: AccountInfo,
   dca_key: Pubkey,
   dca: &DcaV0,
   next_task: &TaskV0,
-) -> Result<()> {
+) -> Result<Vec<AccountMeta>> {
   // Validate that this instruction is being called via CPI from tuktuk for the next_task
   let current_ix = get_instruction_relative(0, &instruction_sysvar)
     .map_err(|_| error!(ErrorCode::InvalidCpiContext))?;
@@ -94,7 +105,9 @@ pub fn verify_running_in_tuktuk(
     ErrorCode::InvalidCpiContext
   );
 
-  verify_dca_task(dca_key, dca, next_task)
+  verify_dca_task(dca_key, dca, next_task)?;
+
+  Ok(current_ix.accounts)
 }
 
 pub fn handler(ctx: Context<LendV0>) -> Result<()> {

@@ -314,7 +314,7 @@ describe("dc-auto-topoff", () => {
     expect(autoTopOffAcc.threshold.toString()).to.equal("10000000");
   });
 
-  it("refuses an auto topoff whose DCA signer or url is not the pinned one", async () => {
+  it("refuses an auto topoff whose DCA signer or url is not the pinned one, or whose DCA interval is below the minimum", async () => {
     // The auto top off PDA is keyed on the delegated data credits, so each case gets its own
     // router key: the pin is then the only thing that can reject the initialize.
     const freshDelegatedDataCredits = async () => {
@@ -341,6 +341,7 @@ describe("dc-auto-topoff", () => {
     const initializeWith = async (overrides: {
       dcaSigner?: PublicKey;
       dcaUrl?: string;
+      dcaIntervalSeconds?: number;
     }) => {
       const fresh = await freshDelegatedDataCredits();
       return program.methods
@@ -350,7 +351,9 @@ describe("dc-auto-topoff", () => {
           routerKey: fresh.routerKey,
           hntThreshold: new anchor.BN(10000000),
           dcaSwapAmount: new anchor.BN(10000000),
-          dcaIntervalSeconds: new anchor.BN(10000000),
+          dcaIntervalSeconds: new anchor.BN(
+            overrides.dcaIntervalSeconds ?? 10000000
+          ),
           dcaSigner: overrides.dcaSigner ?? DCA_TEST_SIGNER.publicKey,
           dcaUrl: overrides.dcaUrl ?? DCA_TEST_URL,
         })
@@ -369,6 +372,8 @@ describe("dc-auto-topoff", () => {
     for (const [overrides, errorName] of [
       [{ dcaSigner: Keypair.generate().publicKey }, "InvalidDcaSigner"],
       [{ dcaUrl: `${DCA_TEST_URL}.other.example` }, "InvalidDcaUrl"],
+      // The minimum of a TESTING build is one second.
+      [{ dcaIntervalSeconds: 0 }, "InvalidDcaInterval"],
     ] as const) {
       await expectAnchorError(initializeWith(overrides), errorName);
     }
@@ -748,6 +753,19 @@ describe("dc-auto-topoff", () => {
           `task ${queued.publicKey.toBase58()} (${queued.account.description})`
         ).to.eq(queueAcc.minCrankReward.toString());
       }
+
+      // The DCA pays the crank reward of each order after the first, so it holds those
+      // rewards above its rent from the start.
+      const dcaInfo = await provider.connection.getAccountInfo(
+        dcaKey(autoTopOff, dcaMint, hntMint, 0)[0]
+      );
+      expect(dcaInfo!.lamports).to.equal(
+        (await provider.connection.getMinimumBalanceForRentExemption(
+          dcaInfo!.data.length
+        )) +
+          (numOrders - 1) * queueAcc.minCrankReward.toNumber(),
+        "the DCA should hold a crank reward for each order after the first"
+      );
 
       await new Promise((resolve) => setTimeout(resolve, 1500));
 

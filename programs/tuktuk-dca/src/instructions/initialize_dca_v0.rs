@@ -14,8 +14,9 @@ use tuktuk_program::{
 };
 
 use crate::{
-  errors::ErrorCode, queue_authority_seeds, state::*, DCA_SIGNER, DCA_URL, DC_AUTO_TOP_ID,
-  MAX_SLIPPAGE_BPS_FROM_ORACLE,
+  errors::ErrorCode, instructions::lend_v0::min_crank_reward, queue_authority_seeds, state::*,
+  DCA_SIGNER, DCA_URL, DC_AUTO_TOP_ID, MAX_NUM_ORDERS, MAX_SLIPPAGE_BPS_FROM_ORACLE,
+  MIN_INTERVAL_SECONDS, MIN_SWAP_AMOUNT_PER_ORDER,
 };
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Debug)]
@@ -125,6 +126,33 @@ pub fn initialize_dca_impl(
     args.slippage_bps_from_oracle,
     ErrorCode::InvalidSlippage
   );
+  require_gte!(
+    args.interval_seconds,
+    MIN_INTERVAL_SECONDS,
+    ErrorCode::InvalidInterval
+  );
+  require_gte!(MAX_NUM_ORDERS, args.num_orders, ErrorCode::InvalidNumOrders);
+  require_gte!(
+    args.swap_amount_per_order,
+    MIN_SWAP_AMOUNT_PER_ORDER,
+    ErrorCode::InvalidSwapAmount
+  );
+
+  // The task queued here carries the first order's crank reward. Each later order pays for the
+  // task that follows it out of the DCA, so the DCA holds those rewards from the start.
+  let crank_funds = min_crank_reward(&core.task_queue)?
+    .checked_mul(u64::from(args.num_orders.saturating_sub(1)))
+    .ok_or(ErrorCode::ArithmeticError)?;
+  anchor_lang::system_program::transfer(
+    CpiContext::new(
+      core.system_program.to_account_info(),
+      anchor_lang::system_program::Transfer {
+        from: core.rent_payer.to_account_info(),
+        to: core.dca.to_account_info(),
+      },
+    ),
+    crank_funds,
+  )?;
 
   let dca_key = core.dca.key();
   let mut dca = core.dca.load_init()?;
