@@ -1,6 +1,6 @@
 use crate::{
   error::ErrorCode,
-  relinquish_trigger_ts,
+  record_relinquish_task, relinquish_trigger_ts,
   task_rent::{queue_authority_can_pay, task_space},
   RelinquishTaskV0, HELIUM_TASK_QUEUE,
 };
@@ -53,7 +53,7 @@ pub struct QueueRelinquishExpiredProxyVoteMarkerV0<'info> {
   pub tuktuk_program: Program<'info, Tuktuk>,
   pub system_program: Program<'info, System>,
   #[account(
-    init,
+    init_if_needed,
     payer = payer,
     space = 8 + 60 + RelinquishTaskV0::INIT_SPACE,
     seeds = [b"relinquish_task", marker.key().as_ref()],
@@ -66,11 +66,15 @@ pub fn handler(
   ctx: Context<QueueRelinquishExpiredProxyVoteMarkerV0>,
   args: QueueRelinquishExpiredProxyVoteMarkerArgsV0,
 ) -> Result<()> {
-  ctx.accounts.relinquish_task.set_inner(RelinquishTaskV0 {
-    marker: ctx.accounts.marker.key(),
-    rent_refund: ctx.accounts.payer.key(),
-    bump_seed: ctx.bumps.relinquish_task,
-  });
+  record_relinquish_task(
+    ctx.accounts.relinquish_task.key(),
+    &mut ctx.accounts.relinquish_task,
+    ctx.accounts.marker.key(),
+    ctx.accounts.payer.key(),
+    ctx.bumps.relinquish_task,
+    &ctx.accounts.task,
+    ctx.remaining_accounts,
+  )?;
 
   let (compiled_tx, _) = compile_transaction(
     vec![
@@ -91,7 +95,7 @@ pub fn handler(
         accounts: crate::__client_accounts_close_relinquish_task_v0::CloseRelinquishTaskV0 {
           relinquish_task: ctx.accounts.relinquish_task.key(),
           marker: ctx.accounts.marker.key(),
-          rent_refund: ctx.accounts.payer.key(),
+          rent_refund: ctx.accounts.relinquish_task.rent_refund,
         }
         .to_account_metas(None)
         .to_vec(),

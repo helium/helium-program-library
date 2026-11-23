@@ -22,8 +22,12 @@ pub enum ErrorCode {
   RentRefundAccountMissing,
   #[msg("The rent refund of the task is not writable")]
   RentRefundAccountNotWritable,
-  #[msg("The marker is not closed")]
+  #[msg("The marker is not relinquished")]
   MarkerNotRelinquished,
   #[msg("Task queue is full")]
   TaskQueueFull,
+  #[msg("The relinquish task of the marker is still queued")]
+  RelinquishTaskQueued,
+  #[msg("The queued relinquish task of the marker is not an account of the instruction")]
+  RelinquishTaskAccountMissing,
 }

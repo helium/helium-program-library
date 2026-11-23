@@ -50,6 +50,49 @@ pub fn relinquish_trigger_ts(now: i64, requested: i64) -> i64 {
   requested.clamp(now, now.saturating_add(MAX_RELINQUISH_DELAY_SECONDS))
 }
 
+/// Records `task` as the relinquish task of `marker`. A new relinquish task account takes
+/// `payer` as its rent refund. One that exists keeps its rent refund, and takes `task` only when
+/// the task it records is not queued. A task address comes from the queue and the task id
+/// alone, so the recorded task is queued only when its account holds a task that names
+/// `relinquish_task_key`, as each relinquish task does. That account is `task` or one of
+/// `remaining_accounts`.
+pub fn record_relinquish_task(
+  relinquish_task_key: Pubkey,
+  relinquish_task: &mut RelinquishTaskV0,
+  marker: Pubkey,
+  payer: Pubkey,
+  bump_seed: u8,
+  task: &AccountInfo,
+  remaining_accounts: &[AccountInfo],
+) -> Result<()> {
+  // A new relinquish task account names no marker.
+  if relinquish_task.marker == Pubkey::default() {
+    relinquish_task.marker = marker;
+    relinquish_task.rent_refund = payer;
+    relinquish_task.bump_seed = bump_seed;
+  } else {
+    // An account that does not decode as a task holds no task. A second relinquish task may then
+    // run for the marker; the relinquish and close instructions return Ok once the marker or this
+    // account is closed.
+    let is_queued = |recorded: &AccountInfo| {
+      !recorded.data_is_empty() && task_names(recorded, &relinquish_task_key).unwrap_or(false)
+    };
+    let recorded_is_queued = if task.key() == relinquish_task.task {
+      is_queued(task)
+    } else {
+      is_queued(
+        remaining_accounts
+          .iter()
+          .find(|account| account.key() == relinquish_task.task)
+          .ok_or(error::ErrorCode::RelinquishTaskAccountMissing)?,
+      )
+    };
+    require!(!recorded_is_queued, error::ErrorCode::RelinquishTaskQueued);
+  }
+  relinquish_task.task = task.key();
+  Ok(())
+}
+
 /// The largest task account these instructions decode.
 const MAX_TASK_LEN: usize = 2048;
 
@@ -287,5 +330,52 @@ mod tests {
   fn relinquish_trigger_cap_does_not_overflow() {
     assert_eq!(relinquish_trigger_ts(i64::MAX - 5, i64::MAX), i64::MAX);
     assert_eq!(relinquish_trigger_ts(i64::MAX - 5, 0), i64::MAX - 5);
+  }
+
+  #[test]
+  fn relinquish_task_is_replaced_when_the_recorded_account_is_not_a_task() {
+    let (recorded_key, new_key) = (Pubkey::new_unique(), Pubkey::new_unique());
+    // An account of another program, and a tuktuk account that is not a task.
+    for owner in [Pubkey::new_unique(), tuktuk_program::tuktuk::ID] {
+      let (mut recorded_lamports, mut recorded_data) = (1, [1u8; 64]);
+      let recorded = AccountInfo::new(
+        &recorded_key,
+        false,
+        false,
+        &mut recorded_lamports,
+        &mut recorded_data,
+        &owner,
+        false,
+        0,
+      );
+      let (mut new_lamports, mut new_data) = (0, []);
+      let new = AccountInfo::new(
+        &new_key,
+        false,
+        true,
+        &mut new_lamports,
+        &mut new_data,
+        &anchor_lang::system_program::ID,
+        false,
+        0,
+      );
+      let mut relinquish_task = RelinquishTaskV0 {
+        marker: Pubkey::new_unique(),
+        task: recorded_key,
+        ..Default::default()
+      };
+
+      record_relinquish_task(
+        Pubkey::new_unique(),
+        &mut relinquish_task,
+        Pubkey::new_unique(),
+        Pubkey::new_unique(),
+        255,
+        &new,
+        &[recorded],
+      )
+      .unwrap();
+      assert_eq!(relinquish_task.task, new_key);
+    }
   }
 }
