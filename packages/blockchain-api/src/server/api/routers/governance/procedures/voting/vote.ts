@@ -8,7 +8,10 @@ import {
   generateTransactionTag,
   TRANSACTION_TYPES,
 } from "@/lib/utils/transaction-tags";
-import { init as initHplCrons } from "@helium/hpl-crons-sdk";
+import {
+  init as initHplCrons,
+  relinquishTaskQueueing,
+} from "@helium/hpl-crons-sdk";
 import { init as initProxy, proxyAssignmentKey } from "@helium/nft-proxy-sdk";
 import { init as initProposal } from "@helium/proposal-sdk";
 import { init as initStateController } from "@helium/state-controller-sdk";
@@ -320,7 +323,17 @@ export const vote = publicProcedure.governance.vote.handler(
             .instruction(),
         );
 
-        if (!proxyMarkerAcc) {
+        const relinquishTask = taskKey(TASK_QUEUE, task2)[0];
+        const relinquishQueueing = proxyMarkerAcc
+          ? undefined
+          : await relinquishTaskQueueing(
+              hplCronsProgram,
+              tuktukProgram,
+              proxyVoteMarkerK,
+              relinquishTask,
+            );
+        // hpl-crons refuses a new relinquish task while the marker's recorded task is still queued for it.
+        if (relinquishQueueing?.kind === "queue") {
           proxyInstructions.push(
             await hplCronsProgram.methods
               .queueRelinquishExpiredProxyVoteMarkerV0({
@@ -329,7 +342,7 @@ export const vote = publicProcedure.governance.vote.handler(
               })
               .accountsPartial({
                 marker: proxyVoteMarkerK,
-                task: taskKey(TASK_QUEUE, task2)[0],
+                task: relinquishTask,
                 taskQueue: TASK_QUEUE,
                 payer: walletPubkey,
                 systemProgram: SystemProgram.programId,
@@ -340,6 +353,7 @@ export const vote = publicProcedure.governance.vote.handler(
                   queueAuthority,
                 )[0],
               })
+              .remainingAccounts(relinquishQueueing.remainingAccounts)
               .instruction(),
           );
         }
@@ -368,20 +382,31 @@ export const vote = publicProcedure.governance.vote.handler(
           throw errors.BAD_REQUEST({ message: "No available task IDs" });
         }
         const freeTaskId = nextAvailable.pop()!;
-        instructions.push(
-          await hplCronsProgram.methods
-            .queueRelinquishExpiredVoteMarkerV0({
-              freeTaskId,
-              triggerTs: endTs,
-            })
-            .accountsPartial({
-              marker: data.markerKey,
-              position: data.positionPubkey,
-              task: taskKey(TASK_QUEUE, freeTaskId)[0],
-              taskQueue: TASK_QUEUE,
-            })
-            .instruction(),
+        const task = taskKey(TASK_QUEUE, freeTaskId)[0];
+        const relinquishQueueing = await relinquishTaskQueueing(
+          hplCronsProgram,
+          tuktukProgram,
+          data.markerKey,
+          task,
         );
+        // hpl-crons refuses a new relinquish task while the marker's recorded task is still queued for it.
+        if (relinquishQueueing.kind === "queue") {
+          instructions.push(
+            await hplCronsProgram.methods
+              .queueRelinquishExpiredVoteMarkerV0({
+                freeTaskId,
+                triggerTs: endTs,
+              })
+              .accountsPartial({
+                marker: data.markerKey,
+                position: data.positionPubkey,
+                task,
+                taskQueue: TASK_QUEUE,
+              })
+              .remainingAccounts(relinquishQueueing.remainingAccounts)
+              .instruction(),
+          );
+        }
       }
 
       allInstructions.push(instructions);
