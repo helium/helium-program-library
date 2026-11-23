@@ -52,7 +52,9 @@ pub fn handler<'info>(
   // refused as InvalidCpiContext rather than LendNotCalled, matching check_repay_v0.
   verify_running_in_tuktuk(
     ctx.accounts.instruction_sysvar.to_account_info(),
-    ctx.accounts.dca.load()?.next_task,
+    ctx.accounts.dca.key(),
+    &*ctx.accounts.dca.load()?,
+    &ctx.accounts.next_task,
   )?;
   // The swap runs only between `lend_v0` and `check_repay_v0`: the window where the input is out
   // on loan and the output is still to be priced.

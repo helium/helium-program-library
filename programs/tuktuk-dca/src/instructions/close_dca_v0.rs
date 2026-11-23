@@ -13,7 +13,10 @@ use tuktuk_program::{
   TaskQueueAuthorityV0, TaskV0,
 };
 
-use crate::{dca_seeds, errors::ErrorCode, queue_authority_seeds, state::*};
+use crate::{
+  dca_seeds, errors::ErrorCode, instructions::lend_v0::verify_dca_task, queue_authority_seeds,
+  state::*,
+};
 
 #[derive(Accounts)]
 pub struct CloseDcaV0<'info> {
@@ -146,6 +149,17 @@ pub fn handler<'info>(ctx: Context<'_, '_, '_, 'info, CloseDcaV0<'info>>) -> Res
     // A task id can be reused once the original is gone, so only a task queued for this DCA is
     // dequeued.
     if next_task.queued_at != ctx.accounts.dca.load()?.queued_at {
+      return Ok(());
+    }
+    // The queue has other authorities, so a task at this address is the DCA's own only when it
+    // is the DCA service's task for this DCA.
+    if verify_dca_task(
+      ctx.accounts.dca.key(),
+      &*ctx.accounts.dca.load()?,
+      &next_task,
+    )
+    .is_err()
+    {
       return Ok(());
     }
     let rent_refund = rent_refund_account(

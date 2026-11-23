@@ -6,7 +6,11 @@ use tuktuk_program::{
 };
 
 use crate::{
-  dca_seeds, errors::ErrorCode, instructions::lend_v0::verify_running_in_tuktuk, state::*, TESTING,
+  dca_seeds,
+  errors::ErrorCode,
+  instructions::lend_v0::{dca_task_url, verify_running_in_tuktuk},
+  state::*,
+  TESTING,
 };
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Debug)]
@@ -66,7 +70,9 @@ pub fn handler(ctx: Context<CheckRepayV0>, _args: CheckRepayArgsV0) -> Result<Ru
   // refused as InvalidCpiContext rather than LendNotCalled.
   verify_running_in_tuktuk(
     ctx.accounts.instruction_sysvar.to_account_info(),
-    dca.next_task,
+    dca_key,
+    &dca,
+    &ctx.accounts.next_task,
   )?;
   require_eq!(dca.is_swapping, 1, ErrorCode::LendNotCalled);
   let authority = dca.authority;
@@ -194,15 +200,12 @@ pub fn handler(ctx: Context<CheckRepayV0>, _args: CheckRepayArgsV0) -> Result<Ru
       .ok_or(ErrorCode::MissingNextTask)?
       .key();
 
-    let dca_url = String::from_utf8(dca.dca_url.to_vec())
-      .map_err(|_| error!(ErrorCode::InvalidDcaUrl))?
-      .replace("\0", "");
     Ok(RunTaskReturnV0 {
       tasks: vec![TaskReturnV0 {
         trigger: TriggerV0::Timestamp(next_time),
         transaction: TransactionSourceV0::RemoteV0 {
           signer: dca.dca_signer,
-          url: format!("{}/{}", dca_url, dca_key),
+          url: dca_task_url(dca_key, &dca)?,
         },
         crank_reward: None,
         free_tasks: 1,

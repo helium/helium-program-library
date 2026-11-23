@@ -3,7 +3,7 @@ use anchor_lang::{
   solana_program::sysvar::instructions::{get_instruction_relative, ID as IX_ID},
 };
 use anchor_spl::token::{transfer, Token, TokenAccount, Transfer};
-use tuktuk_program::{tuktuk, TaskV0};
+use tuktuk_program::{tuktuk, types::TransactionSourceV0, TaskV0};
 
 use crate::{dca_seeds, errors::ErrorCode, state::*};
 
@@ -37,7 +37,34 @@ pub struct LendV0<'info> {
   pub instruction_sysvar: AccountInfo<'info>,
 }
 
-pub fn verify_running_in_tuktuk(instruction_sysvar: AccountInfo, task_id: Pubkey) -> Result<()> {
+/// The task that runs a DCA's orders is the remote task of the DCA service: signed by the DCA's
+/// signer and served from the DCA's own url.
+pub fn verify_dca_task(dca_key: Pubkey, dca: &DcaV0, task: &TaskV0) -> Result<()> {
+  let TransactionSourceV0::RemoteV0 { signer, url } = &task.transaction else {
+    return err!(ErrorCode::InvalidCpiContext);
+  };
+  require_keys_eq!(*signer, dca.dca_signer, ErrorCode::InvalidDcaSigner);
+  require!(
+    *url == dca_task_url(dca_key, dca)?,
+    ErrorCode::InvalidDcaUrl
+  );
+  Ok(())
+}
+
+/// The url the DCA service serves this DCA's orders from.
+pub fn dca_task_url(dca_key: Pubkey, dca: &DcaV0) -> Result<String> {
+  let dca_url = String::from_utf8(dca.dca_url.to_vec())
+    .map_err(|_| error!(ErrorCode::InvalidDcaUrl))?
+    .replace("\0", "");
+  Ok(format!("{}/{}", dca_url, dca_key))
+}
+
+pub fn verify_running_in_tuktuk(
+  instruction_sysvar: AccountInfo,
+  dca_key: Pubkey,
+  dca: &DcaV0,
+  next_task: &TaskV0,
+) -> Result<()> {
   // Validate that this instruction is being called via CPI from tuktuk for the next_task
   let current_ix = get_instruction_relative(0, &instruction_sysvar)
     .map_err(|_| error!(ErrorCode::InvalidCpiContext))?;
@@ -59,24 +86,23 @@ pub fn verify_running_in_tuktuk(instruction_sysvar: AccountInfo, task_id: Pubkey
   );
 
   // Verify that the next_task account matches the task being executed
-  // The first account in the instruction should be the task account
-  require!(
-    !current_ix.accounts.is_empty(),
-    ErrorCode::InvalidCpiContext
-  );
+  // The fourth account in the instruction is the task account
+  require!(current_ix.accounts.len() > 3, ErrorCode::InvalidCpiContext);
   require_eq!(
     current_ix.accounts[3].pubkey,
-    task_id,
+    dca.next_task,
     ErrorCode::InvalidCpiContext
   );
 
-  Ok(())
+  verify_dca_task(dca_key, dca, next_task)
 }
 
 pub fn handler(ctx: Context<LendV0>) -> Result<()> {
   verify_running_in_tuktuk(
     ctx.accounts.instruction_sysvar.to_account_info(),
-    ctx.accounts.dca.load()?.next_task,
+    ctx.accounts.dca.key(),
+    &*ctx.accounts.dca.load()?,
+    &ctx.accounts.next_task,
   )?;
 
   let mut dca = ctx.accounts.dca.load_mut()?;

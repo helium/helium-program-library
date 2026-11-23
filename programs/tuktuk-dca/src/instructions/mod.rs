@@ -18,6 +18,9 @@ pub use initialize_dca_v0::InitializeDcaNestedV0;
 pub const ASSOCIATED_TOKEN_PROGRAM_ID: Pubkey =
   pubkey!("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
 
+// The program whose accounts are the authority of a DCA that `initialize_dca_nested_v0` creates.
+pub const DC_AUTO_TOP_ID: Pubkey = pubkey!("topqqzQZroCyRrgyM5zVq6xkFDVnfF13iixSjajydgU");
+
 // Use localhost when TESTING environment variable is set
 pub const TESTING: bool = std::option_env!("TESTING").is_some();
 

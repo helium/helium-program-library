@@ -14,7 +14,7 @@ use tuktuk_program::{
 };
 
 use crate::{
-  errors::ErrorCode, queue_authority_seeds, state::*, DCA_SIGNER, DCA_URL,
+  errors::ErrorCode, queue_authority_seeds, state::*, DCA_SIGNER, DCA_URL, DC_AUTO_TOP_ID,
   MAX_SLIPPAGE_BPS_FROM_ORACLE,
 };
 
@@ -230,6 +230,13 @@ pub fn handler_nested(
   ctx: Context<InitializeDcaNestedV0>,
   args: InitializeDcaArgsV0,
 ) -> Result<RunTaskReturnV0> {
+  // The task this returns is queued only by the caller's own tuktuk run, so the nested form
+  // serves dc-auto-top alone: the authority is an account that program owns.
+  require_keys_eq!(
+    *ctx.accounts.core.authority.owner,
+    DC_AUTO_TOP_ID,
+    ErrorCode::InvalidCpiContext
+  );
   let task = initialize_dca_impl(
     &mut ctx.accounts.core,
     ctx.accounts.task.key(),

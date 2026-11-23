@@ -199,6 +199,7 @@ describe("tuktuk-dca", () => {
       dcaSigner?: PublicKey;
       dcaUrl?: string;
       slippageBpsFromOracle?: number;
+      instruction?: "initializeDcaV0" | "initializeDcaNestedV0";
     }) {
       const authority = Keypair.generate();
       await sendInstructions(provider, [
@@ -222,37 +223,47 @@ describe("tuktuk-dca", () => {
         taskQueueAcc.capacity,
       );
 
-      return program.methods
-        .initializeDcaV0({
-          index: rejectedIndex,
-          numOrders: 1,
-          swapAmountPerOrder,
-          intervalSeconds: new anchor.BN(1),
-          slippageBpsFromOracle: overrides.slippageBpsFromOracle ?? 0,
-          taskId,
-          dcaSigner: overrides.dcaSigner ?? DCA_TEST_SIGNER.publicKey,
-          dcaUrl: overrides.dcaUrl ?? DCA_TEST_URL,
-        })
-        .accountsPartial({
-          core: {
-            rentPayer: me,
-            dcaPayer: me,
-            authority: authority.publicKey,
-            inputMint: usdcMint,
-            outputMint: hntMint,
-            inputPriceOracle: USDC_PRICE_FEED,
-            outputPriceOracle: HNT_PRICE_FEED,
-            destinationTokenAccount: getAssociatedTokenAddressSync(
-              hntMint,
-              destinationWallet,
-              true,
-            ),
-            taskQueue,
-          },
-          task: taskKey(taskQueue, taskId)[0],
-          queueAuthority,
-          taskQueueAuthority: taskQueueAuthorityKey(taskQueue, queueAuthority)[0],
-        })
+      const args = {
+        index: rejectedIndex,
+        numOrders: 1,
+        swapAmountPerOrder,
+        intervalSeconds: new anchor.BN(1),
+        slippageBpsFromOracle: overrides.slippageBpsFromOracle ?? 0,
+        taskId,
+        dcaSigner: overrides.dcaSigner ?? DCA_TEST_SIGNER.publicKey,
+        dcaUrl: overrides.dcaUrl ?? DCA_TEST_URL,
+      };
+      const accounts = {
+        core: {
+          rentPayer: me,
+          dcaPayer: me,
+          authority: authority.publicKey,
+          inputMint: usdcMint,
+          outputMint: hntMint,
+          inputPriceOracle: USDC_PRICE_FEED,
+          outputPriceOracle: HNT_PRICE_FEED,
+          destinationTokenAccount: getAssociatedTokenAddressSync(
+            hntMint,
+            destinationWallet,
+            true,
+          ),
+          taskQueue,
+        },
+        task: taskKey(taskQueue, taskId)[0],
+      };
+
+      return (
+        overrides.instruction === "initializeDcaNestedV0"
+          ? program.methods.initializeDcaNestedV0(args).accountsPartial(accounts)
+          : program.methods.initializeDcaV0(args).accountsPartial({
+              ...accounts,
+              queueAuthority,
+              taskQueueAuthority: taskQueueAuthorityKey(
+                taskQueue,
+                queueAuthority,
+              )[0],
+            })
+      )
         .signers([authority])
         .rpc({ skipPreflight: false });
     }
@@ -283,6 +294,13 @@ describe("tuktuk-dca", () => {
       await expectAnchorError(
         initializeWith({ slippageBpsFromOracle: 10000 }),
         "InvalidSlippage",
+      );
+    });
+
+    it("refuses initialize_dca_nested_v0 at top level", async () => {
+      await expectAnchorError(
+        initializeWith({ instruction: "initializeDcaNestedV0" }),
+        "InvalidCpiContext",
       );
     });
   });

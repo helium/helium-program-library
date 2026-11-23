@@ -6,6 +6,7 @@ import {
   customSignerKey,
   init as initTuktuk,
   nextAvailableTaskIds,
+  RemoteTaskTransactionV0,
   runTask,
   taskKey,
   taskQueueAuthorityKey,
@@ -30,10 +31,12 @@ import {
   PublicKey,
   SystemProgram,
   Transaction,
+  TransactionInstruction,
 } from "@solana/web3.js";
 import { BankrunProvider } from "anchor-bankrun";
 import { ProgramTestContext } from "solana-bankrun";
 import { expect } from "chai";
+import { sign } from "tweetnacl";
 import { autoTopOffKey, queueAuthorityKey } from "../packages/dc-auto-top-sdk/src";
 import {
   dcaKey,
@@ -108,6 +111,10 @@ const DCA_RENT_REFUND_MISSING =
   "Error Code: RentRefundAccountMissing. Error Number: 6010.";
 const DCA_RENT_REFUND_NOT_WRITABLE =
   "Error Code: RentRefundAccountNotWritable. Error Number: 6011.";
+const DCA_INVALID_CPI_CONTEXT =
+  "Error Code: InvalidCpiContext. Error Number: 6000.";
+const DCA_INVALID_SIGNER = "Error Code: InvalidDcaSigner. Error Number: 6006.";
+const DCA_INVALID_URL = "Error Code: InvalidDcaUrl. Error Number: 6007.";
 const LEGS = [
   { leg: "DC", field: "nextTask" },
   { leg: "HNT", field: "nextHntTask" },
@@ -636,10 +643,18 @@ describe("dc-auto-topoff under bankrun", () => {
   // processed. Counting the limit down keeps each one its own transaction, well above the
   // ~250k any run consumes.
   let crankBudget = 1400000;
-  const crank = async (task: PublicKey) =>
+  const crank = async (
+    task: PublicKey,
+    fetcher?: Parameters<typeof runTask>[0]["fetcher"]
+  ) =>
     send([
       ComputeBudgetProgram.setComputeUnitLimit({ units: crankBudget-- }),
-      ...(await runTask({ program: tuktukProgram, task, crankTurner: me })),
+      ...(await runTask({
+        program: tuktukProgram,
+        task,
+        crankTurner: me,
+        fetcher,
+      })),
     ]);
 
   const tokenBalance = async (account: PublicKey) =>
@@ -840,7 +855,7 @@ describe("dc-auto-topoff under bankrun", () => {
       });
     });
 
-    it("leaves a task at the recorded address that this DCA did not queue", async () => {
+    it("keeps a task that this DCA did not queue", async () => {
       // A task id is reusable once the task that held it is gone, so the address alone does
       // not say the task belongs to this DCA; `queued_at` does.
       const task = await tuktukProgram.account.taskV0.fetch(
@@ -861,6 +876,32 @@ describe("dc-auto-topoff under bankrun", () => {
         await readAccount(ctx, closeAccounts.nextTask),
         "the other DCA's task should still be queued"
       ).to.not.equal(null);
+      expect(await readAccount(ctx, dca), "the DCA should be closed").to.equal(
+        null
+      );
+    });
+
+    it("keeps a queued task that the DCA's signer does not sign", async () => {
+      const task = await tuktukProgram.account.taskV0.fetch(
+        closeAccounts.nextTask
+      );
+      const foreign = await tuktukProgram.coder.accounts.encode("taskV0", {
+        ...task,
+        transaction: {
+          remoteV0: {
+            ...task.transaction.remoteV0!,
+            signer: Keypair.generate().publicKey,
+          },
+        },
+      });
+      await overwriteAccountData(ctx, closeAccounts.nextTask, foreign);
+
+      await program.methods.closeDcaV0().accountsPartial(closeAccounts).rpc();
+
+      expect(
+        await readAccount(ctx, closeAccounts.nextTask),
+        "the other task should still be queued"
+      ).to.deep.equal(foreign);
       expect(await readAccount(ctx, dca), "the DCA should be closed").to.equal(
         null
       );
@@ -924,6 +965,156 @@ describe("dc-auto-topoff under bankrun", () => {
           .accountsPartial({ ...closeAccounts, dcaMintAccount: strangerAccount })
           .rpc(),
         "ConstraintHasOne"
+      );
+    });
+  });
+
+  describe("refusing a lend from any task but the DCA service's", () => {
+    let dca: PublicKey;
+    let dcaTask: PublicKey;
+    let strangerAccount: PublicKey;
+
+    beforeEach(async () => {
+      const { autoTopOff, hntTask } = await autoTopOffWith(
+        50_000_000,
+        1_000_000_000
+      );
+      const leg = await tuktukProgram.account.taskV0.fetch(hntTask);
+      await warpTo(ctx, BigInt(leg.trigger.timestamp![0].toString()) + 1n);
+      await crank(hntTask);
+      dca = dcaKey(autoTopOff, dcaMint, hntMint, 0)[0];
+      dcaTask = (await tuktukDcaProgram.account.dcaV0.fetch(dca)).nextTask;
+      strangerAccount = await ataWith(
+        dcaMint,
+        Keypair.generate().publicKey,
+        0n
+      );
+    });
+
+    /**
+     * Frees the recorded address and lets the other authority queue `transaction` there. The
+     * clock does not move, so the new task carries the `queued_at` the DCA recorded.
+     */
+    const reoccupy = async (
+      transaction: anchor.IdlTypes<Tuktuk>["transactionSourceV0"],
+      remainingAccounts: AccountMeta[] = []
+    ) => {
+      const own = await tuktukProgram.account.taskV0.fetch(dcaTask);
+      const accounts = {
+        queueAuthority: otherAuthority.publicKey,
+        taskQueueAuthority: taskQueueAuthorityKey(
+          taskQueue,
+          otherAuthority.publicKey
+        )[0],
+        taskQueue,
+        task: dcaTask,
+      };
+      await tuktukProgram.methods
+        .dequeueTaskV0()
+        .accounts({ ...accounts, rentRefund: own.rentRefund })
+        .signers([otherAuthority])
+        .rpc();
+      await tuktukProgram.methods
+        .queueTaskV0({
+          id: own.id,
+          trigger: { now: {} },
+          transaction,
+          crankReward: null,
+          freeTasks: 0,
+          description: "second dca task",
+        })
+        .accounts({ payer: me, ...accounts })
+        .remainingAccounts(
+          remainingAccounts.map((account) => ({
+            ...account,
+            isSigner: false,
+            isWritable: false,
+          }))
+        )
+        .signers([otherAuthority])
+        .rpc();
+    };
+
+    const lendTo = (lendDestination: PublicKey) =>
+      tuktukDcaProgram.methods
+        .lendV0()
+        .accounts({ dca, lendDestination })
+        .instruction();
+
+    /** Answers a remote task's fetch with `instructions` signed by `signer`, in place of its url. */
+    const signedBy =
+      (
+        signer: Keypair,
+        instructions: TransactionInstruction[]
+      ): NonNullable<Parameters<typeof runTask>[0]["fetcher"]> =>
+      async ({ task, taskQueuedAt }) => {
+        const { transaction, remainingAccounts } = compileTransaction(
+          instructions,
+          []
+        );
+        const remoteTaskTransaction = await RemoteTaskTransactionV0.serialize(
+          tuktukProgram.coder.accounts,
+          new RemoteTaskTransactionV0({
+            task,
+            taskQueuedAt,
+            transaction: {
+              ...transaction,
+              accounts: remainingAccounts.map((account) => account.pubkey),
+            },
+          })
+        );
+        return {
+          remoteTaskTransaction,
+          remainingAccounts,
+          signature: Buffer.from(
+            sign.detached(
+              Uint8Array.from(remoteTaskTransaction),
+              signer.secretKey
+            )
+          ),
+        };
+      };
+
+    it("refuses a lend from a compiled task at the DCA's task slot", async () => {
+      const { transaction, remainingAccounts } = compileTransaction(
+        [await lendTo(strangerAccount)],
+        []
+      );
+      await reoccupy({ compiledV0: [transaction] }, remainingAccounts);
+
+      await expectError(DCA_INVALID_CPI_CONTEXT, crank(dcaTask));
+    });
+
+    it("refuses a remote task signed by another key", async () => {
+      const otherSigner = Keypair.generate();
+      await reoccupy({
+        remoteV0: {
+          url: `${DCA_TEST_URL}/${dca.toBase58()}`,
+          signer: otherSigner.publicKey,
+        },
+      });
+
+      await expectError(
+        DCA_INVALID_SIGNER,
+        crank(dcaTask, signedBy(otherSigner, [await lendTo(strangerAccount)]))
+      );
+    });
+
+    it("refuses a lend from a remote task at another DCA's url", async () => {
+      const otherDca = Keypair.generate().publicKey;
+      await reoccupy({
+        remoteV0: {
+          url: `${DCA_TEST_URL}/${otherDca.toBase58()}`,
+          signer: DCA_TEST_SIGNER.publicKey,
+        },
+      });
+
+      await expectError(
+        DCA_INVALID_URL,
+        crank(
+          dcaTask,
+          signedBy(DCA_TEST_SIGNER, [await lendTo(strangerAccount)])
+        )
       );
     });
   });
