@@ -50,10 +50,9 @@ pub struct ExecuteTransactionV0<'info> {
   )]
   /// CHECK: You can throw things behind this signer and it will sign the tx via cpi
   pub lazy_signer: AccountInfo<'info>,
-  /// CHECK: Temporary. We can remove this once executed txns is fully populated
+  /// CHECK: The executed bitmap is the only replay guard. This account stays for
+  /// account-list compatibility.
   #[account(
-    constraint = block.lamports() == 0,
-    constraint = block.data.borrow().len() == 0,
     seeds = ["block".as_bytes(), lazy_transactions.key().as_ref(), &args.index.to_le_bytes()],
     bump
   )]
