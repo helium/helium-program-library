@@ -15,7 +15,9 @@ pub struct InitDelegationClaimBotV0<'info> {
     payer = payer,
     seeds = [b"delegation_claim_bot", task_queue.key().as_ref(), delegated_position.key().as_ref()],
     bump,
-    space = 8 + 60 + DelegationClaimBotV0::INIT_SPACE,
+    // 52 spare bytes for later fields. A new field takes its size from them, so every bot keeps
+    // the size of the first bots.
+    space = 8 + 52 + DelegationClaimBotV0::INIT_SPACE,
   )]
   pub delegation_claim_bot: Box<Account<'info, DelegationClaimBotV0>>,
   #[account(constraint = task_queue.key() == HELIUM_TASK_QUEUE @ ErrorCode::InvalidTaskQueue)]
@@ -51,6 +53,7 @@ pub fn handler(ctx: Context<InitDelegationClaimBotV0>) -> Result<()> {
       last_claimed_epoch: ctx.accounts.delegated_position.last_claimed_epoch,
       queued: false,
       next_task: Pubkey::default(),
+      queued_claim_epoch: 0,
     });
   Ok(())
 }

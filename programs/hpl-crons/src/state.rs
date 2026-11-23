@@ -22,6 +22,8 @@ pub struct DelegationClaimBotV0 {
   pub last_claimed_epoch: u64,
   pub queued: bool,
   pub next_task: Pubkey,
+  /// The epoch of the last claim task a run queued.
+  pub queued_claim_epoch: u64,
 }
 
 /// Records the relinquish task queued for `marker`, so a marker has one such task at a time.

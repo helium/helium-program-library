@@ -19,7 +19,7 @@ use tuktuk_program::{
 
 use super::FIFTEEN_MINUTES;
 use crate::{
-  error::ErrorCode, rent_refund_account, task_names, DelegationClaimBotV0,
+  error::ErrorCode, find_rent_refund, named_task, DelegationClaimBotV0, EpochTrackerV0,
   StartDelegationClaimBotArgsV0, EPOCH_LENGTH, HELIUM_TASK_QUEUE,
 };
 
@@ -89,39 +89,71 @@ pub struct StartDelegationClaimBotV1<'info> {
   /// CHECK: By has_one
   #[account(mut)]
   pub rent_refund: AccountInfo<'info>,
+  // Last and optional: an account list that ends before it starts a bot for the position
+  // authority only.
+  #[account(
+    seeds = [b"epoch_tracker", dao.key().as_ref()],
+    bump = epoch_tracker.bump_seed,
+  )]
+  pub epoch_tracker: Option<Box<Account<'info, EpochTrackerV0>>>,
 }
 
 pub fn handler<'info>(
   ctx: Context<'_, '_, '_, 'info, StartDelegationClaimBotV1<'info>>,
   args: StartDelegationClaimBotArgsV0,
 ) -> Result<()> {
-  if !ctx.accounts.next_task.data_is_empty()
-    && ctx.accounts.next_task.key() != ctx.accounts.task.key()
-    && task_names(
+  // A start needs the signature of the position authority, or a payer that is the authority of
+  // the epoch tracker.
+  let owner_signed = ctx.accounts.position_authority.is_signer;
+  let admin_signed = ctx
+    .accounts
+    .epoch_tracker
+    .as_ref()
+    .is_some_and(|tracker| tracker.authority == ctx.accounts.payer.key());
+  require!(owner_signed || admin_signed, ErrorCode::Unauthorized);
+
+  // The task of this bot that the queue holds.
+  let queued_task = if ctx.accounts.next_task.data_is_empty() {
+    None
+  } else {
+    named_task(
       &ctx.accounts.next_task,
       &ctx.accounts.delegation_claim_bot.key(),
     )?
-  {
-    let rent_refund = rent_refund_account(
-      &ctx.accounts.next_task,
-      &[
-        ctx.accounts.payer.to_account_info(),
-        ctx.accounts.rent_refund.to_account_info(),
-        ctx.accounts.task_queue.to_account_info(),
-      ],
-      ctx.remaining_accounts,
-    )?;
-    dequeue_task_v0(CpiContext::new_with_signer(
-      ctx.accounts.tuktuk_program.to_account_info(),
-      DequeueTaskV0 {
-        task_queue: ctx.accounts.task_queue.to_account_info(),
-        task_queue_authority: ctx.accounts.task_queue_authority.to_account_info(),
-        task: ctx.accounts.next_task.to_account_info(),
-        queue_authority: ctx.accounts.queue_authority.to_account_info(),
-        rent_refund,
-      },
-      &[&["queue_authority".as_bytes(), &[ctx.bumps.queue_authority]]],
-    ))?;
+  };
+  if let Some(queued_task) = queued_task {
+    // Only the position authority replaces a task whose trigger is still ahead.
+    if !owner_signed {
+      if let TriggerV0::Timestamp(trigger_ts) = queued_task.trigger {
+        require_gte!(
+          Clock::get()?.unix_timestamp,
+          trigger_ts,
+          ErrorCode::TaskAlreadyQueued
+        );
+      }
+    }
+    if ctx.accounts.next_task.key() != ctx.accounts.task.key() {
+      let rent_refund = find_rent_refund(
+        queued_task.rent_refund,
+        &[
+          ctx.accounts.payer.to_account_info(),
+          ctx.accounts.rent_refund.to_account_info(),
+          ctx.accounts.task_queue.to_account_info(),
+        ],
+        ctx.remaining_accounts,
+      )?;
+      dequeue_task_v0(CpiContext::new_with_signer(
+        ctx.accounts.tuktuk_program.to_account_info(),
+        DequeueTaskV0 {
+          task_queue: ctx.accounts.task_queue.to_account_info(),
+          task_queue_authority: ctx.accounts.task_queue_authority.to_account_info(),
+          task: ctx.accounts.next_task.to_account_info(),
+          queue_authority: ctx.accounts.queue_authority.to_account_info(),
+          rent_refund,
+        },
+        &[&["queue_authority".as_bytes(), &[ctx.bumps.queue_authority]]],
+      ))?;
+    }
   }
   ctx.accounts.delegation_claim_bot.queued = true;
   let (payer, payer_bump) = Pubkey::find_program_address(
@@ -173,8 +205,11 @@ pub fn handler<'info>(
   .unwrap();
 
   let curr_epoch = ctx.accounts.delegated_position.last_claimed_epoch + 1;
-  ctx.accounts.delegation_claim_bot.last_claimed_epoch =
-    ctx.accounts.delegated_position.last_claimed_epoch;
+  // A restart never moves the bot back to an epoch whose claim a run already queued.
+  ctx.accounts.delegation_claim_bot.last_claimed_epoch = max(
+    ctx.accounts.delegation_claim_bot.last_claimed_epoch,
+    ctx.accounts.delegated_position.last_claimed_epoch,
+  );
   let trigger_time = ((curr_epoch + 1) * EPOCH_LENGTH) - FIFTEEN_MINUTES as u64;
   queue_task_v0(
     CpiContext::new_with_signer(

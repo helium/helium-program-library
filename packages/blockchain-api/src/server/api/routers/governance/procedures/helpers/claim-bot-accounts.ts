@@ -1,4 +1,4 @@
-import { queueAuthorityKey } from "@helium/hpl-crons-sdk";
+import { epochTrackerKey, queueAuthorityKey } from "@helium/hpl-crons-sdk";
 import {
   init as initTuktuk,
   PROGRAM_ID as TUKTUK_PROGRAM_ID,
@@ -86,6 +86,7 @@ export function startDelegationClaimBotAccounts(
     tuktukProgram: TUKTUK_PROGRAM_ID,
     nextTask: args.nextTask,
     rentRefund: args.rentRefund,
+    epochTracker: epochTrackerKey(args.dao)[0],
   };
 }
 

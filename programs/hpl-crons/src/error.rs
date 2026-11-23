@@ -30,4 +30,8 @@ pub enum ErrorCode {
   RelinquishTaskQueued,
   #[msg("The queued relinquish task of the marker is not an account of the instruction")]
   RelinquishTaskAccountMissing,
+  #[msg("The signer is neither the position authority nor the epoch tracker authority")]
+  Unauthorized,
+  #[msg("The bot's task is queued for a later trigger")]
+  TaskAlreadyQueued,
 }

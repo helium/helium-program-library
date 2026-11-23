@@ -99,14 +99,21 @@ const MAX_TASK_LEN: usize = 2048;
 /// True when `task` holds a compiled transaction whose accounts include `key`.
 /// False for a task larger than `MAX_TASK_LEN`, which is not decoded.
 pub fn task_names(task: &AccountInfo, key: &Pubkey) -> Result<bool> {
+  Ok(named_task(task, key)?.is_some())
+}
+
+/// The task that `task` holds, when it is a compiled transaction whose accounts include `key`.
+/// None for a task larger than `MAX_TASK_LEN`, which is not decoded.
+pub fn named_task(task: &AccountInfo, key: &Pubkey) -> Result<Option<TaskV0>> {
   if task.data_len() > MAX_TASK_LEN {
-    return Ok(false);
+    return Ok(None);
   }
-  let task = try_from!(Account<TaskV0>, task)?;
-  Ok(matches!(
+  let task = try_from!(Account<TaskV0>, task)?.into_inner();
+  let names_key = matches!(
     &task.transaction,
     TransactionSourceV0::CompiledV0(transaction) if transaction.accounts.contains(key)
-  ))
+  );
+  Ok(names_key.then_some(task))
 }
 
 /// The account that `task` names as its rent refund: one of `candidates`, or a writable account
@@ -116,7 +123,20 @@ pub fn rent_refund_account<'info>(
   candidates: &[AccountInfo<'info>],
   remaining_accounts: &[AccountInfo<'info>],
 ) -> Result<AccountInfo<'info>> {
-  let rent_refund = try_from!(Account<TaskV0>, task)?.rent_refund;
+  find_rent_refund(
+    try_from!(Account<TaskV0>, task)?.rent_refund,
+    candidates,
+    remaining_accounts,
+  )
+}
+
+/// The account with the key `rent_refund`: one of `candidates`, or a writable account in
+/// `remaining_accounts`.
+pub fn find_rent_refund<'info>(
+  rent_refund: Pubkey,
+  candidates: &[AccountInfo<'info>],
+  remaining_accounts: &[AccountInfo<'info>],
+) -> Result<AccountInfo<'info>> {
   if let Some(account) = candidates.iter().find(|a| a.key() == rent_refund) {
     return Ok(account.clone());
   }

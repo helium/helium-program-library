@@ -20,7 +20,7 @@ no-log-ix-name = []
 idl-build = ["anchor-lang/idl-build", "anchor-spl/idl-build"]
 
 [dependencies]
-anchor-lang = { workspace = true, features = ["init-if-needed"] }
+anchor-lang = { workspace = true, features = ["init-if-needed", "allow-missing-optionals"] }
 anchor-spl = { workspace = true }
 tuktuk-program = { workspace = true }
 spl-token = { version = "7.0.0", features = ["no-entrypoint"] }

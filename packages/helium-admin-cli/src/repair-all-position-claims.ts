@@ -2,6 +2,7 @@ import * as anchor from "@anchor-lang/core";
 import { AccountFetchCache } from "@helium/account-fetch-cache";
 import { daoKey, init as initHsd } from "@helium/helium-sub-daos-sdk";
 import {
+  epochTrackerKey,
   init as initHplCrons,
   nextAvailableTaskIds,
 } from "@helium/hpl-crons-sdk";
@@ -48,6 +49,17 @@ export async function run(args: any = process.argv) {
   const vsrProgram = await initVsr(provider);
   const hsdProgram = await initHsd(provider);
   const tuktukProgram = await initTuktuk(provider);
+  // start_delegation_claim_bot_v1 takes a start that the position authority did not sign only
+  // from the authority of the DAO's epoch tracker.
+  const { authority: trackerAuthority } =
+    await program.account.epochTrackerV0.fetch(
+      epochTrackerKey(daoKey(HNT_MINT)[0])[0]
+    );
+  if (!trackerAuthority.equals(provider.wallet.publicKey)) {
+    throw new Error(
+      `Wallet ${provider.wallet.publicKey.toBase58()} is not the epoch tracker authority ${trackerAuthority.toBase58()}`
+    );
+  }
   const cache = new AccountFetchCache({
     connection: provider.connection,
     commitment: "finalized",
