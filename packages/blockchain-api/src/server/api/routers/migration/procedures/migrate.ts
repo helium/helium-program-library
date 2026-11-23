@@ -1,6 +1,12 @@
 import { publicProcedure } from "../../../procedures";
 import { planSolTransfer } from "./helpers/plan-sol-transfer";
 import { carriedPreTask } from "./helpers/carried-pre-task";
+import { requireSourceSigner } from "./helpers/require-source-signer";
+import {
+  fanoutCloseCreatesTokenAccount,
+  sourceCanPayFanoutCloseRent,
+} from "./helpers/fanout-close-token-account";
+import { tokenTransferGroup } from "./helpers/token-transfer-group";
 import { env } from "@/lib/env";
 import { createSolanaConnection, getCluster, loadKeypair } from "@/lib/solana";
 import { connectToDb } from "@/lib/utils/db";
@@ -20,6 +26,7 @@ import {
   ATA_SPACE,
   FANOUT_FUNDING_AMOUNT,
   getTotalTransactionFees,
+  getMinWalletRentLamports,
   getRentLamports,
 } from "@/lib/utils/balance-validation";
 import { toTokenAmountOutput } from "@/lib/utils/token-math";
@@ -80,9 +87,7 @@ import {
   VersionedTransaction,
 } from "@solana/web3.js";
 import {
-  createAssociatedTokenAccountIdempotentInstruction,
   createCloseAccountInstruction,
-  createTransferCheckedInstruction,
   getAssociatedTokenAddressSync,
   getMint,
   getAccount,
@@ -120,6 +125,10 @@ function markLeafOwnerAsSigner(
   );
   return ix;
 }
+
+const MEMO_PROGRAM_ID = new PublicKey(
+  "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
+);
 
 const RATE_LIMIT_WINDOW_MS = 60 * 60 * 1000;
 
@@ -237,13 +246,12 @@ export const migrate = publicProcedure.migration.migrate.handler(
     const splitHotspotWorkList: SplitHotspotWork[] = [];
 
     // 3c. Token Transfers
-    // One live-balance read serves both the SOL sweep below and the
-    // split-hotspot rent top-up: the top-up gate must see the balance the
-    // sweep leaves behind, or a swept wallet can no longer fund
-    // closeMiniFanoutV0's owner-paid ATA rent and the whole bundle fails.
-    let remainingSourceLamports = BigInt(
-      await connection.getBalance(sourcePubkey),
-    );
+    // One live-balance read serves both the SOL sweep and the split-hotspot
+    // rent check. The SOL sweep is planned after the hotspot loop, because it
+    // must keep back the HNT token account rent the source pays when a fanout
+    // close creates that account.
+    const sourceLamports = BigInt(await connection.getBalance(sourcePubkey));
+    let solWork: { token: TokenWork["token"]; index: number } | null = null;
     const seenTokenMints = new Set<string>();
     for (const token of tokens) {
       // A duplicate mint would build a second transfer against the source ATA
@@ -256,23 +264,8 @@ export const migrate = publicProcedure.migration.migrate.handler(
       if (isSol) {
         const requested = BigInt(token.amount);
         if (requested <= BigInt(0)) continue;
-        const { lamports, warning } = planSolTransfer(
-          requested,
-          remainingSourceLamports,
-        );
-        if (warning) warnings.push(warning);
-        if (lamports === null) continue;
-        remainingSourceLamports -= lamports;
-        tokenWorkList.push({
-          token,
-          group: [
-            SystemProgram.transfer({
-              fromPubkey: sourcePubkey,
-              toPubkey: destPubkey,
-              lamports,
-            }),
-          ],
-        });
+        // Planned after the hotspot loop, at this place in the token order.
+        solWork = { token, index: tokenWorkList.length };
       } else {
         const mintKey = new PublicKey(token.mint);
         const sourceAta = getAssociatedTokenAddressSync(
@@ -287,15 +280,17 @@ export const migrate = publicProcedure.migration.migrate.handler(
         );
 
         // The client-supplied amount is advisory for SPL tokens: we always move
-        // the full on-chain balance and unconditionally close the source ATA so
-        // its rent refund makes the migration rent-neutral for the fee payer.
+        // the full on-chain balance and unconditionally close the source ATA.
+        // Its rent refund makes the migration rent-neutral for the fee payer
+        // when the fee payer creates the dest ATA.
         // Fetch state BEFORE pushing any instruction — a frozen or empty account
         // must not leave the fee payer paying unrefunded dest-ATA rent.
-        const [mintInfo, sourceAtaInfo] = await Promise.all([
+        const [mintInfo, sourceAtaInfo, destAtaInfo] = await Promise.all([
           // getMint throws on non-SPL-token owners (e.g. token-2022 mints,
           // which this endpoint doesn't support) — skip instead of 500ing.
           getMint(connection, mintKey).catch(() => null),
           getAccount(connection, sourceAta).catch(() => null),
+          getAccount(connection, destAta).catch(() => null),
         ]);
 
         if (!mintInfo) {
@@ -320,23 +315,17 @@ export const migrate = publicProcedure.migration.migrate.handler(
 
         tokenWorkList.push({
           token,
-          group: [
-            createAssociatedTokenAccountIdempotentInstruction(
-              feePayer,
-              destAta,
-              destPubkey,
-              mintKey,
-            ),
-            createTransferCheckedInstruction(
-              sourceAta,
-              mintKey,
-              destAta,
-              sourcePubkey,
-              sourceAtaInfo.amount,
-              mintInfo.decimals,
-            ),
-            createCloseAccountInstruction(sourceAta, feePayer, sourcePubkey),
-          ],
+          group: tokenTransferGroup({
+            feePayer,
+            source: sourcePubkey,
+            destination: destPubkey,
+            mint: mintKey,
+            amount: sourceAtaInfo.amount,
+            decimals: mintInfo.decimals,
+            destinationTokenAccount: destAtaInfo?.owner.equals(destPubkey)
+              ? "exists"
+              : "missing",
+          }),
         });
       }
     }
@@ -471,6 +460,13 @@ export const migrate = publicProcedure.migration.migrate.handler(
     const ldProgram = await initLd(provider);
     const miniFanoutProgram = await initMiniFanout(provider);
     const tuktukProgram = await initTuktuk(provider);
+    // closeMiniFanoutV0 creates the owner's token account for the fanout's
+    // mint, with the owner as payer, when it does not exist. The source pays
+    // that rent at most once per mint in a call, because later closes reuse
+    // the account. These hold the mints of the closes in this call and the
+    // rent the source pays for them.
+    const fanoutCloseMints = new Set<string>();
+    let fanoutCloseRentLamports = BigInt(0);
 
     for (const hotspotPubkey of hotspots) {
       const assetId = await getAssetIdFromPubkey(hotspotPubkey);
@@ -620,27 +616,46 @@ export const migrate = publicProcedure.migration.migrate.handler(
         : leafDelegate;
 
       if (miniFanoutAccount && miniFanoutKey) {
+        const fanoutMint: PublicKey = miniFanoutAccount.mint;
+        if (!fanoutCloseMints.has(fanoutMint.toBase58())) {
+          const rentLamports = (await fanoutCloseCreatesTokenAccount(
+            connection,
+            {
+              mint: fanoutMint,
+              owner: sourcePubkey,
+              transferredMints: tokenWorkList.map((w) => w.token.mint),
+            },
+          ))
+            ? BigInt(await getRentLamports(connection, ATA_SPACE))
+            : BigInt(0);
+          if (
+            !sourceCanPayFanoutCloseRent({
+              sourceLamports,
+              reservedLamports: fanoutCloseRentLamports,
+              rentLamports,
+              minWalletLamports: BigInt(
+                await getMinWalletRentLamports(connection),
+              ),
+              solTransfer: solWork ? "requested" : "none",
+            })
+          ) {
+            warnings.push(
+              `Source wallet needs ${fanoutCloseRentLamports + rentLamports} lamports to close the fanout for hotspot ${hotspotPubkey}. Skipped this hotspot. Add SOL to the source wallet and migrate it again.`,
+            );
+            continue;
+          }
+          fanoutCloseMints.add(fanoutMint.toBase58());
+          fanoutCloseRentLamports += rentLamports;
+        }
+
         // Hotspot WITH mini fanout — collect all 3 groups per-hotspot
         // so we can enforce atomicity (all groups in the same Jito bundle)
         const groups: TransactionInstruction[][] = [];
 
-        // Sub-group 1: close welcome pack (if needed) + fund source + close old fanout
+        // Sub-group 1: close welcome pack (if needed) + close old fanout
         const closeGroup: TransactionInstruction[] = [];
         if (welcomePackCloseIx) {
           closeGroup.push(welcomePackCloseIx);
-        }
-        const sourceBalance = Number(remainingSourceLamports);
-        // closeMiniFanoutV0 uses the owner as payer when creating the owner's
-        // token ATA, so we fund the owner with ATA rent if needed.
-        const ataRentLamports = await getRentLamports(connection, ATA_SPACE);
-        if (sourceBalance < ataRentLamports) {
-          closeGroup.push(
-            SystemProgram.transfer({
-              fromPubkey: feePayer,
-              toPubkey: sourcePubkey,
-              lamports: ataRentLamports - sourceBalance,
-            }),
-          );
         }
         const task = miniFanoutAccount.nextTask.equals(miniFanoutKey)
           ? null
@@ -677,7 +692,8 @@ export const migrate = publicProcedure.migration.migrate.handler(
         );
         groups.push(closeGroup);
 
-        // Sub-group 2: create new fanout + fund + schedule
+        // Sub-group 2: create new fanout + fund + schedule. The memo makes the
+        // source a required signer, like every other migration transaction.
         const newShares = miniFanoutAccount.shares.map((share: any) => ({
           ...share,
           wallet: share.wallet.equals(sourcePubkey) ? destPubkey : share.wallet,
@@ -735,6 +751,11 @@ export const migrate = publicProcedure.migration.migrate.handler(
             lamports: FANOUT_FUNDING_AMOUNT,
           }),
           scheduleIx,
+          new TransactionInstruction({
+            programId: MEMO_PROGRAM_ID,
+            keys: [{ pubkey: sourcePubkey, isSigner: true, isWritable: false }],
+            data: Buffer.alloc(0),
+          }),
         ]);
 
         // Sub-group 3: update destination + transfer cNFT
@@ -800,6 +821,30 @@ export const migrate = publicProcedure.migration.migrate.handler(
         // Simple transfers only need source signing
         ixs.push(transferIx);
         simpleHotspotWorkList.push({ hotspotPubkey, instructions: ixs });
+      }
+    }
+
+    // SOL transfer: planned after the hotspot loop so it keeps back the token
+    // account rent of the fanout closes in this call.
+    if (solWork) {
+      const { lamports, warning } = planSolTransfer(
+        BigInt(solWork.token.amount),
+        sourceLamports,
+        fanoutCloseRentLamports,
+        BigInt(await getMinWalletRentLamports(connection)),
+      );
+      if (warning) warnings.push(warning);
+      if (lamports !== null) {
+        tokenWorkList.splice(solWork.index, 0, {
+          token: solWork.token,
+          group: [
+            SystemProgram.transfer({
+              fromPubkey: sourcePubkey,
+              toPubkey: destPubkey,
+              lamports,
+            }),
+          ],
+        });
       }
     }
 
@@ -1018,6 +1063,7 @@ export const migrate = publicProcedure.migration.migrate.handler(
       return signers;
     }
 
+    requireSourceSigner(allTxs, sourceWallet);
     for (const tx of allTxs) {
       tx.sign([feePayerKeypair]);
     }
