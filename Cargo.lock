@@ -697,7 +697,7 @@ dependencies = [
 
 [[package]]
 name = "data-credits"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "anchor-lang",
  "anchor-spl",
@@ -713,7 +713,7 @@ dependencies = [
 
 [[package]]
 name = "dc-auto-top"
-version = "0.0.18"
+version = "0.0.19"
 dependencies = [
  "anchor-lang",
  "anchor-spl",
@@ -905,7 +905,7 @@ dependencies = [
 
 [[package]]
 name = "helium-entity-manager"
-version = "0.3.13"
+version = "0.3.14"
 dependencies = [
  "account-compression-cpi",
  "anchor-lang",
@@ -984,7 +984,7 @@ dependencies = [
 
 [[package]]
 name = "hpl-crons"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "anchor-lang",
  "anchor-spl",
@@ -3278,7 +3278,7 @@ dependencies = [
 
 [[package]]
 name = "tuktuk-dca"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "anchor-lang",
  "anchor-spl",
