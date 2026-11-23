@@ -1,6 +1,9 @@
 import { Keypair, PublicKey } from "@solana/web3.js";
 import { expect } from "chai";
-import { proposalNamespaceToSet } from "../src/update-registrar-namespace";
+import {
+  proposalNamespaceToSet,
+  squadsProposalPath,
+} from "../src/update-registrar-namespace";
 
 // Mainnet addresses. The namespace of a registrar is the organization account
 // that holds its proposals.
@@ -108,5 +111,73 @@ describe("proposalNamespaceToSet", () => {
         unexpected: "allow",
       })
     ).to.throw(/--proposalNamespace/);
+  });
+});
+
+// Mainnet multisigs. The v3 multisig acts through authority index 1, the v4
+// multisig through vault index 0.
+const SQUADS_V3_PROGRAM = new PublicKey(
+  "SMPLecH534NA9acpos4G6x7uf3LWbCAwZQE9e8ZekMu"
+);
+const SQUADS_V4_PROGRAM = new PublicKey(
+  "SQDS4ep65T869zMMBKyuUq6aD6EgTu8psMjkvj52pCf"
+);
+const V3_MULTISIG = new PublicKey(
+  "FftLLJWbQQhRDv72ihR4Q7259VdPa4AZ3zxJcsB3wjE9"
+);
+const V3_AUTHORITY = new PublicKey(
+  "89oNwxpAssUhCHcMYd5zNrqGcGtW5kdPTfazTnNnRqst"
+);
+const V4_MULTISIG = new PublicKey(
+  "FXyzyVsmPRuZjbe97tsCpDqPAPPhBny4dr2hemo8XmL1"
+);
+const V4_VAULT = new PublicKey("pULUgsYtKvT7qhsL8QJ2oJXYQUeCCdjtfawPnBqEr3U");
+
+describe("squadsProposalPath", () => {
+  it("proposes through Squads v3 when the realm authority is the v3 authority", () => {
+    expect(
+      squadsProposalPath({
+        multisig: V3_MULTISIG,
+        multisigOwner: SQUADS_V3_PROGRAM,
+        realmAuthority: V3_AUTHORITY,
+      })
+    ).to.deep.equal({ version: "v3", authorityIndex: 1 });
+  });
+
+  it("proposes through Squads v4 when the realm authority is the v4 vault", () => {
+    expect(
+      squadsProposalPath({
+        multisig: V4_MULTISIG,
+        multisigOwner: SQUADS_V4_PROGRAM,
+        realmAuthority: V4_VAULT,
+      })
+    ).to.deep.equal({ version: "v4" });
+  });
+
+  it("refuses a multisig that does not hold the realm authority", () => {
+    expect(() =>
+      squadsProposalPath({
+        multisig: V3_MULTISIG,
+        multisigOwner: SQUADS_V3_PROGRAM,
+        realmAuthority: V4_VAULT,
+      })
+    ).to.throw(/realm authority/);
+    expect(() =>
+      squadsProposalPath({
+        multisig: V4_MULTISIG,
+        multisigOwner: SQUADS_V4_PROGRAM,
+        realmAuthority: V3_AUTHORITY,
+      })
+    ).to.throw(/realm authority/);
+  });
+
+  it("refuses an account that no Squads program owns", () => {
+    expect(() =>
+      squadsProposalPath({
+        multisig: V3_MULTISIG,
+        multisigOwner: Keypair.generate().publicKey,
+        realmAuthority: V3_AUTHORITY,
+      })
+    ).to.throw(/Squads/);
   });
 });

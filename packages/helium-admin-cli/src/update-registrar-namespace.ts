@@ -3,10 +3,15 @@ import { organizationKey } from "@helium/organization-sdk";
 import { HNT_MINT, IOT_MINT, MOBILE_MINT } from "@helium/spl-utils";
 import { getRegistrarKey, init } from "@helium/voter-stake-registry-sdk";
 import { PublicKey } from "@solana/web3.js";
+import * as multisig from "@sqds/multisig";
+import Squads, {
+  DEFAULT_MULTISIG_PROGRAM_ID,
+  getAuthorityPDA,
+} from "@sqds/sdk";
 import fs from "fs";
 import os from "os";
 import yargs from "yargs/yargs";
-import { sendInstructionsOrSquadsV4 } from "./utils";
+import { sendInstructionsOrSquads, sendInstructionsOrSquadsV4 } from "./utils";
 
 // The proposal namespace of each Helium registrar: the organization that holds
 // its proposals.
@@ -19,6 +24,49 @@ export const HELIUM_REGISTRAR_NAMESPACES = [
   registrar: getRegistrarKey(mint),
   proposalNamespace: organizationKey(organization)[0],
 }));
+
+// The v3 multisig acts through authority index 1, as the other v3 scripts do.
+const SQUADS_V3_AUTHORITY_INDEX = 1;
+
+export type SquadsProposalPath =
+  | { version: "v3"; authorityIndex: number }
+  | { version: "v4" };
+
+// Returns the Squads version to propose through. The realm authority must be the
+// authority of `multisig`, or the proposal can never execute.
+export const squadsProposalPath = ({
+  multisig: multisigKey,
+  multisigOwner,
+  realmAuthority,
+}: {
+  multisig: PublicKey;
+  multisigOwner: PublicKey;
+  realmAuthority: PublicKey;
+}): SquadsProposalPath => {
+  let path: SquadsProposalPath;
+  let authority: PublicKey;
+  if (multisigOwner.equals(DEFAULT_MULTISIG_PROGRAM_ID)) {
+    path = { version: "v3", authorityIndex: SQUADS_V3_AUTHORITY_INDEX };
+    [authority] = getAuthorityPDA(
+      multisigKey,
+      new anchor.BN(SQUADS_V3_AUTHORITY_INDEX),
+      DEFAULT_MULTISIG_PROGRAM_ID
+    );
+  } else if (multisigOwner.equals(multisig.PROGRAM_ID)) {
+    path = { version: "v4" };
+    [authority] = multisig.getVaultPda({ multisigPda: multisigKey, index: 0 });
+  } else {
+    throw new Error(
+      `${multisigKey.toBase58()} is not a Squads v3 or v4 multisig (owner ${multisigOwner.toBase58()})`
+    );
+  }
+  if (!authority.equals(realmAuthority)) {
+    throw new Error(
+      `The authority of ${multisigKey.toBase58()} is ${authority.toBase58()}, not the realm authority ${realmAuthority.toBase58()}`
+    );
+  }
+  return path;
+};
 
 // Returns the proposal namespace to set on `registrar`. With `unexpected:
 // "refuse"`, the result is always the namespace of the Helium organization of
@@ -136,10 +184,46 @@ export const run = async (args: any = process.argv) => {
     return;
   }
 
-  await sendInstructionsOrSquadsV4({
-    provider,
-    instructions,
-    signers: [],
-    multisig: argv.multisig ? new PublicKey(argv.multisig) : undefined,
+  if (!argv.multisig) {
+    await sendInstructionsOrSquadsV4({ provider, instructions, signers: [] });
+    return;
+  }
+  const multisigKey = new PublicKey(argv.multisig);
+  const multisigAccount = await provider.connection.getAccountInfo(multisigKey);
+  if (!multisigAccount) {
+    throw new Error(`Multisig ${multisigKey.toBase58()} does not exist`);
+  }
+  const path = squadsProposalPath({
+    multisig: multisigKey,
+    multisigOwner: multisigAccount.owner,
+    realmAuthority: registrarAcc.realmAuthority,
   });
+  switch (path.version) {
+    case "v3":
+      await sendInstructionsOrSquads({
+        provider,
+        instructions,
+        signers: [],
+        multisig: multisigKey,
+        authorityIndex: path.authorityIndex,
+        executeTransaction: false,
+        squads: new Squads({
+          connection: provider.connection,
+          wallet: provider.wallet as any,
+        }),
+      });
+      break;
+    case "v4":
+      await sendInstructionsOrSquadsV4({
+        provider,
+        instructions,
+        signers: [],
+        multisig: multisigKey,
+      });
+      break;
+    default: {
+      const unreachable: never = path;
+      throw new Error(`Unknown Squads path ${JSON.stringify(unreachable)}`);
+    }
+  }
 };
