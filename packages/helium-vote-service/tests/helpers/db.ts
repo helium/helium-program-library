@@ -122,12 +122,34 @@ export const applySchema = async (sequelize: Sequelize): Promise<void> => {
       rent_refund TEXT,
       expiration_time NUMERIC
     );
+
+    CREATE TABLE IF NOT EXISTS positions (
+      address TEXT PRIMARY KEY,
+      mint TEXT,
+      registrar TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS delegated_positions (
+      address TEXT PRIMARY KEY,
+      mint TEXT
+    );
+
+    -- Written by the service itself (src/model.ts ProxyVoteCount).
+    CREATE TABLE IF NOT EXISTS proxy_vote_counts (
+      mint VARCHAR(255) NOT NULL,
+      proposal VARCHAR(255) NOT NULL,
+      count INTEGER NOT NULL,
+      last_choices INTEGER[] NOT NULL,
+      cleanup_queued BOOLEAN NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL,
+      PRIMARY KEY (mint, proposal)
+    );
   `);
 };
 
 export const truncateAll = async (sequelize: Sequelize): Promise<void> => {
   await sequelize.query(
-    "TRUNCATE proposals, vote_markers, proxies, proxy_assignments"
+    "TRUNCATE proposals, vote_markers, proxies, proxy_assignments, positions, delegated_positions, proxy_vote_counts"
   );
 };
 
@@ -244,6 +266,17 @@ export const seedProxyAssignment = async (
           a.expirationTime ?? Math.floor(Date.now() / 1000) + 24 * 60 * 60,
       },
     }
+  );
+};
+
+export const seedPosition = async (
+  sequelize: Sequelize,
+  p: { address: string; mint: string; registrar: string }
+): Promise<void> => {
+  await sequelize.query(
+    `INSERT INTO positions (address, mint, registrar)
+     VALUES (:address, :mint, :registrar)`,
+    { replacements: p }
   );
 };
 
