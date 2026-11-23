@@ -1,7 +1,11 @@
 import { useSolanaUnixNow } from "@helium/helium-react-hooks";
 import { init as hsdInit } from "@helium/helium-sub-daos-sdk";
 import { useProposal } from "@helium/modular-governance-hooks";
-import { init as hplCronsInit, TASK_QUEUE_ID } from "@helium/hpl-crons-sdk";
+import {
+  init as hplCronsInit,
+  relinquishTaskQueueing,
+  TASK_QUEUE_ID,
+} from "@helium/hpl-crons-sdk";
 import {
   Status,
   batchParallelInstructions,
@@ -272,7 +276,17 @@ export const useVote = (proposalKey: PublicKey) => {
                 .instruction()
             );
             // First time voting? Queue the relinquish
-            if (!proxyVoteMarkerInfo) {
+            const relinquishTask = taskKey(taskQueue, task2)[0];
+            const relinquishQueueing = proxyVoteMarkerInfo
+              ? undefined
+              : await relinquishTaskQueueing(
+                  hplCronsProgram,
+                  tuktukProgram,
+                  proxyVoteMarker,
+                  relinquishTask
+                );
+            // hpl-crons refuses a new relinquish task while the marker's recorded task is still queued for it.
+            if (relinquishQueueing?.kind === "queue") {
               proxyVoteInstructions.push(
                 await hplCronsProgram.methods
                   // @ts-ignore
@@ -282,7 +296,7 @@ export const useVote = (proposalKey: PublicKey) => {
                   })
                   .accountsPartial({
                     marker: proxyVoteMarker,
-                    task: taskKey(taskQueue, task2)[0],
+                    task: relinquishTask,
                     taskQueue,
                     payer: provider.wallet.publicKey,
                     systemProgram: SystemProgram.programId,
@@ -293,6 +307,7 @@ export const useVote = (proposalKey: PublicKey) => {
                       queueAuthority
                     )[0],
                   })
+                  .remainingAccounts(relinquishQueueing.remainingAccounts)
                   .instruction()
               );
             }
@@ -325,20 +340,31 @@ export const useVote = (proposalKey: PublicKey) => {
               // First time voting? Queue the relinquish
               if (!marker?.account) {
                 let freeTaskId = nextAvailable.pop();
-                instructions.push(
-                  await hplCronsProgram.methods
-                    .queueRelinquishExpiredVoteMarkerV0({
-                      freeTaskId: freeTaskId!,
-                      triggerTs: endTs!,
-                    })
-                    .accountsPartial({
-                      marker: markerK,
-                      position: position.pubkey,
-                      task: taskKey(TASK_QUEUE_ID, freeTaskId!)[0],
-                      taskQueue: TASK_QUEUE_ID,
-                    })
-                    .instruction()
+                const task = taskKey(TASK_QUEUE_ID, freeTaskId!)[0];
+                const relinquishQueueing = await relinquishTaskQueueing(
+                  hplCronsProgram,
+                  tuktukProgram,
+                  markerK,
+                  task
                 );
+                // hpl-crons refuses a new relinquish task while the marker's recorded task is still queued for it.
+                if (relinquishQueueing.kind === "queue") {
+                  instructions.push(
+                    await hplCronsProgram.methods
+                      .queueRelinquishExpiredVoteMarkerV0({
+                        freeTaskId: freeTaskId!,
+                        triggerTs: endTs!,
+                      })
+                      .accountsPartial({
+                        marker: markerK,
+                        position: position.pubkey,
+                        task,
+                        taskQueue: TASK_QUEUE_ID,
+                      })
+                      .remainingAccounts(relinquishQueueing.remainingAccounts)
+                      .instruction()
+                  );
+                }
               }
 
               return instructions;
