@@ -215,8 +215,8 @@ export const INSTRUCTION_CU_TABLE: Record<string, number> = {
   "1azyuavdMyvsivtNxPoz6SucD18eDHeXzFCUPq5XU7w:d82333ab98293e6a": 25786,
   // lazy_distributor.set_current_rewards_v0 (n=320, med=7565, max=7626)
   "1azyuavdMyvsivtNxPoz6SucD18eDHeXzFCUPq5XU7w:fbedbe80e4c35def": 7565,
-  // lazy_distributor.set_current_rewards_v1 (n=20, med=12343, max=12343)
-  "1azyuavdMyvsivtNxPoz6SucD18eDHeXzFCUPq5XU7w:3e325d2999ca0dd1": 12343,
+  // lazy_distributor.set_current_rewards_v1 (n=7, med=17616, max=20485) [localnet]
+  "1azyuavdMyvsivtNxPoz6SucD18eDHeXzFCUPq5XU7w:3e325d2999ca0dd1": 20485,
   // lazy_distributor.update_compression_destination_v0 (n=118, med=36484, max=57849)
   "1azyuavdMyvsivtNxPoz6SucD18eDHeXzFCUPq5XU7w:75c8372c3ec3c951": 52961,
   // lazy_distributor.update_destination_v0 (n=1, med=3494, max=3494) [localnet]
@@ -229,8 +229,8 @@ export const INSTRUCTION_CU_TABLE: Record<string, number> = {
   "1atrmQs3eq1N2FEYWu6tyTXbCjP4uQwExpjtnhXtS8h:d95dae6182b77e2c": 156774,
   // mini_fanout.close_mini_fanout_v0 (n=4, med=47983, max=79084)
   "mfanLprNnaiP4RX9Zz1BMcDosYHCqnG24H1fMEbi9Gn:6d929483c50acb64": 79084,
-  // mini_fanout.distribute_v0 (n=134, med=129752, max=151290)
-  "mfanLprNnaiP4RX9Zz1BMcDosYHCqnG24H1fMEbi9Gn:6de6e02f28465a94": 144276,
+  // mini_fanout.distribute_v0 (n=3, med=141544, max=182406) [localnet]
+  "mfanLprNnaiP4RX9Zz1BMcDosYHCqnG24H1fMEbi9Gn:6de6e02f28465a94": 182406,
   // mini_fanout.initialize_mini_fanout_v0 (n=29, med=58576, max=68877)
   "mfanLprNnaiP4RX9Zz1BMcDosYHCqnG24H1fMEbi9Gn:0cd0601ffbf3b6f7": 65877,
   // mini_fanout.schedule_task_v0 (n=29, med=160736, max=175973)
@@ -399,10 +399,10 @@ export const INSTRUCTION_CU_TABLE: Record<string, number> = {
   "nprx42sXf5rpVnwBWEdRg1d8tuCWsTuVLys1pRWwE6p:15971c9c1db8613a": 2190,
   // hpl_crons.queue_proxy_vote_v0 (n=95, med=61130, max=71513)
   "hcrLPFgFUY6sCUKzqLWxXx5bntDiDCrAZVcrXfx9AHu:65c66c00c6a7d26b": 67013,
-  // hpl_crons.queue_relinquish_expired_vote_marker_v0 (n=495, med=64178, max=76181)
-  "hcrLPFgFUY6sCUKzqLWxXx5bntDiDCrAZVcrXfx9AHu:a7cdabd11aa26a5c": 70141,
-  // hpl_crons.queue_relinquish_expired_proxy_vote_marker_v0 (n=5, med=58129, max=61477)
-  "hcrLPFgFUY6sCUKzqLWxXx5bntDiDCrAZVcrXfx9AHu:20974d436927fd12": 61477,
+  // hpl_crons.queue_relinquish_expired_vote_marker_v0 (n=14, med=93457, max=102510) [localnet]
+  "hcrLPFgFUY6sCUKzqLWxXx5bntDiDCrAZVcrXfx9AHu:a7cdabd11aa26a5c": 102510,
+  // hpl_crons.queue_relinquish_expired_proxy_vote_marker_v0 (n=15, med=78498, max=87402) [localnet]
+  "hcrLPFgFUY6sCUKzqLWxXx5bntDiDCrAZVcrXfx9AHu:20974d436927fd12": 87402,
   // hpl_crons.close_relinquish_task_v0 (n=3, med=1583, max=1583) [localnet]
   "hcrLPFgFUY6sCUKzqLWxXx5bntDiDCrAZVcrXfx9AHu:de6b88b52b0f4359": 1583,
   // voter_stake_registry.relinquish_expired_vote_v0 (n=1810, med=7073, max=10481).
