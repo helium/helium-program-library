@@ -21,6 +21,7 @@ import {
   customSignerKey,
   init as initTuktuk,
   nextAvailableTaskIds,
+  RemoteTaskTransactionV0,
   runTask,
   taskKey,
   taskQueueAuthorityKey,
@@ -41,6 +42,7 @@ import {
   VersionedTransaction,
 } from "@solana/web3.js";
 import { expect } from "chai";
+import { sign } from "tweetnacl";
 import {
   daoEpochInfoKey,
   daoKey,
@@ -1459,6 +1461,10 @@ describe("hpl-crons", () => {
   describe("return_pyth_task_v0", () => {
     const taskId = 20;
     let task: PublicKey;
+    // Signs the remote transactions of the tasks this suite runs.
+    const pythSigner = Keypair.generate();
+    let pythPayer: PublicKey;
+    let pythPayerSeeds: Buffer[];
 
     before(async () => {
       const [customWallet] = customSignerKey(taskQueue, [
@@ -1479,6 +1485,19 @@ describe("hpl-crons", () => {
         })
         .accountsPartial({ task, taskQueue })
         .rpc({ skipPreflight: true });
+
+      const [payer, bump] = customSignerKey(taskQueue, [
+        Buffer.from("pyth-payer", "utf-8"),
+      ]);
+      pythPayer = payer;
+      pythPayerSeeds = [Buffer.from("pyth-payer", "utf-8"), Buffer.from([bump])];
+      await sendInstructions(provider, [
+        SystemProgram.transfer({
+          fromPubkey: me,
+          toPubkey: payer,
+          lamports: LAMPORTS_PER_SOL,
+        }),
+      ]);
     });
 
     async function returnPythTask(freeTasks: number) {
@@ -1496,6 +1515,154 @@ describe("hpl-crons", () => {
       return code;
     }
 
+    // Queues a task at `url` whose remote transaction, signed by `pythSigner`, calls
+    // return_pyth_task_v0 with `args`, and builds the instructions that run it. The run hands
+    // the task it returns the account `returnedTask`.
+    const pythRun = async (
+      url: string,
+      args: { index: number; freeTasks: number }
+    ) => {
+      const queue = await tuktukProgram.account.taskQueueV0.fetch(taskQueue);
+      const [runningId, returnedId] = nextAvailableTaskIds(
+        queue.taskBitmap,
+        2,
+        false,
+        queue.capacity
+      );
+      const running = taskKey(taskQueue, runningId)[0];
+      await tuktukProgram.methods
+        .queueTaskV0({
+          id: runningId,
+          trigger: { now: {} },
+          crankReward: null,
+          freeTasks: 1,
+          transaction: { remoteV0: { url, signer: pythSigner.publicKey } },
+          description: "pyth step",
+        })
+        .accountsPartial({ task: running, taskQueue })
+        .rpc({ skipPreflight: true, commitment: "confirmed" });
+      const instructions = await runTask({
+        program: tuktukProgram,
+        task: running,
+        crankTurner: me,
+        nextAvailableTaskIds: [returnedId],
+        fetcher: async ({ task, taskQueuedAt }) => {
+          const { transaction, remainingAccounts } = compileTransaction(
+            [
+              await program.methods
+                .returnPythTaskV0(args)
+                .accountsPartial({ task, taskQueue, payer: pythPayer })
+                .instruction(),
+            ],
+            [pythPayerSeeds]
+          );
+          const remoteTaskTransaction = await RemoteTaskTransactionV0.serialize(
+            tuktukProgram.coder.accounts,
+            new RemoteTaskTransactionV0({
+              task,
+              taskQueuedAt,
+              transaction: {
+                ...transaction,
+                accounts: remainingAccounts.map((acc) => acc.pubkey),
+              },
+            })
+          );
+          return {
+            remoteTaskTransaction,
+            remainingAccounts,
+            signature: Buffer.from(
+              sign.detached(
+                Uint8Array.from(remoteTaskTransaction),
+                pythSigner.secretKey
+              )
+            ),
+          };
+        },
+      });
+      return {
+        instructions: [
+          ComputeBudgetProgram.setComputeUnitLimit({ units: 1400000 }),
+          ...instructions,
+        ],
+        returnedTask: taskKey(taskQueue, returnedId)[0],
+      };
+    };
+
+    // Simulates the run `pythRun` builds. The simulation returns the program's own log line,
+    // which names the error, where a failed send reports only that the transaction failed.
+    const simulatePythRun = async (
+      url: string,
+      args: { index: number; freeTasks: number }
+    ) => {
+      const { instructions } = await pythRun(url, args);
+      const message = new TransactionMessage({
+        payerKey: me,
+        recentBlockhash: (await provider.connection.getLatestBlockhash())
+          .blockhash,
+        instructions,
+      }).compileToV0Message();
+      return provider.connection.simulateTransaction(
+        new VersionedTransaction(message),
+        { commitment: "confirmed", replaceRecentBlockhash: true }
+      );
+    };
+
+    it("returns the next step from a running task", async () => {
+      const { instructions, returnedTask } = await pythRun(
+        "https://example.com/pyth",
+        { index: 2, freeTasks: 1 }
+      );
+      await sendInstructions(provider, instructions);
+
+      const returned = await tuktukProgram.account.taskV0.fetch(returnedTask);
+      expect(returned.transaction.remoteV0?.url).to.eq(
+        "https://example.com/pyth?i=2"
+      );
+    });
+
+    it("refuses a task other than the running one", async () => {
+      expect(
+        await errorOf(
+          program.methods
+            .returnPythTaskV0({ index: 1, freeTasks: 1 })
+            .accountsPartial({ task, taskQueue, payer: me })
+            .rpc()
+        )
+      ).to.eq("InvalidTaskForPyth 6004");
+    });
+
+    it("refuses a step that does not move forward", async () => {
+      const sim = await simulatePythRun("https://example.com/pyth?i=3", {
+        index: 3,
+        freeTasks: 1,
+      });
+      expect(sim.value.err, "a step must come after the running one").to.not.be
+        .null;
+      expect((sim.value.logs ?? []).join("\n")).to.include("InvalidPythStep");
+    });
+
+    // A full price update is at most nine instructions: close the old encoded VAA, create it,
+    // initialize it, four writes of a VAA with 19 guardian signatures, verify it, post the price.
+    // The service returns one step per instruction after the first, so the highest step today is
+    // 8. The cap of 12 leaves room for three more instructions.
+    it("returns the last step below the cap", async () => {
+      const sim = await simulatePythRun("https://example.com/pyth", {
+        index: 11,
+        freeTasks: 1,
+      });
+      expect(sim.value.err, "step 11 is below the cap").to.be.null;
+    });
+
+    it("refuses a step at the cap", async () => {
+      const sim = await simulatePythRun("https://example.com/pyth", {
+        index: 12,
+        freeTasks: 1,
+      });
+      expect(sim.value.err, "a step at the cap must not be returned").to.not.be
+        .null;
+      expect((sim.value.logs ?? []).join("\n")).to.include("InvalidPythStep");
+    });
+
     it("rejects a free task count above the bound", async () => {
       expect(await returnPythTask(2)).to.eq("TooManyFreeTasks");
     });
@@ -1503,7 +1670,14 @@ describe("hpl-crons", () => {
     // The pyth service always requeues with a single free task; guard the accept side of the
     // bound so an off-by-one in MAX_FREE_TASKS can't slip past CI.
     it("accepts a free task count at the bound", async () => {
-      expect(await returnPythTask(1)).to.be.undefined;
+      const { instructions, returnedTask } = await pythRun(
+        "https://example.com/pyth",
+        { index: 1, freeTasks: 1 }
+      );
+      await sendInstructions(provider, instructions);
+
+      const returned = await tuktukProgram.account.taskV0.fetch(returnedTask);
+      expect(returned.freeTasks).to.eq(1);
     });
   });
 

@@ -34,4 +34,6 @@ pub enum ErrorCode {
   Unauthorized,
   #[msg("The bot's task is queued for a later trigger")]
   TaskAlreadyQueued,
+  #[msg("The pyth step does not follow the running step or exceeds the step limit")]
+  InvalidPythStep,
 }
