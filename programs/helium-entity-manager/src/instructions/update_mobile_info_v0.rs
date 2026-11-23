@@ -60,7 +60,8 @@ pub struct UpdateMobileInfoV0<'info> {
   )]
   pub rewardable_entity_config: Box<Account<'info, RewardableEntityConfigV0>>,
   #[account(
-    has_one = dc_mint
+    has_one = dc_mint,
+    constraint = dao.hnt_mint == crate::HNT_MINT @ ErrorCode::InvalidDao
   )]
   pub dao: Box<Account<'info, DaoV0>>,
   #[account(

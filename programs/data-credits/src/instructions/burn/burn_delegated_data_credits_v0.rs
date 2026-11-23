@@ -1,4 +1,4 @@
-use crate::{DataCreditsV0, DelegatedDataCreditsV0};
+use crate::{errors::DataCreditsErrors, DataCreditsV0, DelegatedDataCreditsV0};
 use anchor_lang::prelude::*;
 use anchor_lang::solana_program::hash::hash;
 use anchor_spl::token::{self, Mint, Token, TokenAccount};
@@ -37,7 +37,8 @@ pub struct BurnDelegatedDataCreditsV0<'info> {
   pub registrar: AccountInfo<'info>,
   #[account(
     has_one = dc_mint,
-    has_one = registrar
+    has_one = registrar,
+    constraint = dao.hnt_mint == data_credits.hnt_mint @ DataCreditsErrors::InvalidDao
   )]
   pub dao: Box<Account<'info, DaoV0>>,
   #[account(mut)]

@@ -5,7 +5,11 @@ import {
   init as initDataCredits,
   mintDataCredits,
 } from "@helium/data-credits-sdk";
-import { init as initHeliumSubDaos } from "@helium/helium-sub-daos-sdk";
+import {
+  daoKey,
+  init as initHeliumSubDaos,
+} from "@helium/helium-sub-daos-sdk";
+import { init as initNftProxy } from "@helium/nft-proxy-sdk";
 import { notEmittedKey, init as initBurn } from "@helium/no-emit-sdk";
 import {
   Asset,
@@ -37,6 +41,10 @@ import {
   updateIotMetadata,
   updateMobileMetadata,
 } from "../packages/helium-entity-manager-sdk/src";
+import {
+  PROGRAM_ID as VSR_PID,
+  init as vsrInit,
+} from "../packages/voter-stake-registry-sdk/src";
 import { DataCredits } from "../target/types/data_credits";
 import { HeliumEntityManager } from "../target/types/helium_entity_manager";
 import { NoEmit } from "../target/types/no_emit";
@@ -68,7 +76,9 @@ import {
 import { BN } from "bn.js";
 import chaiAsPromised from "chai-as-promised";
 import { createMockCompression } from "./utils/compression";
+import { expectAnchorError } from "./utils/expectAnchorError";
 import { loadKeypair } from "./utils/solana";
+import { initVsr } from "./utils/vsr";
 import {
   keyToAssetKey,
   mobileInfoKey,
@@ -91,6 +101,59 @@ describe("helium-entity-manager", () => {
   let subDao: PublicKey;
   let dcMint: PublicKey;
   let activeDeviceAuthority: Keypair;
+
+  // The info updates accept only the DAO of the fixed test HNT mint. The DAO takes the mint
+  // authority, so a ledger gets the DAO once, in the shape that tests/distributor-oracle.ts
+  // gives it. Each call adds a new sub DAO to it.
+  const useFixedTestDao = async () => {
+    const hntMintKeypair = loadKeypair(
+      __dirname + "/keypairs/hnt-mint-test.json"
+    );
+    const hntMint = hntMintKeypair.publicKey;
+    dao = daoKey(hntMint)[0];
+    if (!(await provider.connection.getAccountInfo(dao))) {
+      await createMint(provider, 8, me, me, hntMintKeypair);
+      const { registrar } = await initVsr(
+        await vsrInit(
+          provider,
+          VSR_PID,
+          anchor.workspace.VoterStakeRegistry.idl
+        ),
+        await initNftProxy(provider),
+        provider,
+        me,
+        hntMint,
+        dao,
+        1,
+        3
+      );
+      const dataCredits = await initTestDataCredits(
+        dcProgram,
+        provider,
+        undefined,
+        hntMint
+      );
+      await initTestDao(
+        hsdProgram,
+        provider,
+        1,
+        me,
+        dataCredits.dcMint,
+        hntMint,
+        registrar
+      );
+    }
+    ({ dcMint } = await hsdProgram.account.daoV0.fetch(dao));
+    ({ subDao } = await initTestSubdao({
+      hsdProgram,
+      provider,
+      authority: me,
+      dao,
+      activeDeviceAuthority: activeDeviceAuthority.publicKey,
+      // Add some padding for onboards
+      numTokens: MAKER_STAKING_FEE.mul(new BN(2)).add(new BN(100000000000)),
+    }));
+  };
 
   before(async () => {
     await ensureDCIdl();
@@ -814,6 +877,7 @@ describe("helium-entity-manager", () => {
     let hotspot: PublicKey;
     let hotspotOwner = Keypair.generate();
     beforeEach(async () => {
+      await useFixedTestDao();
       ecc = (await HeliumKeypair.makeRandom()).address.b58;
 
       ({ rewardableEntityConfig } = await initTestRewardableEntityConfig(
@@ -1175,6 +1239,108 @@ describe("helium-entity-manager", () => {
         expect(storageAcc.deploymentInfo?.wifiInfoV0).to.deep.equal(wifiInfo);
       });
 
+      it("refuses an info update through a non-Helium DAO config", async () => {
+        // A second DAO that shares the DC mint but has its own HNT mint.
+        const { dao: otherDao } = await initTestDao(
+          hsdProgram,
+          provider,
+          100,
+          me,
+          dcMint
+        );
+        const { subDao: otherSubDao } = await initTestSubdao({
+          hsdProgram,
+          provider,
+          authority: me,
+          dao: otherDao,
+        });
+        const { rewardableEntityConfig: otherConfig } =
+          await initTestRewardableEntityConfig(hemProgram, otherSubDao, {
+            mobileConfigV2: {
+              feesByDevice: [
+                {
+                  deviceType: { cbrs: {} },
+                  dcOnboardingFee: toBN(0, 5),
+                  locationStakingFee: toBN(0, 5),
+                  mobileOnboardingFeeUsd: toBN(0, 6),
+                  reserved: new Array(8).fill(new BN(0)),
+                },
+              ],
+            },
+          });
+
+        const method = (
+          await updateMobileMetadata({
+            program: hemProgram,
+            assetId: hotspot,
+            rewardableEntityConfig: otherConfig,
+            location: new BN(1000),
+            getAssetFn,
+            getAssetProofFn,
+            deploymentInfo: null,
+          })
+        )
+          .accountsPartial({ mobileInfo: infoKey })
+          .signers([hotspotOwner]);
+
+        await expectAnchorError(
+          method.rpc({ skipPreflight: true }),
+          "DAO is not the Helium DAO"
+        );
+      });
+
+      it("refuses an info update through a DAO of another HNT mint", async () => {
+        // A DAO with its own HNT mint, DC mint and data credits account.
+        const other = await initTestDataCredits(dcProgram, provider);
+        const { dao: otherDao } = await initTestDao(
+          hsdProgram,
+          provider,
+          100,
+          me,
+          other.dcMint,
+          other.hntMint
+        );
+        const { subDao: otherSubDao } = await initTestSubdao({
+          hsdProgram,
+          provider,
+          authority: me,
+          dao: otherDao,
+        });
+        const { rewardableEntityConfig: otherConfig } =
+          await initTestRewardableEntityConfig(hemProgram, otherSubDao, {
+            mobileConfigV2: {
+              feesByDevice: [
+                {
+                  deviceType: { cbrs: {} },
+                  dcOnboardingFee: toBN(0, 5),
+                  locationStakingFee: toBN(0, 5),
+                  mobileOnboardingFeeUsd: toBN(0, 6),
+                  reserved: new Array(8).fill(new BN(0)),
+                },
+              ],
+            },
+          });
+
+        const method = (
+          await updateMobileMetadata({
+            program: hemProgram,
+            assetId: hotspot,
+            rewardableEntityConfig: otherConfig,
+            location: null,
+            getAssetFn,
+            getAssetProofFn,
+            deploymentInfo: null,
+          })
+        )
+          .accountsPartial({ mobileInfo: infoKey })
+          .signers([hotspotOwner]);
+
+        await expectAnchorError(
+          method.rpc({ skipPreflight: true }),
+          "DAO is not the Helium DAO"
+        );
+      });
+
       it("preserves the existing serial when a re-assert omits it", async () => {
         // First set a serial, as happens at onboard time.
         const withSerial = {
@@ -1279,6 +1445,7 @@ describe("helium-entity-manager", () => {
     let metadata: any;
 
     beforeEach(async () => {
+      await useFixedTestDao();
       ecc = (await HeliumKeypair.makeRandom()).address.b58;
 
       ({ rewardableEntityConfig } = await initTestRewardableEntityConfig(
@@ -1480,6 +1647,86 @@ describe("helium-entity-manager", () => {
         expect(storageAcc.location?.toNumber()).to.eq(location.toNumber());
         expect(storageAcc.elevation).to.eq(elevation);
         expect(storageAcc.gain).to.eq(gain);
+      });
+
+      it("refuses an info update through a non-Helium DAO config", async () => {
+        // A second DAO that shares the DC mint but has its own HNT mint.
+        const { dao: otherDao } = await initTestDao(
+          hsdProgram,
+          provider,
+          100,
+          me,
+          dcMint
+        );
+        const { subDao: otherSubDao } = await initTestSubdao({
+          hsdProgram,
+          provider,
+          authority: me,
+          dao: otherDao,
+        });
+        const { rewardableEntityConfig: otherConfig } =
+          await initTestRewardableEntityConfig(hemProgram, otherSubDao);
+
+        const method = (
+          await updateIotMetadata({
+            program: hemProgram,
+            assetId: hotspot,
+            rewardableEntityConfig: otherConfig,
+            location: new BN(1000),
+            elevation: null,
+            gain: null,
+            getAssetFn,
+            getAssetProofFn,
+          })
+        )
+          .accountsPartial({ iotInfo: infoKey })
+          .signers([hotspotOwner]);
+
+        await expectAnchorError(
+          method.rpc({ skipPreflight: true }),
+          "DAO is not the Helium DAO"
+        );
+      });
+
+      it("refuses an info update through a DAO of another HNT mint", async () => {
+        // A DAO with its own HNT mint, DC mint and data credits account.
+        const other = await initTestDataCredits(dcProgram, provider);
+        const { dao: otherDao } = await initTestDao(
+          hsdProgram,
+          provider,
+          100,
+          me,
+          other.dcMint,
+          other.hntMint
+        );
+        const { subDao: otherSubDao } = await initTestSubdao({
+          hsdProgram,
+          provider,
+          authority: me,
+          dao: otherDao,
+        });
+        const { rewardableEntityConfig: otherConfig } =
+          await initTestRewardableEntityConfig(hemProgram, otherSubDao);
+
+        const method = (
+          await updateIotMetadata({
+            program: hemProgram,
+            assetId: hotspot,
+            rewardableEntityConfig: otherConfig,
+            location: null,
+            elevation: null,
+            gain: null,
+            getAssetFn,
+            getAssetProofFn,
+          })
+        )
+          .accountsPartial({ iotInfo: infoKey })
+          .signers([hotspotOwner]);
+
+        await expectAnchorError(
+          method.rpc({ skipPreflight: true }),
+          "DAO is not the Helium DAO"
+        );
       });
 
       it("updates maker", async () => {
