@@ -386,11 +386,11 @@ describe("mini-fanout against a given tuktuk binary", () => {
       ]);
       const miniFanout = await scheduledFanout(seed, payer);
       await distributeOnce(miniFanout);
-      // The returned next task refunds to the payer, which the instruction does not take. The
-      // returned pre task refunds to the task queue.
+      // tuktuk 0.2.13 and later refund every returned task to the task queue. The payer gets its
+      // rent back earlier, when the running task closes in the same run.
       expect(
         (await rentRefundsOf(miniFanout)).map((a) => a.pubkey.toBase58()),
-      ).to.deep.equal([payer.publicKey.toBase58(), taskQueue.toBase58()]);
+      ).to.deep.equal([taskQueue.toBase58(), taskQueue.toBase58()]);
       return miniFanout;
     }
 
