@@ -20,11 +20,21 @@ import {
 import AWS from "aws-sdk";
 import Fastify, { FastifyInstance } from "fastify";
 import { Pool } from "pg";
-import { LAZY_TRANSACTIONS_NAME } from "./env";
+import {
+  LAZY_TRANSACTIONS_NAME,
+  LEDGER_MIGRATE_DAILY_LAMPORTS,
+  LEDGER_MIGRATE_MAX_PENDING_PER_IP,
+  LEDGER_MIGRATE_MAX_PER_DAY,
+  TRUST_PROXY_HOPS,
+} from "./env";
 import { getMigrateTransactions } from "./ledger";
+import {
+  createLedgerMigrateTable,
+  pgLedgerMigrateStore,
+} from "./ledgerMigrateStore";
 import { provider, wallet } from "./solana";
 import { decompress, decompressSigners, shouldThrottle } from "./utils";
-import { registerLedgerMigrate } from "./ledgerMigrateRoute";
+import { registerLedgerMigrate, trustProxyHops } from "./ledgerMigrateRoute";
 import {
   estimateComputeBudget,
   estimatePrioritizationFee,
@@ -71,6 +81,7 @@ let program: Program<LazyTransactions>;
 
 const server: FastifyInstance = Fastify({
   logger: true,
+  trustProxy: trustProxyHops(TRUST_PROXY_HOPS),
 });
 server.register(cors, {
   origin: "*",
@@ -276,7 +287,12 @@ async function getTransactions(
 
 registerLedgerMigrate(server, {
   feePayer: provider.wallet.publicKey,
-  getMigrateTransactions,
+  getMigrateTransactions: (from, to) =>
+    getMigrateTransactions(provider, from, to),
+  store: pgLedgerMigrateStore(pool, provider.connection),
+  maxRequestsPerWallet: LEDGER_MIGRATE_MAX_PER_DAY,
+  maxPendingPerClient: LEDGER_MIGRATE_MAX_PENDING_PER_IP,
+  dailyFeePayerLamports: LEDGER_MIGRATE_DAILY_LAMPORTS,
 });
 
 server.get<{
@@ -450,6 +466,14 @@ server.get<{
 const start = async () => {
   try {
     program = await init(provider);
+    // Without the table, /ledger/migrate fails every request, and the other
+    // routes keep working.
+    await createLedgerMigrateTable(pool).catch((err) =>
+      server.log.error(
+        err,
+        "Cannot create ledger_migrate_requests: the database role needs create rights, or run the migration"
+      )
+    );
     await server.listen({ port: 8081, host: "0.0.0.0" });
 
     const address = server.server.address();
