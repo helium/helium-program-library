@@ -17,11 +17,13 @@ import {
 import { createMemoInstruction } from "@solana/spl-memo";
 import {
   AccountLayout,
+  AccountState,
   createAssociatedTokenAccountIdempotentInstruction,
   createInitializeMint2Instruction,
   createMintToInstruction,
   getAssociatedTokenAddressSync,
   MINT_SIZE,
+  MintLayout,
   TOKEN_PROGRAM_ID,
 } from "@solana/spl-token";
 import {
@@ -32,6 +34,8 @@ import {
   SystemProgram,
   Transaction,
   TransactionInstruction,
+  TransactionMessage,
+  VersionedTransaction,
 } from "@solana/web3.js";
 import { BankrunProvider } from "anchor-bankrun";
 import { ProgramTestContext } from "solana-bankrun";
@@ -100,6 +104,10 @@ const DATA_CREDITS = new PublicKey(
 const SUB_DAO = new PublicKey("Gm9xDCJawDEKDrrQW6haw94gABaYzQwCq4ZQU8h8bd22");
 const CIRCUIT_BREAKER = new PublicKey(
   "sZgXQVqAv9atfSuwNJnHgSf4tqsos6kRajANmBaBmSx"
+);
+// The only authority close_legacy_auto_top_off accepts.
+const LEGACY_AUTHORITY = new PublicKey(
+  "89oNwxpAssUhCHcMYd5zNrqGcGtW5kdPTfazTnNnRqst"
 );
 
 const RENT_REFUND_MISSING =
@@ -207,6 +215,8 @@ describe("dc-auto-topoff under bankrun", () => {
         ensureCloned("hnt_mint", MAINNET_HNT_MINT),
         ensureCloned("delegated_data_credits", DELEGATED_DATA_CREDITS),
         ensureCloned("dc_escrow", ESCROW_ACCOUNT),
+        ensureCloned("data_credits", DATA_CREDITS),
+        ensureCloned("dc_mint", DC_MINT),
       ]
     );
     provider = new BankrunProvider(ctx);
@@ -1884,6 +1894,67 @@ describe("dc-auto-topoff under bankrun", () => {
         });
       });
     }
+
+    it("burns the DC a legacy auto topoff holds when it closes", async () => {
+      const delegatedDataCredits = Keypair.generate().publicKey;
+      const [autoTopOff] = autoTopOffKey(
+        delegatedDataCredits,
+        LEGACY_AUTHORITY
+      );
+      // A legacy top off is not an AutoTopOffV0, and its close never parses it.
+      ctx.setAccount(autoTopOff, {
+        lamports: 10_000_000,
+        data: Buffer.alloc(200),
+        owner: DC_AUTO_TOP,
+        executable: false,
+      });
+      ctx.setAccount(LEGACY_AUTHORITY, {
+        lamports: 1_000_000_000,
+        data: Buffer.alloc(0),
+        owner: SystemProgram.programId,
+        executable: false,
+      });
+      await ataWith(MAINNET_HNT_MINT, autoTopOff, 0n);
+      await ataWith(MAINNET_HNT_MINT, LEGACY_AUTHORITY, 0n);
+      // DC is minted against burned HNT and held frozen. Written rather than minted, so the
+      // balance is this test's own number.
+      const dcAccount = await ataWith(DC_MINT, autoTopOff, 0n);
+      const held = Buffer.alloc(AccountLayout.span);
+      AccountLayout.encode(
+        {
+          ...AccountLayout.decode((await readAccount(ctx, dcAccount))!),
+          amount: 500n,
+          state: AccountState.Frozen,
+        },
+        held
+      );
+      await overwriteAccountData(ctx, dcAccount, held);
+      const { supply } = MintLayout.decode((await readAccount(ctx, DC_MINT))!);
+
+      // The authority is a fixed address with no keypair here. bankrun does not verify
+      // signatures, so the transaction goes in unsigned.
+      const { result, meta } = await ctx.banksClient.tryProcessTransaction(
+        new VersionedTransaction(
+          new TransactionMessage({
+            payerKey: LEGACY_AUTHORITY,
+            recentBlockhash: (await ctx.banksClient.getLatestBlockhash())![0],
+            instructions: [
+              await program.methods
+                .closeLegacyAutoTopOff()
+                .accounts({ delegatedDataCredits, dcAccount, dcMint: DC_MINT })
+                .instruction(),
+            ],
+          }).compileToV0Message()
+        )
+      );
+
+      expect(result, meta?.logMessages.join("\n")).to.equal(null);
+      expect(await readAccount(ctx, dcAccount)).to.equal(null);
+      expect(await readAccount(ctx, autoTopOff)).to.equal(null);
+      expect(MintLayout.decode((await readAccount(ctx, DC_MINT))!).supply).to.equal(
+        supply - 500n
+      );
+    });
   });
 
   it("runs the DC leg on its own schedule, not on the address alone", async () => {

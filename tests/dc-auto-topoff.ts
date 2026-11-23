@@ -914,6 +914,52 @@ describe("dc-auto-topoff", () => {
       }
     });
 
+    it("burns the DC the auto topoff holds when it closes", async () => {
+      const other = Keypair.generate();
+      await sendInstructions(provider, [
+        SystemProgram.transfer({
+          fromPubkey: me,
+          toPubkey: other.publicKey,
+          lamports: LAMPORTS_PER_SOL,
+        }),
+      ]);
+      await createAtaAndTransfer(
+        provider,
+        hntMint,
+        1_00000000,
+        me,
+        other.publicKey
+      );
+      await dcProgram.methods
+        .mintDataCreditsV0({ hntAmount: null, dcAmount: new anchor.BN(1000) })
+        .accountsPartial({
+          dcMint,
+          hntPriceOracle: PRO_HNT_PRICE_FEED,
+          owner: other.publicKey,
+          recipient: autoTopOff,
+        })
+        .signers([other])
+        .rpc({ skipPreflight: true });
+      const dcAccount = getAssociatedTokenAddressSync(dcMint, autoTopOff, true);
+      expect((await getAccount(provider.connection, dcAccount)).amount).to.equal(
+        1000n
+      );
+      const { supply } = await getMint(provider.connection, dcMint);
+
+      await program.methods
+        .closeAutoTopOffV0()
+        .accounts({
+          autoTopOff,
+          rentRefund: me,
+        })
+        .rpc({ skipPreflight: true });
+
+      expect(await provider.connection.getAccountInfo(dcAccount)).to.be.null;
+      expect((await getMint(provider.connection, dcMint)).supply).to.equal(
+        supply - 1000n
+      );
+    });
+
     it("should close the auto topoff", async () => {
       await program.methods
         .closeAutoTopOffV0()

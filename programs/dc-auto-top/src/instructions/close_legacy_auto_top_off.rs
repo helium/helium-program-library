@@ -1,10 +1,11 @@
 use anchor_lang::{prelude::*, solana_program::system_program};
 use anchor_spl::{
   associated_token::AssociatedToken,
-  token::{Token, TokenAccount},
+  token::{Mint, Token, TokenAccount},
 };
+use data_credits::{cpi::accounts::BurnCommonV0, program::DataCredits, DataCreditsV0};
 
-use crate::auto_top_off_seeds;
+use crate::{auto_top_off_seeds, burn_dc_balance};
 
 const AUTHORITY: Pubkey = pubkey!("89oNwxpAssUhCHcMYd5zNrqGcGtW5kdPTfazTnNnRqst");
 const HNT_MINT: Pubkey = pubkey!("hntyVP6YFm1Hg25TN9WGLqM12b8TQmcknKrdu1oxWux");
@@ -34,11 +35,20 @@ pub struct CloseLegacyAutoTopOff<'info> {
     associated_token::authority = authority,
   )]
   pub authority_hnt_account: Box<Account<'info, TokenAccount>>,
-  #[account(mut)]
+  #[account(mut, token::mint = dc_mint)]
   pub dc_account: Box<Account<'info, TokenAccount>>,
   pub associated_token_program: Program<'info, AssociatedToken>,
   pub token_program: Program<'info, Token>,
   pub system_program: Program<'info, System>,
+  #[account(
+    seeds = [b"dc", dc_mint.key().as_ref()],
+    seeds::program = data_credits::ID,
+    bump = data_credits.data_credits_bump,
+  )]
+  pub data_credits: Box<Account<'info, DataCreditsV0>>,
+  #[account(mut)]
+  pub dc_mint: Box<Account<'info, Mint>>,
+  pub data_credits_program: Program<'info, DataCredits>,
 }
 
 pub fn close<'info>(info: AccountInfo<'info>, sol_destination: AccountInfo<'info>) -> Result<()> {
@@ -84,6 +94,20 @@ pub fn handler(ctx: Context<CloseLegacyAutoTopOff>) -> Result<()> {
     },
     seeds,
   ))?;
+  burn_dc_balance(
+    ctx.accounts.data_credits_program.to_account_info(),
+    BurnCommonV0 {
+      data_credits: ctx.accounts.data_credits.to_account_info(),
+      burner: ctx.accounts.dc_account.to_account_info(),
+      owner: ctx.accounts.auto_top_off.to_account_info(),
+      dc_mint: ctx.accounts.dc_mint.to_account_info(),
+      associated_token_program: ctx.accounts.associated_token_program.to_account_info(),
+      token_program: ctx.accounts.token_program.to_account_info(),
+      system_program: ctx.accounts.system_program.to_account_info(),
+    },
+    ctx.accounts.dc_account.amount,
+    seeds,
+  )?;
   // Close the DC account
   anchor_spl::token::close_account(CpiContext::new_with_signer(
     ctx.accounts.token_program.to_account_info(),

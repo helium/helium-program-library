@@ -3,6 +3,14 @@ use anchor_spl::{
   associated_token::AssociatedToken,
   token::{Mint, Token, TokenAccount},
 };
+use data_credits::{
+  cpi::{
+    accounts::{BurnCommonV0, BurnWithoutTrackingV0},
+    burn_without_tracking_v0,
+  },
+  program::DataCredits,
+  BurnWithoutTrackingArgsV0, DataCreditsV0,
+};
 use helium_sub_daos::DaoV0;
 use tuktuk_program::{
   tuktuk::{
@@ -30,6 +38,8 @@ pub struct CloseAutoTopOffV0<'info> {
     has_one = dc_account,
     has_one = dca_mint_account,
     has_one = dca_mint,
+    has_one = data_credits,
+    has_one = dc_mint,
   )]
   pub auto_top_off: AccountLoader<'info, AutoTopOffV0>,
   /// CHECK: queue authority
@@ -88,6 +98,30 @@ pub struct CloseAutoTopOffV0<'info> {
   pub token_program: Program<'info, Token>,
   pub tuktuk_program: Program<'info, Tuktuk>,
   pub system_program: Program<'info, System>,
+  pub data_credits: Box<Account<'info, DataCreditsV0>>,
+  #[account(mut)]
+  pub dc_mint: Box<Account<'info, Mint>>,
+  pub data_credits_program: Program<'info, DataCredits>,
+}
+
+/// DC does not transfer, so a DC account's balance is burned before the account closes.
+pub fn burn_dc_balance<'info>(
+  data_credits_program: AccountInfo<'info>,
+  burn_accounts: BurnCommonV0<'info>,
+  amount: u64,
+  signer_seeds: &[&[&[u8]]],
+) -> Result<()> {
+  if amount == 0 {
+    return Ok(());
+  }
+  burn_without_tracking_v0(
+    CpiContext::new_with_signer(
+      data_credits_program,
+      BurnWithoutTrackingV0 { burn_accounts },
+      signer_seeds,
+    ),
+    BurnWithoutTrackingArgsV0 { amount },
+  )
 }
 
 pub fn handler<'info>(ctx: Context<'_, '_, '_, 'info, CloseAutoTopOffV0<'info>>) -> Result<()> {
@@ -197,6 +231,20 @@ pub fn handler<'info>(ctx: Context<'_, '_, '_, 'info, CloseAutoTopOffV0<'info>>)
     },
     auto_top_off_seeds,
   ))?;
+  burn_dc_balance(
+    ctx.accounts.data_credits_program.to_account_info(),
+    BurnCommonV0 {
+      data_credits: ctx.accounts.data_credits.to_account_info(),
+      burner: ctx.accounts.dc_account.to_account_info(),
+      owner: ctx.accounts.auto_top_off.to_account_info(),
+      dc_mint: ctx.accounts.dc_mint.to_account_info(),
+      associated_token_program: ctx.accounts.associated_token_program.to_account_info(),
+      token_program: ctx.accounts.token_program.to_account_info(),
+      system_program: ctx.accounts.system_program.to_account_info(),
+    },
+    ctx.accounts.dc_account.amount,
+    auto_top_off_seeds,
+  )?;
   // Close the DC account
   anchor_spl::token::close_account(CpiContext::new_with_signer(
     ctx.accounts.token_program.to_account_info(),

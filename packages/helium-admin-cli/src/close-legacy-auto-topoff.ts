@@ -95,6 +95,7 @@ export async function run(args: any = process.argv) {
     .accounts({
       delegatedDataCredits: delegatedDc,
       dcAccount: getAssociatedTokenAddressSync(dcMint, autoTopOff, true),
+      dcMint,
     })
     .instruction();
 
