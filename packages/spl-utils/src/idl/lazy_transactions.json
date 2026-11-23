@@ -2,7 +2,7 @@
   "address": "1atrmQs3eq1N2FEYWu6tyTXbCjP4uQwExpjtnhXtS8h",
   "metadata": {
     "name": "lazy_transactions",
-    "version": "0.2.0",
+    "version": "0.2.3",
     "spec": "0.1.0",
     "description": "Created with Anchor"
   },
@@ -177,6 +177,9 @@
         },
         {
           "name": "block",
+          "docs": [
+            "account-list compatibility."
+          ],
           "pda": {
             "seeds": [
               {
@@ -440,6 +443,16 @@
       "code": 6004,
       "name": "TransactionAlreadyExecuted",
       "msg": "Transaction has already been executed"
+    },
+    {
+      "code": 6005,
+      "name": "InvalidSignerSeeds",
+      "msg": "Signer seeds do not derive a valid program address"
+    },
+    {
+      "code": 6006,
+      "name": "UnusedSignerSeeds",
+      "msg": "Signer seeds derive an address this transaction does not use"
     }
   ],
   "types": [

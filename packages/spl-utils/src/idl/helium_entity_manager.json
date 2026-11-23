@@ -2,7 +2,7 @@
   "address": "hemjuPXBpNvggtaUnN1MwT3wrdhttKEfosTcc2P9Pg8",
   "metadata": {
     "name": "helium_entity_manager",
-    "version": "0.3.13",
+    "version": "0.3.14",
     "spec": "0.1.0",
     "description": "Created with Anchor"
   },
@@ -4908,6 +4908,11 @@
       "code": 6018,
       "name": "ArithmeticError",
       "msg": "Arithmetic error"
+    },
+    {
+      "code": 6019,
+      "name": "InvalidDao",
+      "msg": "DAO is not the Helium DAO"
     }
   ],
   "types": [
