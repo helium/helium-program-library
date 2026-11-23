@@ -471,6 +471,21 @@ jobs:
       - uses: ./.github/actions/setup-ts/
       - run: pnpm --filter @helium/helium-vote-service test
 
+  test-tuktuk-pyth-service:
+    needs: [build, build-ts]
+    name: Test Tuktuk Pyth Service
+    if: ${{ !(github.event_name == 'push' && github.ref_name == 'develop') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v3
+      - uses: ./.github/actions/build-anchor/
+        with:
+          testing: true
+          target-artifact: anchor-build
+      - uses: ./.github/actions/setup-ts/
+      - run: pnpm --filter @helium/tuktuk-pyth-service test
+
   # These suites fake every RPC, but they load built workspace SDKs (helium-sub-daos-sdk and
   # others), and those compile @helium/idls from the anchor build.
   test-sdk-unit:
