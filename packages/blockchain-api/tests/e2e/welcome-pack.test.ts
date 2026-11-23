@@ -175,6 +175,7 @@ describe("welcome-pack", () => {
   it("generates an invite and claims a welcome pack", async () => {
     const owner = ctx.payer;
     const claimer = Keypair.generate();
+    const claimKey = Keypair.generate();
 
     const welcomePackAddress = "G8dRECzZRLMf6bjswi7F9KZvNQbnjzqcwGbXyj21gw8v";
     // Fetch canonical message and expiration from server
@@ -182,6 +183,7 @@ describe("welcome-pack", () => {
       packAddress: welcomePackAddress,
       walletAddress: owner.publicKey.toBase58(),
       expirationDays: 1,
+      ephemeralPubkey: claimKey.publicKey.toBase58(),
     });
 
     const message = Buffer.from(inviteResult.message);
@@ -194,6 +196,7 @@ describe("welcome-pack", () => {
       walletAddress: claimer.publicKey.toBase58(),
       signature: signatureB64,
       expirationTs,
+      ephemeralPubkey: claimKey.publicKey.toBase58(),
     });
 
     expect(
@@ -203,7 +206,8 @@ describe("welcome-pack", () => {
     await signAndSubmitTransactionData(
       ctx.connection,
       claimResult.transactionData,
-      claimer
+      claimer,
+      [claimKey]
     );
 
     const afterBal = await ctx.connection.getBalance(claimer.publicKey);

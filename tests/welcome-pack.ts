@@ -13,6 +13,7 @@ import { Tuktuk } from "@helium/tuktuk-idls/lib/types/tuktuk";
 import bs58 from "bs58";
 import {
   init as initTuktuk,
+  taskQueueAuthorityKey,
   taskQueueKey,
   taskQueueNameMappingKey,
   tuktukConfigKey,
@@ -338,12 +339,20 @@ describe("welcome-pack", () => {
       console.log("Welcome pack initialized");
     });
 
-    // Builds a claim that carries a fresh approval from the pack's owner.
+    // Builds a claim under `claimApprover` that carries a fresh approval from
+    // the pack's owner. The approval names `approved`: by default, this pack
+    // and the claim's own key.
     const buildClaim = (
       claimer: PublicKey,
-      asset: { getAssetFn: any; getAssetProofFn: any }
+      claimApprover: PublicKey,
+      asset: { getAssetFn: any; getAssetProofFn: any },
+      approved: { welcomePack: PublicKey; claimApprover: PublicKey } = {
+        welcomePack,
+        claimApprover,
+      }
     ) => {
       const claimApproval = {
+        ...approved,
         uniqueId: 0,
         expirationTimestamp: new BN(Math.floor(Date.now() / 1000) + 60),
       };
@@ -351,6 +360,7 @@ describe("welcome-pack", () => {
         program: welcomePackProgram,
         tuktukProgram,
         welcomePack,
+        claimApprover,
         claimApproval,
         claimApprovalSignature: claimApprovalSignature(
           claimApproval,
@@ -385,6 +395,9 @@ describe("welcome-pack", () => {
             ASSOCIATED_PROGRAM_ID,
             BUBBLEGUM_PROGRAM_ID,
             NOOP_PROGRAM_ID,
+            miniFanoutProgram.programId,
+            queueAuthorityKey()[0],
+            taskQueueAuthorityKey(taskQueue, queueAuthorityKey()[0])[0],
           ],
         }),
       ]);
@@ -411,7 +424,8 @@ describe("welcome-pack", () => {
       }
     };
 
-    const claimAs = async (claimer: Keypair) => {
+    // The pack's cNFT, as the asset endpoint serves it.
+    const packAsset = async () => {
       // TODO: Asset proof stuff
       const mock = await createMockCompression({
         collection,
@@ -422,9 +436,20 @@ describe("welcome-pack", () => {
       });
       getAssetFn = mock.getAssetFn;
       getAssetProofFn = mock.getAssetProofFn;
+      return mock;
+    };
+
+    const claimAs = async (claimer: Keypair) => {
+      const claimApprover = Keypair.generate();
       await sendClaim(
-        await (await buildClaim(claimer.publicKey, mock)).instruction(),
-        [claimer]
+        await (
+          await buildClaim(
+            claimer.publicKey,
+            claimApprover.publicKey,
+            await packAsset()
+          )
+        ).instruction(),
+        [claimer, claimApprover]
       );
     };
 
@@ -528,12 +553,13 @@ describe("welcome-pack", () => {
       ).rpc({ skipPreflight: true });
 
       const claimer = Keypair.generate();
+      const claimApprover = Keypair.generate();
       const otherFanout = miniFanoutKey(
         welcomePack,
         otherHotspot.toBuffer()
       )[0];
       const claimIx = await (
-        await buildClaim(claimer.publicKey, other)
+        await buildClaim(claimer.publicKey, claimApprover.publicKey, other)
       )
         // Every account the claim derives from an asset names the second cNFT.
         .accountsPartial({
@@ -547,9 +573,73 @@ describe("welcome-pack", () => {
         })
         .instruction();
 
-      await expect(sendClaim(claimIx, [claimer])).to.be.rejectedWith(
-        /InvalidAsset/
+      await expect(
+        sendClaim(claimIx, [claimer, claimApprover])
+      ).to.be.rejectedWith(/InvalidAsset/);
+    });
+
+    it("refuses a claim without the approved claim key", async () => {
+      const claimer = Keypair.generate();
+      const approvedKey = Keypair.generate();
+      const otherKey = Keypair.generate();
+      const claimIx = await (
+        await buildClaim(
+          claimer.publicKey,
+          otherKey.publicKey,
+          await packAsset(),
+          {
+            welcomePack,
+            claimApprover: approvedKey.publicKey,
+          }
+        )
+      ).instruction();
+
+      await expect(sendClaim(claimIx, [claimer, otherKey])).to.be.rejectedWith(
+        /InvalidClaimApprovalSignature/
       );
+    });
+
+    it("refuses a claim the approved claim key did not sign", async () => {
+      const claimer = Keypair.generate();
+      const claimApprover = Keypair.generate();
+      const claimIx = await (
+        await buildClaim(
+          claimer.publicKey,
+          claimApprover.publicKey,
+          await packAsset()
+        )
+      ).instruction();
+      // The approved key is named, but the transaction holds no signature from it.
+      claimIx.keys = claimIx.keys.map((key) =>
+        key.pubkey.equals(claimApprover.publicKey)
+          ? { ...key, isSigner: false }
+          : key
+      );
+
+      await expect(sendClaim(claimIx, [claimer])).to.be.rejectedWith(
+        /AccountNotSigner/
+      );
+    });
+
+    it("refuses an approval made for another pack", async () => {
+      const claimer = Keypair.generate();
+      const claimApprover = Keypair.generate();
+      const claimIx = await (
+        await buildClaim(
+          claimer.publicKey,
+          claimApprover.publicKey,
+          await packAsset(),
+          {
+            // Any address other than this pack's.
+            welcomePack: Keypair.generate().publicKey,
+            claimApprover: claimApprover.publicKey,
+          }
+        )
+      ).instruction();
+
+      await expect(
+        sendClaim(claimIx, [claimer, claimApprover])
+      ).to.be.rejectedWith(/InvalidClaimApprovalSignature/);
     });
 
     describe("funded above its claim cost", () => {

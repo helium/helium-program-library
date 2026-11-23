@@ -2137,7 +2137,7 @@ mod tests {
     .execute(&pool)
     .await
     .unwrap();
-    // ClaimWelcomePackV0 at 200: account_sink commits the recipient (and closes
+    // ClaimWelcomePackV1 at 200: account_sink commits the recipient (and closes
     // the pack), but asset_ownership has not written the claimer yet.
     sqlx::query(
       "INSERT INTO recipients (address, lazy_distributor, asset, destination, last_block) \

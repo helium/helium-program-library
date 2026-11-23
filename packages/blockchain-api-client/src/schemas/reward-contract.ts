@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  PublicKeySchema,
   TokenAmountInputSchema,
   TokenAmountOutputSchema,
   TransactionDataSchema,
@@ -240,6 +241,9 @@ export const ClaimInviteRequestSchema = z.object({
     .min(1)
     .describe("The signed invite message provided by the contract delegate."),
   expiration: z.iso.datetime(),
+  ephemeralPubkey: PublicKeySchema.describe(
+    "The claim key the invite names. The claim transaction needs its signature."
+  ),
 });
 
 export const ClaimInviteResponseSchema = z.object({

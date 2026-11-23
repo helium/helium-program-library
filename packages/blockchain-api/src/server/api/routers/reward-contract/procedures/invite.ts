@@ -3,16 +3,24 @@ import { env } from "@/lib/env";
 import { createSolanaConnection } from "@/lib/solana";
 import { getAssetIdFromPubkey } from "@/lib/utils/hotspot-helpers";
 import {
+  claimApprovalMessage,
   init as initWelcomePack,
   userWelcomePacksKey,
   welcomePackKey,
 } from "@helium/welcome-pack-sdk";
 import { getAsset } from "@helium/spl-utils";
 import { PublicKey } from "@solana/web3.js";
+import BN from "bn.js";
 
 export const invite = publicProcedure.rewardContract.invite.handler(
   async ({ input, errors }) => {
-    const { entityPubKey, signerWalletAddress, expirationDays } = input;
+    const {
+      entityPubKey,
+      signerWalletAddress,
+      expirationDays,
+      ephemeralPubkey,
+    } = input;
+    const claimApprover = new PublicKey(ephemeralPubkey);
 
     const assetId = await getAssetIdFromPubkey(entityPubKey);
     if (!assetId) {
@@ -52,7 +60,12 @@ export const invite = publicProcedure.rewardContract.invite.handler(
         Math.floor(Date.now() / 1000) + expirationDays * 24 * 60 * 60;
 
       return {
-        unsignedMessage: `Approve invite ${directWelcomePack.uniqueId.toString()} expiring ${expirationTs}`,
+        unsignedMessage: claimApprovalMessage({
+          welcomePack: assetOwner,
+          uniqueId: directWelcomePack.uniqueId,
+          claimApprover,
+          expirationTimestamp: new BN(expirationTs),
+        }).toString(),
         expiration: new Date(expirationTs * 1000).toISOString(),
       };
     }
@@ -83,7 +96,12 @@ export const invite = publicProcedure.rewardContract.invite.handler(
             Math.floor(Date.now() / 1000) + expirationDays * 24 * 60 * 60;
 
           return {
-            unsignedMessage: `Approve invite ${welcomePack.uniqueId.toString()} expiring ${expirationTs}`,
+            unsignedMessage: claimApprovalMessage({
+              welcomePack: welcomePackK,
+              uniqueId: welcomePack.uniqueId,
+              claimApprover,
+              expirationTimestamp: new BN(expirationTs),
+            }).toString(),
             expiration: new Date(expirationTs * 1000).toISOString(),
           };
         }

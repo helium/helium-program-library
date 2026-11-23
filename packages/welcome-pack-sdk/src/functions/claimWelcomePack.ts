@@ -20,7 +20,7 @@ import {
   TOKEN_PROGRAM_ID,
 } from "@solana/spl-token";
 import { PublicKey, SystemProgram } from "@solana/web3.js";
-import { ClaimApprovalV0 } from "..";
+import { ClaimApprovalV1 } from "..";
 import { BUBBLEGUM_PROGRAM_ID, NOOP_PROGRAM_ID } from "./initializeWelcomePack";
 
 export type RewardSplit = IdlTypes<WelcomePack>["miniFanoutShareArgV0"];
@@ -30,6 +30,7 @@ export async function claimWelcomePack({
   tuktukProgram,
   assetEndpoint,
   welcomePack,
+  claimApprover,
   claimApproval,
   claimApprovalSignature,
   claimer,
@@ -40,8 +41,10 @@ export async function claimWelcomePack({
 }: {
   welcomePack: PublicKey;
   claimer: PublicKey;
+  /** The claim key the approval names. It signs the claim. */
+  claimApprover: PublicKey;
   tuktukProgram: Program<Tuktuk>;
-  claimApproval: ClaimApprovalV0;
+  claimApproval: Pick<ClaimApprovalV1, "uniqueId" | "expirationTimestamp">;
   claimApprovalSignature: Buffer;
   program: Program<WelcomePack>;
   payer?: PublicKey;
@@ -75,7 +78,7 @@ export async function claimWelcomePack({
   );
   const queueAuthority = queueAuthorityKey()[0];
   return program.methods
-    .claimWelcomePackV0({
+    .claimWelcomePackV1({
       ...args,
       approvalExpirationTimestamp: claimApproval.expirationTimestamp,
       claimSignature: claimApprovalSignature.toJSON().data,
@@ -110,6 +113,7 @@ export async function claimWelcomePack({
         ? claimer
         : welcomePackAcc.rentRefund,
       claimer,
+      claimApprover,
       lazyDistributorProgram: PROGRAM_ID,
       treeAuthority: PublicKey.findProgramAddressSync(
         [accounts.merkleTree.toBuffer()],

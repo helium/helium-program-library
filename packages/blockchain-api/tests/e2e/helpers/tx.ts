@@ -49,7 +49,8 @@ export function priorityFeeLamports(
 export async function signAndSubmitTransactionData(
   connection: Connection,
   txData: TransactionDataLike,
-  signer: Keypair
+  signer: Keypair,
+  coSigners: Keypair[] = []
 ): Promise<string[]> {
   const { blockhash, lastValidBlockHeight } =
     await connection.getLatestBlockhash("confirmed");
@@ -72,7 +73,7 @@ export async function signAndSubmitTransactionData(
       tx.message.header.numRequiredSignatures
     );
     if (requiredSigners.some((k) => k.equals(signer.publicKey))) {
-      tx.sign([signer]);
+      tx.sign([signer, ...coSigners]);
       signedAny = true;
     }
     const sig = await connection.sendRawTransaction(tx.serialize(), {

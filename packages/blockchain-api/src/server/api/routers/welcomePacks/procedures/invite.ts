@@ -1,14 +1,19 @@
 import { publicProcedure } from "../../../procedures";
 import { createSolanaConnection } from "@/lib/solana";
-import { init as initWelcomePack } from "@helium/welcome-pack-sdk";
+import {
+  claimApprovalMessage,
+  init as initWelcomePack,
+} from "@helium/welcome-pack-sdk";
 import { PublicKey } from "@solana/web3.js";
+import BN from "bn.js";
 
 /**
  * Generate an invite message to be signed for a welcome pack.
  */
 export const invite = publicProcedure.welcomePacks.invite.handler(
   async ({ input, errors }) => {
-    const { packAddress, walletAddress, expirationDays } = input;
+    const { packAddress, walletAddress, expirationDays, ephemeralPubkey } =
+      input;
 
     if (!packAddress || !walletAddress) {
       throw errors.BAD_REQUEST({
@@ -22,12 +27,15 @@ export const invite = publicProcedure.welcomePacks.invite.handler(
     const welcomePack = await program.account.welcomePackV0.fetch(
       new PublicKey(packAddress)
     );
-    const uniqueId = welcomePack.uniqueId.toString();
     const expirationTs =
       Math.floor(Date.now() / 1000) + expirationDays * 24 * 60 * 60;
 
-    // Keep the canonical message format aligned with client expectations
-    const message = `Approve invite ${uniqueId} expiring ${expirationTs}`;
+    const message = claimApprovalMessage({
+      welcomePack: new PublicKey(packAddress),
+      uniqueId: welcomePack.uniqueId,
+      claimApprover: new PublicKey(ephemeralPubkey),
+      expirationTimestamp: new BN(expirationTs),
+    }).toString();
 
     return { message, expirationTs };
   }

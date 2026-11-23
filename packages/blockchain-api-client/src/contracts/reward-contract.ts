@@ -15,7 +15,11 @@ import {
   ClaimInviteResponseSchema,
   EstimateCostToCreateRewardContractResponseSchema,
 } from "../schemas/reward-contract";
-import { HeliumPublicKeySchema, WalletAddressSchema } from "../schemas/common";
+import {
+  HeliumPublicKeySchema,
+  PublicKeySchema,
+  WalletAddressSchema,
+} from "../schemas/common";
 import { INSUFFICIENT_FUNDS } from "../errors/solana";
 import { oc } from "@orpc/contract";
 
@@ -138,6 +142,9 @@ export const rewardContract = oc
             .max(14)
             .default(3)
             .describe("Number of days until the invite expires"),
+          ephemeralPubkey: PublicKeySchema.describe(
+            "Public key of the claim key made for this invite. The invite is good only for a claim that this key signs. Its secret stays with the client."
+          ),
         })
       )
       .errors({

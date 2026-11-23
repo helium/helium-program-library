@@ -266,6 +266,7 @@ describe("reward-contract", () => {
       const { data, error } = await ctx.safeClient.rewardContract.invite({
         entityPubKey,
         signerWalletAddress: walletAddress,
+        ephemeralPubkey: Keypair.generate().publicKey.toBase58(),
       });
 
       // #then returns message and expiration
@@ -273,7 +274,7 @@ describe("reward-contract", () => {
         expect.fail(`Unexpected error: ${JSON.stringify(error)}`);
       }
       expect(data?.unsignedMessage).to.be.a("string");
-      expect(data?.unsignedMessage).to.include("Approve invite");
+      expect(data?.unsignedMessage).to.include("Approve welcome pack");
       expect(data?.expiration).to.be.a("string");
     });
 
@@ -286,6 +287,7 @@ describe("reward-contract", () => {
       const { error } = await ctx.safeClient.rewardContract.invite({
         entityPubKey,
         signerWalletAddress: wrongWallet,
+        ephemeralPubkey: Keypair.generate().publicKey.toBase58(),
       });
 
       // #then returns UNAUTHORIZED
@@ -306,6 +308,7 @@ describe("reward-contract", () => {
       const { error } = await ctx.safeClient.rewardContract.invite({
         entityPubKey,
         signerWalletAddress: walletAddress,
+        ephemeralPubkey: Keypair.generate().publicKey.toBase58(),
       });
 
       // #then returns NOT_FOUND
@@ -328,6 +331,7 @@ describe("reward-contract", () => {
         entityPubKey,
         signerWalletAddress: walletAddress,
         expirationDays: customDays,
+        ephemeralPubkey: Keypair.generate().publicKey.toBase58(),
       });
 
       // #then expiration reflects custom days
@@ -353,12 +357,14 @@ describe("reward-contract", () => {
       const delegate = ctx.payer;
       const wrongSigner = Keypair.generate();
       const claimer = Keypair.generate();
+      const claimKey = Keypair.generate();
 
       await ensureFunds(claimer.publicKey, 0.01 * LAMPORTS_PER_SOL);
 
       const inviteResult = await ctx.client.rewardContract.invite({
         entityPubKey,
         signerWalletAddress: delegate.publicKey.toBase58(),
+        ephemeralPubkey: claimKey.publicKey.toBase58(),
       });
 
       // Sign with WRONG keypair instead of delegate
@@ -372,6 +378,7 @@ describe("reward-contract", () => {
         signerWalletAddress: claimer.publicKey.toBase58(),
         delegateSignature: wrongSignatureB64,
         expiration: inviteResult.expiration,
+        ephemeralPubkey: claimKey.publicKey.toBase58(),
       });
 
       // #then returns error (signature validation fails during tx build)
@@ -381,7 +388,8 @@ describe("reward-contract", () => {
           await signAndSubmitTransactionData(
             ctx.connection,
             data.unsignedTransactionData,
-            claimer
+            claimer,
+            [claimKey]
           );
           expect.fail("Expected transaction to fail with invalid signature");
         } catch (txError: unknown) {
@@ -395,6 +403,7 @@ describe("reward-contract", () => {
       const entityPubKey = TEST_HOTSPOT_ENTITY_KEY;
       const delegate = ctx.payer;
       const claimer = Keypair.generate();
+      const claimKey = Keypair.generate();
 
       // Fund claimer for ATA creation
       await ensureFunds(claimer.publicKey, 0.01 * LAMPORTS_PER_SOL);
@@ -403,6 +412,7 @@ describe("reward-contract", () => {
       const inviteResult = await ctx.client.rewardContract.invite({
         entityPubKey,
         signerWalletAddress: delegate.publicKey.toBase58(),
+        ephemeralPubkey: claimKey.publicKey.toBase58(),
       });
 
       // Sign the invite message
@@ -416,6 +426,7 @@ describe("reward-contract", () => {
         signerWalletAddress: claimer.publicKey.toBase58(),
         delegateSignature: signatureB64,
         expiration: inviteResult.expiration,
+        ephemeralPubkey: claimKey.publicKey.toBase58(),
       });
 
       // #then returns valid transaction
@@ -430,7 +441,8 @@ describe("reward-contract", () => {
       await signAndSubmitTransactionData(
         ctx.connection,
         data.unsignedTransactionData,
-        claimer
+        claimer,
+        [claimKey]
       );
     });
 
@@ -446,6 +458,7 @@ describe("reward-contract", () => {
         signerWalletAddress: claimer.publicKey.toBase58(),
         delegateSignature: "invalidBase64Signature==",
         expiration: pastDate,
+        ephemeralPubkey: Keypair.generate().publicKey.toBase58(),
       });
 
       // #then returns BAD_REQUEST
@@ -472,6 +485,7 @@ describe("reward-contract", () => {
         signerWalletAddress: claimer.publicKey.toBase58(),
         delegateSignature: "dummySignature==",
         expiration: futureDate,
+        ephemeralPubkey: Keypair.generate().publicKey.toBase58(),
       });
 
       // #then returns NOT_FOUND

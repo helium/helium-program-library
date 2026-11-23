@@ -3456,7 +3456,7 @@ dependencies = [
 
 [[package]]
 name = "welcome-pack"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "account-compression-cpi",
  "anchor-lang",

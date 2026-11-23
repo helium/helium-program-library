@@ -51,8 +51,22 @@ fn check_approval_window(expiration_timestamp: i64, now: i64) -> Result<()> {
   Ok(())
 }
 
+/// The message a pack's owner signs to approve one claim of `welcome_pack`, made under the
+/// `claim_approver` key, until `expiration_timestamp`. Pubkeys are base58.
+fn claim_approval_message(
+  welcome_pack: &Pubkey,
+  unique_id: u32,
+  claim_approver: &Pubkey,
+  expiration_timestamp: i64,
+) -> String {
+  format!(
+    "Approve welcome pack {} invite {} for key {} expiring {}",
+    welcome_pack, unique_id, claim_approver, expiration_timestamp
+  )
+}
+
 #[derive(AnchorSerialize, AnchorDeserialize, Clone)]
-pub struct ClaimWelcomePackArgsV0 {
+pub struct ClaimWelcomePackArgsV1 {
   pub data_hash: [u8; 32],
   pub creator_hash: [u8; 32],
   pub root: [u8; 32],
@@ -63,17 +77,13 @@ pub struct ClaimWelcomePackArgsV0 {
   pub pre_task_id: u16,
 }
 
-#[derive(AnchorSerialize, AnchorDeserialize, Clone)]
-pub struct ClaimApprovalV0 {
-  pub welcome_pack: Pubkey,
-  pub expiration_timestamp: i64,
-}
-
 #[derive(Accounts)]
-#[instruction(args: ClaimWelcomePackArgsV0)]
-pub struct ClaimWelcomePackV0<'info> {
+#[instruction(args: ClaimWelcomePackArgsV1)]
+pub struct ClaimWelcomePackV1<'info> {
   #[account(mut)]
   pub claimer: Signer<'info>,
+  /// The claim key that the owner's approval names.
+  pub claim_approver: Signer<'info>,
   /// CHECK: Rent refund
   #[account(
     mut,
@@ -140,16 +150,18 @@ pub struct ClaimWelcomePackV0<'info> {
 }
 
 pub fn handler<'info>(
-  ctx: Context<'_, '_, '_, 'info, ClaimWelcomePackV0<'info>>,
-  args: ClaimWelcomePackArgsV0,
+  ctx: Context<'_, '_, '_, 'info, ClaimWelcomePackV1<'info>>,
+  args: ClaimWelcomePackArgsV1,
 ) -> Result<()> {
   check_approval_window(
     args.approval_expiration_timestamp,
     Clock::get()?.unix_timestamp,
   )?;
-  let msg = format!(
-    "Approve invite {} expiring {}",
-    ctx.accounts.welcome_pack.unique_id, args.approval_expiration_timestamp
+  let msg = claim_approval_message(
+    &ctx.accounts.welcome_pack.key(),
+    ctx.accounts.welcome_pack.unique_id,
+    &ctx.accounts.claim_approver.key(),
+    args.approval_expiration_timestamp,
   );
   sig_verify(
     &ctx.accounts.welcome_pack.owner.key().to_bytes(),
@@ -362,5 +374,18 @@ mod tests {
     assert!(check_approval_window(now + MAX_CLAIM_APPROVAL_SECONDS + 1, now).is_err());
     // A clock near the end of time still refuses rather than wrapping into acceptance.
     assert!(check_approval_window(i64::MAX, i64::MAX - 1).is_err());
+  }
+
+  #[test]
+  fn the_approval_message_names_the_pack_and_the_claim_key() {
+    let welcome_pack = Pubkey::new_from_array([1; 32]);
+    let claim_approver = Pubkey::new_from_array([2; 32]);
+
+    assert_eq!(
+      claim_approval_message(&welcome_pack, 7, &claim_approver, 1_800_000_000).as_bytes(),
+      "Approve welcome pack 4vJ9JU1bJJE96FWSJKvHsmmFADCg4gpZQff4P3bkLKi invite 7 for key \
+       8qbHbw2BbbTHBW1sbeqakYXVKRQM8Ne7pLK7m6CVfeR expiring 1800000000"
+        .as_bytes()
+    );
   }
 }
