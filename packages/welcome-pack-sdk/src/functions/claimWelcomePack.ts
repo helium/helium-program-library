@@ -70,7 +70,7 @@ export async function claimWelcomePack({
   const [nextPreTaskId, nextTaskId] = nextAvailableTaskIds(
     taskQueueAcc.taskBitmap,
     2,
-    false,
+    true,
     taskQueueAcc.capacity
   );
   const queueAuthority = queueAuthorityKey()[0];
