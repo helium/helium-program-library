@@ -163,6 +163,7 @@ pub fn handler<'info>(
 
   let welcome_pack = &mut ctx.accounts.welcome_pack;
   let asset_id = get_asset_id(&ctx.accounts.merkle_tree.key(), args.index as u64);
+  require_keys_eq!(asset_id, welcome_pack.asset, ErrorCode::InvalidAsset);
   let mapped_shares: Vec<MiniFanoutShareArgV0> = welcome_pack
     .rewards_split
     .iter()
