@@ -2,7 +2,7 @@
   "address": "hvsrNC3NKbcryqDs2DocYHZ9yPKEVzdSjQG6RVtK1s8",
   "metadata": {
     "name": "voter_stake_registry",
-    "version": "0.4.11",
+    "version": "0.4.12",
     "spec": "0.1.0",
     "description": "Heliums voter weight plugin for spl-governance"
   },
