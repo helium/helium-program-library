@@ -115,7 +115,7 @@ const prepareTask = async (
   // Create check repay instruction
   const checkRepayIx = await dcaProgram.methods
     .checkRepayV0({})
-    .accounts({ dca, taskQueue })
+    .accounts({ dca })
     .instruction();
 
   const taskAccount = await tuktukProgram.account.taskV0.fetch(task);
