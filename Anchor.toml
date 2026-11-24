@@ -130,7 +130,7 @@ bind_address = "127.0.0.1"
 
 [[test.validator.account]]
 address = "HGBovqKte26DbEMBma3T1TvvdmAFYSSgjncRoKECqfXq"  # tuktuk config
-filename = "accounts/HGBovqKte26DbEMBma3T1TvvdmAFYSSgjncRoKECqfXq.json"
+filename = "tests/fixtures/tuktuk-config-next-queue-14.json"
 
 [[test.validator.account]]
 address = "GkUxZMcw2RbwZ64VL3MvBtYNV8zim3y7UfzabFTybAUJ"  # tuktuk-idl

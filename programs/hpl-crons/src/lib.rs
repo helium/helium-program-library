@@ -28,8 +28,8 @@ const _: () = {
 const TESTING: bool = option_env!("TESTING").is_some();
 /// The Helium task queue: tuktuk queue id 0 under config HGBov…, on every cluster.
 /// A test build uses the first queue a fresh localnet creates: id 14, because the dumped
-/// config accounts/HGBovqKte26DbEMBma3T1TvvdmAFYSSgjncRoKECqfXq.json has next_task_queue_id = 14.
-/// If that dump is refreshed, recompute this value.
+/// config tests/fixtures/tuktuk-config-next-queue-14.json has next_task_queue_id = 14.
+/// If that fixture changes, recompute this value.
 pub const HELIUM_TASK_QUEUE: Pubkey = if TESTING {
   pubkey!("BqeunqUKRY9p9anSvzXmwcfTZUHFWVEJbeei73NGmWPk")
 } else {
