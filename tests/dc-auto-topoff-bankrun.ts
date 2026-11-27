@@ -1443,6 +1443,116 @@ describe("dc-auto-topoff under bankrun", () => {
         await setMinCrankReward(1);
       }
     });
+
+    it("never leaves the swap payer below its own rent exemption", async () => {
+      // A first run measures the DCA's size, so the second can set the payer to one lamport
+      // short of its rent exemption past what a one-order DCA takes.
+      const measured = await gapOf(1);
+      const measuredTask = await tuktukProgram.account.taskV0.fetch(
+        measured.hntTask
+      );
+      await warpTo(
+        ctx,
+        BigInt(measuredTask.trigger.timestamp![0].toString()) + 1n
+      );
+      await crank(measured.hntTask);
+      const dcaSize = (await readAccount(
+        ctx,
+        dcaKey(measured.autoTopOff, dcaMint, hntMint, 0)[0]
+      ))!.length;
+      const rentOf = (bytes: number) =>
+        provider.connection.getMinimumBalanceForRentExemption(bytes);
+      const r0 = await rentOf(0);
+      // One order, so the DCA holds no crank rewards.
+      const totalRent = (await rentOf(dcaSize)) + (await rentOf(165));
+
+      const { autoTopOff, hntTask } = await gapOf(
+        1,
+        {},
+        1_000_000_000n,
+        totalRent + r0 - 1
+      );
+      const task = await tuktukProgram.account.taskV0.fetch(hntTask);
+      await warpTo(ctx, BigInt(task.trigger.timestamp![0].toString()) + 1n);
+      await crank(hntTask);
+
+      expect((await dcaAt(autoTopOff, 0)).initialNumOrders).to.equal(1);
+      const [swapPayer] = customSignerKey(taskQueue, [
+        Buffer.from("dca_swap_payer"),
+      ]);
+      const left = await lamportsOf(swapPayer);
+      expect(
+        left === 0 || left >= r0,
+        `the swap payer holds ${left}, below its rent exemption of ${r0}`
+      ).to.equal(true);
+    });
+
+    it("buys the orders the SOL pays crank rewards for rather than skipping", async () => {
+      const setMinCrankReward = (lamports: number) =>
+        tuktukProgram.methods
+          .updateTaskQueueV0({
+            minCrankReward: new anchor.BN(lamports),
+            capacity: null,
+            lookupTables: null,
+            updateAuthority: null,
+            staleTaskAge: null,
+          })
+          .accountsPartial({ payer: me, updateAuthority: me, taskQueue })
+          .rpc();
+
+      // A reward far above the DCA's rents, so the count does not hang on their exact size.
+      // The run pays two rewards for its own tasks out of 5.5, which leaves 3.5 for the DCA:
+      // its rents and the rewards of three orders after the first.
+      const reward = 100_000_000;
+      await setMinCrankReward(reward);
+      try {
+        // The balance buys all ten orders, so only the SOL can cap the count.
+        const { autoTopOff, hntTask } = await gapOf(
+          10,
+          {},
+          BigInt(swapAmount.muln(10).toString()),
+          0
+        );
+        const rentExempt =
+          await provider.connection.getMinimumBalanceForRentExemption(
+            (await readAccount(ctx, autoTopOff))!.length
+          );
+        const before = await ctx.banksClient.getAccount(autoTopOff);
+        ctx.setAccount(autoTopOff, {
+          lamports: rentExempt + 5.5 * reward,
+          data: before!.data,
+          owner: new PublicKey(before!.owner),
+          executable: before!.executable,
+        });
+
+        const task = await tuktukProgram.account.taskV0.fetch(hntTask);
+        await warpTo(ctx, BigInt(task.trigger.timestamp![0].toString()) + 1n);
+        await crank(hntTask);
+
+        expect((await dcaAt(autoTopOff, 0)).initialNumOrders).to.equal(
+          4,
+          "the DCA should carry the orders the SOL pays crank rewards for"
+        );
+      } finally {
+        await setMinCrankReward(1);
+      }
+    });
+
+    it("raises an interval below the DCA minimum to it", async () => {
+      // An interval of 0 written straight to the account, as no instruction would store it.
+      const { autoTopOff, hntTask } = await gapOf(2, {
+        dcaIntervalSeconds: new anchor.BN(0),
+      });
+      const task = await tuktukProgram.account.taskV0.fetch(hntTask);
+      await warpTo(ctx, BigInt(task.trigger.timestamp![0].toString()) + 1n);
+      await crank(hntTask);
+
+      const dca = (await dcaAt(autoTopOff, 0)) as unknown as {
+        intervalSeconds: anchor.BN;
+      };
+      // MIN_INTERVAL_SECONDS of a TESTING build.
+      expect(dca.intervalSeconds.toNumber()).to.equal(1);
+    });
   });
 
   describe("an hourly schedule set a quarter hour before midnight UTC", () => {

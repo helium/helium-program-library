@@ -335,7 +335,7 @@ pub fn handler<'info>(
       };
       // The count is a u32 on the wire, so anything past that is another ceiling on it, and so
       // is the most orders a DCA holds.
-      let orders = u32::try_from(num_orders.min(affordable).min(within_slot))
+      let mut orders = u32::try_from(num_orders.min(affordable).min(within_slot))
         .unwrap_or(u32::MAX)
         .min(MAX_NUM_ORDERS);
       if orders == 0 {
@@ -354,6 +354,18 @@ pub fn handler<'info>(
       // Calculate rent for associated token account (165 bytes)
       let ata_rent = Rent::get()?.minimum_balance(165);
 
+      let signer_lamports = ctx.accounts.dca_custom_signer.lamports();
+      let spendable = auto_top_off_info.lamports().saturating_sub(min_rent_exempt);
+
+      // The order count is capped to the crank rewards the SOL pays for, so a short balance
+      // buys fewer orders rather than skipping the DCA.
+      let base_rent = dca_rent + ata_rent;
+      let available = spendable.saturating_add(signer_lamports);
+      if min_crank_reward > 0 && available >= base_rent {
+        let payable = ((available - base_rent) / min_crank_reward).saturating_add(1);
+        orders = orders.min(u32::try_from(payable).unwrap_or(u32::MAX));
+      }
+
       // The DCA pays the crank reward of each order after the first, and holds those rewards
       // from the start.
       let crank_funds = min_crank_reward
@@ -361,16 +373,22 @@ pub fn handler<'info>(
         .ok_or(ErrorCode::ArithmeticError)?;
 
       let total_rent = dca_rent + ata_rent + crank_funds;
-      let rent_needed = total_rent.saturating_sub(ctx.accounts.dca_custom_signer.lamports());
+      // The custom signer is shared across top-offs, so it never ends the run holding fewer
+      // lamports than its own rent exemption, other than none.
+      let r0 = Rent::get()?.minimum_balance(0);
+      let rent_needed = if signer_lamports > total_rent && signer_lamports - total_rent < r0 {
+        total_rent + r0 - signer_lamports
+      } else {
+        total_rent.saturating_sub(signer_lamports)
+      };
 
       // Rent is all-or-nothing, so it is checked rather than debited: debiting past the
       // account's own rent exemption reverts the run, and a reverted run never reschedules,
       // so a shortfall would stop the leg rather than skip a day.
       //
-      // A DCA refunds its rent to the custom signer when it drains and closes, so in steady
-      // state rent_needed is 0. An abandoned DCA never refunds, so each replacement draws
-      // fresh rent from here.
-      let spendable = auto_top_off_info.lamports().saturating_sub(min_rent_exempt);
+      // A DCA refunds only its two rents to the custom signer when it drains and closes. The
+      // crank rewards go to the queue, so each run draws `(orders - 1) * min_crank_reward`
+      // again. An abandoned DCA never refunds, so each replacement draws fresh rent from here.
       let rent_ok = spendable >= rent_needed;
       if !rent_ok {
         msg!(
