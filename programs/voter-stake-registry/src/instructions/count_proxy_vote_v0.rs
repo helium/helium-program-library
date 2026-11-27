@@ -125,7 +125,12 @@ pub fn handler(ctx: Context<CountProxyVoteV0>) -> Result<()> {
   marker.sync_weight();
 
   ctx.accounts.position.num_active_votes += choices_to_add.len() as u16;
-  ctx.accounts.position.num_active_votes -= choices_to_remove.len() as u16;
+  ctx.accounts.position.num_active_votes = ctx
+    .accounts
+    .position
+    .num_active_votes
+    .checked_sub(choices_to_remove.len() as u16)
+    .ok_or(VsrError::NoVoteForThisChoice)?;
 
   // Remove old votes
   for choice in choices_to_remove {
