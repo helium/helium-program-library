@@ -36,4 +36,6 @@ pub enum ErrorCode {
   TaskAlreadyQueued,
   #[msg("The pyth step does not follow the running step or exceeds the step limit")]
   InvalidPythStep,
+  #[msg("The proposal is not in the Helium namespace")]
+  ProposalNotInNamespace,
 }

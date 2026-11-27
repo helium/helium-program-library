@@ -1372,13 +1372,12 @@ describe("hpl-crons", () => {
         ).to.deep.eq([null, null, null, null]);
       });
 
-      it("refuses queue_resolve_proposal_v0 on a non-Helium queue", async () => {
-        const foreignQueue = await initForeignQueue([queueAuthority]);
-        const task = taskKey(foreignQueue, 0)[0];
+      // The instruction takes the organization named "Helium" and a proposal in voting whose
+      // state controller is a resolution settings account. The organization is a PDA of its
+      // name, so the suite makes it once.
+      const makeHeliumVoting = async () => {
         const organizationProgram = await initOrganization(provider);
         const stateControllerProgram = await initStateController(provider);
-        // The instruction takes an organization with the name "Helium", and a proposal in
-        // voting whose state controller is a resolution settings account.
         const name = `resolve-${Math.random().toString(36).substring(2, 12)}`;
         const {
           pubkeys: { resolutionSettings },
@@ -1402,30 +1401,6 @@ describe("hpl-crons", () => {
           })
           .rpcAndKeys({ skipPreflight: true });
         const {
-          pubkeys: { proposal },
-        } = await proposalProgram.methods
-          .initializeProposalV0({
-            seed: Buffer.from(name, "utf-8"),
-            maxChoicesPerVoter: 1,
-            name,
-            uri: "https://example.com",
-            choices: [
-              { name: "Yes", uri: null },
-              { name: "No", uri: null },
-            ],
-            tags: ["test"],
-          })
-          .accountsPartial({ proposalConfig })
-          .rpcAndKeys({ skipPreflight: true });
-        await stateControllerProgram.methods
-          .updateStateV0({
-            newState: {
-              voting: { startTs: new anchor.BN(await getUnixTimestamp(provider)) },
-            },
-          })
-          .accountsPartial({ proposal })
-          .rpc({ skipPreflight: true });
-        const {
           pubkeys: { organization: namespace },
         } = await organizationProgram.methods
           .initializeOrganizationV0({
@@ -1436,6 +1411,49 @@ describe("hpl-crons", () => {
             uri: "https://example.com",
           })
           .rpcAndKeys({ skipPreflight: true });
+        const startVoting = async (proposal: PublicKey) => {
+          await stateControllerProgram.methods
+            .updateStateV0({
+              newState: {
+                voting: {
+                  startTs: new anchor.BN(await getUnixTimestamp(provider)),
+                },
+              },
+            })
+            .accountsPartial({ proposal })
+            .rpc({ skipPreflight: true });
+        };
+        return {
+          namespace: namespace!,
+          proposalConfig: proposalConfig!,
+          startVoting,
+        };
+      };
+      let heliumVoting: ReturnType<typeof makeHeliumVoting> | undefined;
+      const initHeliumVoting = () => (heliumVoting ??= makeHeliumVoting());
+      const proposalArgs = (name: string) => ({
+        maxChoicesPerVoter: 1,
+        name,
+        uri: "https://example.com",
+        choices: [
+          { name: "Yes", uri: null },
+          { name: "No", uri: null },
+        ],
+        tags: ["test"],
+      });
+
+      it("refuses queue_resolve_proposal_v0 on a non-Helium queue", async () => {
+        const foreignQueue = await initForeignQueue([queueAuthority]);
+        const task = taskKey(foreignQueue, 0)[0];
+        const { namespace, startVoting } = await initHeliumVoting();
+        const organizationProgram = await initOrganization(provider);
+        const {
+          pubkeys: { proposal },
+        } = await organizationProgram.methods
+          .initializeProposalV0(proposalArgs("resolve-foreign-queue"))
+          .accountsPartial({ organization: namespace })
+          .rpcAndKeys({ skipPreflight: true });
+        await startVoting(proposal!);
 
         expect(
           await errorOf(
@@ -1451,6 +1469,48 @@ describe("hpl-crons", () => {
               .rpc({ skipPreflight: true, commitment: "confirmed" }),
           ),
         ).to.eq("InvalidTaskQueue 6007");
+        expect(await provider.connection.getAccountInfo(task)).to.be.null;
+      });
+
+      // Anyone can make a proposal under their own namespace and set its start time. Only the
+      // Helium organization's authority can make one under the Helium namespace.
+      it("refuses queue_resolve_proposal_v0 for a proposal outside the Helium namespace", async () => {
+        const { namespace, proposalConfig, startVoting } =
+          await initHeliumVoting();
+        const name = `resolve-own-${Math.random().toString(36).substring(2, 12)}`;
+        const {
+          pubkeys: { proposal },
+        } = await proposalProgram.methods
+          .initializeProposalV0({
+            seed: Buffer.from(name, "utf-8"),
+            ...proposalArgs(name),
+          })
+          .accountsPartial({ proposalConfig })
+          .rpcAndKeys({ skipPreflight: true });
+        await startVoting(proposal!);
+        const queue = await tuktukProgram.account.taskQueueV0.fetch(taskQueue);
+        const freeTaskId = nextAvailableTaskIds(
+          queue.taskBitmap,
+          1,
+          false,
+          queue.capacity
+        )[0];
+        const task = taskKey(taskQueue, freeTaskId)[0];
+
+        expect(
+          await errorOf(
+            program.methods
+              .queueResolveProposalV0({ freeTaskId })
+              .accountsPartial({
+                payer: me,
+                namespace,
+                proposal,
+                taskQueue,
+                task,
+              })
+              .rpc({ skipPreflight: true, commitment: "confirmed" })
+          )
+        ).to.eq("ProposalNotInNamespace 6017");
         expect(await provider.connection.getAccountInfo(task)).to.be.null;
       });
     });

@@ -37,6 +37,7 @@ pub struct QueueResolveProposalV0<'info> {
   pub namespace: Box<Account<'info, OrganizationV0>>,
   #[account(
     has_one = proposal_config,
+    constraint = proposal.namespace == namespace.key() @ ErrorCode::ProposalNotInNamespace,
     constraint = matches!(proposal.state, ProposalState::Voting { .. }) @ ErrorCode::NotVoting,
   )]
   pub proposal: Box<Account<'info, ProposalV0>>,
