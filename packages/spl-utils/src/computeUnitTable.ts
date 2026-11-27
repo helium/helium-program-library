@@ -388,8 +388,8 @@ export const INSTRUCTION_CU_TABLE: Record<string, number> = {
   "hcrLPFgFUY6sCUKzqLWxXx5bntDiDCrAZVcrXfx9AHu:6d694121031f838f": 65598,
   // hpl_crons.close_delegation_claim_bot_v0 (n=29, med=28997, max=31213)
   "hcrLPFgFUY6sCUKzqLWxXx5bntDiDCrAZVcrXfx9AHu:b3fd74f09eb38f77": 31213,
-  // hpl_crons.queue_delegation_claim_v0 (n=1264, med=311318, max=346130); localnet max 328879
-  "hcrLPFgFUY6sCUKzqLWxXx5bntDiDCrAZVcrXfx9AHu:7a169de76dc89b02": 328879,
+  // hpl_crons.queue_delegation_claim_v0 (n=1264, med=311318, max=346130); localnet max 328879; table uses the mainnet max
+  "hcrLPFgFUY6sCUKzqLWxXx5bntDiDCrAZVcrXfx9AHu:7a169de76dc89b02": 346130,
   // nft_proxy.initialize_proxy_config_v0 (n=1, med=11734, max=11734)
   // [mainnet, from ProxyConfig account history]
   "nprx42sXf5rpVnwBWEdRg1d8tuCWsTuVLys1pRWwE6p:08f2f7d6d010bd81": 11734,
