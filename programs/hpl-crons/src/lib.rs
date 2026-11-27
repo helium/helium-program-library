@@ -323,8 +323,6 @@ mod tests {
   use super::*;
 
   const NOW: i64 = 1_800_000_000;
-  // 30 days of 86 400 seconds.
-  const CAP: i64 = 2_592_000;
 
   #[test]
   fn relinquish_trigger_before_now_moves_to_now() {
@@ -337,13 +335,22 @@ mod tests {
   fn relinquish_trigger_inside_the_window_is_kept() {
     assert_eq!(relinquish_trigger_ts(NOW, NOW), NOW);
     assert_eq!(relinquish_trigger_ts(NOW, NOW + 604_800), NOW + 604_800);
-    assert_eq!(relinquish_trigger_ts(NOW, NOW + CAP), NOW + CAP);
+    assert_eq!(
+      relinquish_trigger_ts(NOW, NOW + MAX_RELINQUISH_DELAY_SECONDS),
+      NOW + MAX_RELINQUISH_DELAY_SECONDS
+    );
   }
 
   #[test]
   fn relinquish_trigger_past_the_cap_moves_to_the_cap() {
-    assert_eq!(relinquish_trigger_ts(NOW, NOW + CAP + 1), NOW + CAP);
-    assert_eq!(relinquish_trigger_ts(NOW, i64::MAX), NOW + CAP);
+    assert_eq!(
+      relinquish_trigger_ts(NOW, NOW + MAX_RELINQUISH_DELAY_SECONDS + 1),
+      NOW + MAX_RELINQUISH_DELAY_SECONDS
+    );
+    assert_eq!(
+      relinquish_trigger_ts(NOW, i64::MAX),
+      NOW + MAX_RELINQUISH_DELAY_SECONDS
+    );
   }
 
   #[test]
