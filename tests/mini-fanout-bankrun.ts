@@ -718,9 +718,9 @@ describe("mini-fanout under bankrun", () => {
     expect(next.freeTasks).to.equal(1);
   });
 
-  it("refuses to re-queue a stored remote pre task that the oracle does not sign", async () => {
+  it("queues no pre task for a stored remote pre task that the oracle does not sign", async () => {
     const wallet = Keypair.generate();
-    await ataWith(wallet.publicKey, 0);
+    const walletAta = await ataWith(wallet.publicKey, 0);
 
     const { miniFanout, task, preTask } = await scheduledFanout({
       seed: "stored-before",
@@ -728,24 +728,28 @@ describe("mini-fanout under bankrun", () => {
     });
 
     // A fanout carrying a pre task no instruction would store: scheduled while it conformed,
-    // then rewritten underneath. It is what reaches distribute_v0's read of the pre task with
-    // something to refuse.
+    // then rewritten underneath with the oracle route and another signer.
     const signer = Keypair.generate().publicKey;
     await rewriteFanout(miniFanout, {
       preTask: {
         remoteV0: { ...remotePreTask("stored-before").remoteV0, signer },
       },
     });
-    // The rewrite has to have taken, or the refusal below would be asserting nothing.
+    // The rewrite has to have taken, or the run below would be asserting nothing.
     const stored = await program.account.miniFanoutV0.fetch(miniFanout);
     expect(stored.preTask!.remoteV0!.signer.toBase58()).to.equal(
       signer.toBase58()
     );
 
     const distribute = await reachDistribution(task, preTask);
-    expect(await programErrorLogs(distribute())).to.match(
-      /Error Code: InvalidPreTask\. Error Number: 6011\./
-    );
+    await distribute();
+
+    expect(Number(await tokenAmount(ctx, walletAta))).to.equal(FANOUT_AMOUNT);
+    const acc = await program.account.miniFanoutV0.fetch(miniFanout);
+    // The fanout's own key says that there is no next pre task.
+    expect(acc.nextPreTask.toBase58()).to.equal(miniFanout.toBase58());
+    const next = await tuktukProgram.account.taskV0.fetch(acc.nextTask);
+    expect(next.freeTasks).to.equal(1);
   });
 
   it("refuses to distribute while the fanout sits below the rent minimum", async () => {

@@ -64,7 +64,8 @@ pub(crate) fn validate_pre_task(pre_task: &TransactionSourceV0, seed: &[u8]) -> 
 impl MiniFanoutV0 {
   /// The pre task to queue this cycle. Every path that queues one reads it through here rather
   /// than off the field, so the rule holds whenever the pre task was stored. A compiled pre task,
-  /// or a remote one with another URL, stored before they were refused reads as no pre task.
+  /// or a remote one with another URL or with the oracle URL and another signer, stored before
+  /// they were refused reads as no pre task.
   pub fn pre_task_to_queue(&self) -> Result<Option<TransactionSourceV0>> {
     let Some(pre_task) = &self.pre_task else {
       return Ok(None);
@@ -75,7 +76,9 @@ impl MiniFanoutV0 {
         if oracle_pre_task_url(&self.seed).as_ref() != Some(url) {
           return Ok(None);
         }
-        require_keys_eq!(*signer, ORACLE_SIGNER, ErrorCode::InvalidPreTask);
+        if *signer != ORACLE_SIGNER {
+          return Ok(None);
+        }
 
         Ok(Some(pre_task.clone()))
       }
@@ -243,9 +246,11 @@ mod tests {
         .is_none()
     );
 
+    // A pre task on the oracle route with another signer reads as no pre task.
     assert!(stored(Some(remote(Pubkey::new_unique())))
       .pre_task_to_queue()
-      .is_err());
+      .expect("a stored remote transaction with another signer")
+      .is_none());
   }
 
   #[test]
