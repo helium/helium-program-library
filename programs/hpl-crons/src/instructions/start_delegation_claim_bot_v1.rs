@@ -205,11 +205,21 @@ pub fn handler<'info>(
   .unwrap();
 
   let curr_epoch = ctx.accounts.delegated_position.last_claimed_epoch + 1;
-  // A restart never moves the bot back to an epoch whose claim a run already queued.
-  ctx.accounts.delegation_claim_bot.last_claimed_epoch = max(
-    ctx.accounts.delegation_claim_bot.last_claimed_epoch,
-    ctx.accounts.delegated_position.last_claimed_epoch,
-  );
+  // A restart never moves the bot back to an epoch whose claim a run already queued, unless
+  // the bot is past the 128 epochs the position's claimed bitmap covers. There a run cannot
+  // read the claim, so the restart moves the bot back to the position.
+  let pos_last_claimed_epoch = ctx.accounts.delegated_position.last_claimed_epoch;
+  ctx.accounts.delegation_claim_bot.last_claimed_epoch =
+    if ctx.accounts.delegation_claim_bot.last_claimed_epoch
+      > pos_last_claimed_epoch.saturating_add(127)
+    {
+      pos_last_claimed_epoch
+    } else {
+      max(
+        ctx.accounts.delegation_claim_bot.last_claimed_epoch,
+        pos_last_claimed_epoch,
+      )
+    };
   let trigger_time = ((curr_epoch + 1) * EPOCH_LENGTH) - FIFTEEN_MINUTES as u64;
   queue_task_v0(
     CpiContext::new_with_signer(
