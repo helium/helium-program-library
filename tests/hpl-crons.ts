@@ -2704,7 +2704,7 @@ describe("hpl-crons", () => {
         expect(await claimTaskCount(bot, epoch)).to.equal(1);
       });
 
-      it("queues one claim task per epoch in the gap arm", async () => {
+      it("queues the claim again in the gap arm", async () => {
         // A position delegated three epochs back. Its first run queues the claim of the next
         // epoch and its next run at once. No claim lands here, so that next run finds the same
         // epoch still unclaimed, one epoch behind the epoch it expected.
@@ -2727,26 +2727,30 @@ describe("hpl-crons", () => {
           Buffer.from("helium", "utf-8"),
         ])[0];
         const signerLamports = await lamportsOf(heliumSigner);
+        const runTs = Number(await getUnixTimestamp(provider));
         const nextBoundary =
-          (Math.floor(Number(await getUnixTimestamp(provider)) / EPOCH_LENGTH) +
-            1) *
-          EPOCH_LENGTH;
+          (Math.floor(runTs / EPOCH_LENGTH) + 1) * EPOCH_LENGTH;
         const afterGapRun = await returnedTask(bot, gapRun);
 
-        // The gap run leaves the bot on the epoch it has queued.
+        // The gap run leaves the bot on the epoch it has queued, and queues its claim again.
         const { lastClaimedEpoch: botEpochAfter } =
           await program.account.delegationClaimBotV0.fetch(
             bot.delegationClaimBot
           );
         expect(botEpochAfter.toNumber()).to.equal(epoch);
-        expect(await claimTaskCount(bot, epoch)).to.equal(1);
+        expect(await claimTaskCount(bot, epoch)).to.equal(2);
         const { trigger } = await tuktukProgram.account.taskV0.fetch(
           afterGapRun
         );
-        expect(trigger.timestamp![0].toNumber()).to.be.at.least(nextBoundary);
-        // The run returned one task, so it paid one minimum crank reward. The suite's queue
-        // sets that reward to 1 lamport.
-        expect(signerLamports - (await lamportsOf(heliumSigner))).to.equal(1);
+        // A gap run more than 15 minutes before the next boundary reschedules before it.
+        if (runTs < nextBoundary - 15 * 60) {
+          expect(trigger.timestamp![0].toNumber()).to.be.lessThan(nextBoundary);
+        } else {
+          expect(trigger.timestamp![0].toNumber()).to.be.at.least(nextBoundary);
+        }
+        // The run returned two tasks (reschedule and claim), so it paid two minimum crank
+        // rewards. The suite's queue sets that reward to 1 lamport.
+        expect(signerLamports - (await lamportsOf(heliumSigner))).to.equal(2);
       });
 
       // claim_rewards_v1 writes the dao epoch info. A compiled task fixes the writable flag of

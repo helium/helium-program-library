@@ -225,11 +225,18 @@ pub fn handler(ctx: Context<QueueDelegationClaimV0>) -> Result<RunTaskReturnV0> 
   ));
 
   // Trigger the transaction that schedules the next claim 15m before the next epoch ends.
-  // A gap run reschedules for after the next epoch boundary, so a gap epoch is retried once per epoch.
+  // A gap run reschedules for 15m before the current epoch ends, or for after the next epoch
+  // boundary when that time has passed, so a gap epoch is retried up to twice per epoch.
   let before_epoch_trigger = TriggerV0::Timestamp(max(
     Clock::get()?.unix_timestamp,
     if in_gap {
-      ((current_epoch(Clock::get()?.unix_timestamp) + 1) * EPOCH_LENGTH) as i64 + FIFTEEN_MINUTES
+      let next_boundary = ((current_epoch(Clock::get()?.unix_timestamp) + 1) * EPOCH_LENGTH) as i64;
+      let end_minus = next_boundary - FIFTEEN_MINUTES;
+      if end_minus > Clock::get()?.unix_timestamp {
+        end_minus
+      } else {
+        next_boundary + FIFTEEN_MINUTES
+      }
     } else {
       epoch_ts + (EPOCH_LENGTH as i64) - FIFTEEN_MINUTES
     },
@@ -247,7 +254,7 @@ pub fn handler(ctx: Context<QueueDelegationClaimV0>) -> Result<RunTaskReturnV0> 
   }];
 
   if !ctx.accounts.delegated_position.is_claimed(curr_epoch)?
-    && ctx.accounts.delegation_claim_bot.queued_claim_epoch != curr_epoch
+    && (in_gap || ctx.accounts.delegation_claim_bot.queued_claim_epoch != curr_epoch)
   {
     ctx.accounts.delegation_claim_bot.queued_claim_epoch = curr_epoch;
     tasks.push(
