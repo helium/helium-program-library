@@ -789,12 +789,6 @@ describe("hpl-crons", () => {
         );
       });
 
-      it("has the queue authority pay a relinquish expired proxy vote marker task's rent only when it stays rent exempt", async () => {
-        await expectQueueAuthorityPaysOnlyWhenRentExempt(
-          sameSizeRelinquish(newProxyMarker, proxyRelinquish),
-        );
-      });
-
       const I64_MAX = new anchor.BN("9223372036854775807");
       // 30 days.
       const MAX_RELINQUISH_DELAY = 30 * 24 * 60 * 60;
@@ -923,10 +917,23 @@ describe("hpl-crons", () => {
           },
         );
 
-        // The payer is not the voter, so the payer pays.
+        // The payer pays, not the queue authority.
         expect((await rent(space)) + (await rent(0))).to.eq(threshold);
         expect(rentRefund.toBase58()).to.eq(stranger.publicKey.toBase58());
         expect(await balance(queueAuthority)).to.eq(threshold);
+      });
+
+      it("has the payer pay a relinquish expired proxy vote marker task's rent when the queue authority could", async () => {
+        const { marker } = await newProxyMarker();
+        await fund(queueAuthority, await rent(10_000));
+        const before = await balance(queueAuthority);
+        const { space, rentRefund } = await queueProxyRelinquish(
+          marker,
+          new anchor.BN(0)
+        );
+        expect(before).to.be.gte((await rent(space)) + (await rent(0)));
+        expect(rentRefund.toBase58()).to.eq(me.toBase58());
+        expect(await balance(queueAuthority)).to.eq(before);
       });
 
       const endProposal = ({
@@ -1304,7 +1311,7 @@ describe("hpl-crons", () => {
 
       // The queue's owner adds the queue authority to it, so only the address of the queue
       // is left to refuse it.
-      it("refuses each float-paid queue instruction on a non-Helium queue", async () => {
+      it("refuses each queue instruction that the queue authority signs on a non-Helium queue", async () => {
         const foreignQueue = await initForeignQueue([queueAuthority]);
         const tasks = [0, 1, 2, 3].map((id) => taskKey(foreignQueue, id)[0]);
         const triggerTs = new anchor.BN(0);

@@ -1,14 +1,8 @@
 use crate::{
-  error::ErrorCode,
-  record_relinquish_task, relinquish_trigger_ts,
-  task_rent::{queue_authority_can_pay, task_space},
-  RelinquishTaskV0, HELIUM_TASK_QUEUE,
+  error::ErrorCode, record_relinquish_task, relinquish_trigger_ts, RelinquishTaskV0,
+  HELIUM_TASK_QUEUE,
 };
-use anchor_lang::{
-  prelude::*,
-  system_program::{self, transfer, Transfer},
-  InstructionData,
-};
+use anchor_lang::{prelude::*, system_program, InstructionData};
 use spl_token::solana_program::instruction::Instruction;
 use tuktuk_program::{
   compile_transaction,
@@ -106,37 +100,12 @@ pub fn handler(
   )
   .unwrap();
 
-  // The queue authority pays the task's rent when the payer is the marker's voter and it can
-  // do so and stay rent exempt; otherwise the payer does. This makes voting cheaper for users.
-  let mut payer = ctx.accounts.payer.to_account_info();
-  let description = "relinquish expired proxy vote marker".to_string();
-  let transaction = TransactionSourceV0::CompiledV0(compiled_tx);
-  let space = task_space(&transaction, &description);
-  if ctx.accounts.payer.key() == ctx.accounts.marker.voter
-    && queue_authority_can_pay(
-      ctx.accounts.queue_authority.lamports(),
-      space,
-      &Rent::get()?,
-    )
-  {
-    payer = ctx.accounts.queue_authority.to_account_info();
-    transfer(
-      CpiContext::new_with_signer(
-        ctx.accounts.system_program.to_account_info(),
-        Transfer {
-          from: ctx.accounts.payer.to_account_info(),
-          to: ctx.accounts.queue_authority.to_account_info(),
-        },
-        &[&["queue_authority".as_bytes(), &[ctx.bumps.queue_authority]]],
-      ),
-      ctx.accounts.task_queue.min_crank_reward,
-    )?;
-  }
+  // The payer pays the task's rent.
   queue_task_v0(
     CpiContext::new_with_signer(
       ctx.accounts.tuktuk_program.to_account_info(),
       QueueTaskV0 {
-        payer,
+        payer: ctx.accounts.payer.to_account_info(),
         queue_authority: ctx.accounts.queue_authority.to_account_info(),
         task_queue: ctx.accounts.task_queue.to_account_info(),
         task_queue_authority: ctx.accounts.task_queue_authority.to_account_info(),
@@ -150,11 +119,11 @@ pub fn handler(
         Clock::get()?.unix_timestamp,
         args.trigger_ts,
       )),
-      transaction,
+      transaction: TransactionSourceV0::CompiledV0(compiled_tx),
       crank_reward: None,
       free_tasks: 0,
       id: args.free_task_id,
-      description,
+      description: "relinquish expired proxy vote marker".to_string(),
     },
   )?;
 
