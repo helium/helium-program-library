@@ -1,13 +1,15 @@
 use anchor_lang::prelude::*;
 
-pub mod check_repay_v0;
+pub mod check_repay_v1;
 pub mod close_dca_v0;
+pub mod deprecated;
 pub mod initialize_dca_v0;
 pub mod lend_v0;
 pub mod swap_v0;
 
-pub use check_repay_v0::*;
+pub use check_repay_v1::*;
 pub use close_dca_v0::*;
+pub use deprecated::*;
 pub use initialize_dca_v0::*;
 pub use lend_v0::*;
 pub use swap_v0::*;

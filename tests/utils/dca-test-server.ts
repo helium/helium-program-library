@@ -34,7 +34,7 @@ export const DCA_TEST_SIGNER = Keypair.fromSeed(Buffer.alloc(32, 1));
 export const DCA_TEST_PORT = 8123;
 export const DCA_TEST_URL = `http://localhost:${DCA_TEST_PORT}/dca`;
 
-// Fair value of a swap in output minor units, matching check_repay_v0: the oracle price ratio
+// Fair value of a swap in output minor units, matching check_repay_v1: the oracle price ratio
 // is between whole tokens, so one signed power of ten carries both the Pyth exponent difference
 // and the two mints' decimal difference.
 function calculateExpectedOutput(
@@ -73,16 +73,16 @@ export function setDcaServerRepayBps(bps: number) {
   repayBps = bps;
 }
 
-// Whether the running server leaves `lend_v0` and `check_repay_v0` out of the run, so the swap
+// Whether the running server leaves `lend_v0` and `check_repay_v1` out of the run, so the swap
 // runs on its own. swap_v0's own LendNotCalled guard is only reachable that way: with
-// check_repay_v0 in the run, check_repay_v0's guard fires first and masks it.
+// check_repay_v1 in the run, check_repay_v1's guard fires first and masks it.
 let skipLend = false;
 
 export function setDcaServerSkipLend(skip: boolean) {
   skipLend = skip;
 }
 
-// An account the running server lists after `check_repay_v0`'s own, so it reaches the
+// An account the running server lists after `check_repay_v1`'s own, so it reaches the
 // instruction ahead of the free task tuktuk appends.
 let extraCheckRepayAccount: PublicKey | undefined;
 
@@ -231,7 +231,7 @@ export async function createDcaServer(
 
 
       const checkRepayIx = await program.methods
-        .checkRepayV0({})
+        .checkRepayV1({})
         .accounts({ dca, taskQueue: dcaAccount.taskQueue })
         .instruction();
       if (extraCheckRepayAccount) {

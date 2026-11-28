@@ -114,7 +114,7 @@ const prepareTask = async (
 
   // Create check repay instruction
   const checkRepayIx = await dcaProgram.methods
-    .checkRepayV0({})
+    .checkRepayV1({})
     .accounts({ dca })
     .instruction();
 
@@ -169,7 +169,7 @@ const prepareTask = async (
     // instruction it invokes and, when the program it invoked is the one that set it, requires
     // the bytes to be a `RunTaskReturnV0` -- so a route invoked directly fails the whole run.
     // Routed through `swap_v0` the route is a child of tuktuk-dca, whose return data is ignored,
-    // and `check_repay_v0` remains the only return the run makes.
+    // and `check_repay_v1` remains the only return the run makes.
     const wrappedInstructions = await wrapRoute(
       dcaProgram,
       dca,

@@ -6,7 +6,7 @@ If you are looking for a quick start guide, check out the [Getting Started](/doc
 
 ## Instructions
 
-### check_repay_v0
+### check_repay_v1
 
 #### Accounts
 
@@ -125,7 +125,7 @@ undefined
 
 ## Types
 
-### CheckRepayArgsV0
+### CheckRepayArgsV1
 
 | Field | Type |
 | ----- | ---- |

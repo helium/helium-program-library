@@ -75,10 +75,14 @@ pub mod tuktuk_dca {
     instructions::swap_v0::handler(ctx, args)
   }
 
-  pub fn check_repay_v0(
-    ctx: Context<CheckRepayV0>,
-    args: CheckRepayArgsV0,
+  pub fn check_repay_v0(_ctx: Context<Deprecated>) -> Result<()> {
+    err!(errors::ErrorCode::Deprecated)
+  }
+
+  pub fn check_repay_v1(
+    ctx: Context<CheckRepayV1>,
+    args: CheckRepayArgsV1,
   ) -> Result<tuktuk_program::RunTaskReturnV0> {
-    instructions::check_repay_v0::handler(ctx, args)
+    instructions::check_repay_v1::handler(ctx, args)
   }
 }

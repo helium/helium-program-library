@@ -14,11 +14,11 @@ use crate::{
 };
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Debug)]
-pub struct CheckRepayArgsV0 {}
+pub struct CheckRepayArgsV1 {}
 
 #[derive(Accounts)]
-#[instruction(args: CheckRepayArgsV0)]
-pub struct CheckRepayV0<'info> {
+#[instruction(args: CheckRepayArgsV1)]
+pub struct CheckRepayV1<'info> {
   #[account(
     mut,
     has_one = destination_token_account,
@@ -67,7 +67,7 @@ pub struct CheckRepayV0<'info> {
   pub task_queue: UncheckedAccount<'info>,
 }
 
-pub fn handler(ctx: Context<CheckRepayV0>, _args: CheckRepayArgsV0) -> Result<RunTaskReturnV0> {
+pub fn handler(ctx: Context<CheckRepayV1>, _args: CheckRepayArgsV1) -> Result<RunTaskReturnV0> {
   let dca_key = ctx.accounts.dca.key();
   let mut dca = ctx.accounts.dca.load_mut()?;
   // The binding comes before the state check so that a call from outside the DCA's own task is

@@ -15,7 +15,7 @@ const JUPITER_BUILD_PATH = "/swap/v2/build";
  *
  * The crank turner does not submit that swap as Jupiter sized it. It submits an ed25519 check
  * over the signed remote task, which carries the swap's instruction data again with `lend_v0`,
- * the `swap_v0` wrapper and `check_repay_v0`, and a `run_task_v0` that lists every account the
+ * the `swap_v0` wrapper and `check_repay_v1`, and a `run_task_v0` that lists every account the
  * task touches, plus the DCA's own accounts, which no lookup table holds. That adds about 660
  * bytes to the bare swap: the observed routes had bare swaps of 500 bytes and task transactions
  * of 1155 bytes. The margin at 520 bytes is an estimate from those routes, and Jupiter marks

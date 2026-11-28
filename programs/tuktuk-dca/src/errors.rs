@@ -43,4 +43,6 @@ pub enum ErrorCode {
 
   #[msg("Swap amount per order is below the minimum")]
   InvalidSwapAmount,
+  #[msg("The instruction is deprecated")]
+  Deprecated,
 }

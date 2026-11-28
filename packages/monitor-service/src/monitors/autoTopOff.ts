@@ -20,7 +20,7 @@ type Leg = "dc" | "hnt" | "dca";
  */
 function ownsTask(description: string, leg: Leg, address: string): boolean {
   if (leg === "dca") {
-    // Mirrors the slice tuktuk-dca takes in initialize_dca_v0 and check_repay_v0
+    // Mirrors the slice tuktuk-dca takes in initialize_dca_v0 and check_repay_v1
     // ([..32 - 4]).
     return description === `dca ${address.slice(0, 32 - 4)}`;
   }

@@ -132,8 +132,8 @@ pub fn handler(ctx: Context<LendV0>) -> Result<()> {
   };
 
   // Store the pre-swap balance of the destination token account and the input amount being swapped
-  // Note: check_repay_v0 must be called after this to validate the swap and reset is_swapping.
-  // If check_repay_v0 is not called, is_swapping will remain true and the next DCA execution will fail.
+  // Note: check_repay_v1 must be called after this to validate the swap and reset is_swapping.
+  // If check_repay_v1 is not called, is_swapping will remain true and the next DCA execution will fail.
   dca.is_swapping = 1;
   dca.pre_swap_destination_balance = ctx.accounts.destination_token_account.amount;
   dca.swap_input_amount = swap_amount;

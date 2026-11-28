@@ -48,6 +48,7 @@ import {
 } from "./utils/dca-test-server";
 import { expectAnchorError } from "./utils/expectAnchorError";
 import { ensureTuktukDcaIdl } from "./utils/fixtures";
+import { expectDeprecated } from "./utils/deprecated";
 
 export const ANCHOR_PATH = "anchor";
 
@@ -192,6 +193,10 @@ describe("tuktuk-dca", () => {
     if (dcaServer) {
       await dcaServer.close();
     }
+  });
+
+  it("fails check_repay_v0 with Deprecated", async () => {
+    await expectDeprecated(provider, program.programId, "check_repay_v0", 9);
   });
 
   describe("the pinned remote task", () => {
@@ -908,7 +913,7 @@ describe("tuktuk-dca", () => {
     it("refuses a check_repay called outside the DCA's own task", async () => {
       await expectAnchorError(
         program.methods
-          .checkRepayV0({})
+          .checkRepayV1({})
           .accountsPartial({ dca })
           .rpc(),
         "InvalidCpiContext",
@@ -916,7 +921,7 @@ describe("tuktuk-dca", () => {
     });
 
     // swap_v0 runs only as a CPI from the DCA's own run_task_v0, the same binding
-    // check_repay_v0 carries. Called directly it must refuse on the binding, not on state.
+    // check_repay_v1 carries. Called directly it must refuse on the binding, not on state.
     it("refuses a swap called outside a tuktuk task run", async () => {
       await expectAnchorError(
         program.methods
@@ -928,8 +933,8 @@ describe("tuktuk-dca", () => {
     });
 
     // swap_v0 runs only in the window lend_v0 opens. The server leaves lend_v0 and
-    // check_repay_v0 out of this run, so the swap is alone in the task and swap_v0's own guard
-    // is the one that refuses it; with check_repay_v0 present its guard would refuse first.
+    // check_repay_v1 out of this run, so the swap is alone in the task and swap_v0's own guard
+    // is the one that refuses it; with check_repay_v1 present its guard would refuse first.
     describe("when the swap runs without a lend", () => {
       before(() => {
         setDcaServerSkipLend(true);
