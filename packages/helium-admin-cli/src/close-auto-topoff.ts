@@ -87,7 +87,7 @@ export async function run(args: any = process.argv) {
     autoTopOff
   );
   const closeIx = await dcAutoTopoffProgram.methods
-    .closeAutoTopOffV0()
+    .closeAutoTopOffV1()
     .accountsPartial({
       autoTopOff,
       rentRefund: authority,

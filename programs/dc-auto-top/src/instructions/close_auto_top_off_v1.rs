@@ -24,7 +24,7 @@ use tuktuk_program::{
 use crate::{auto_top_off_seeds, queue_authority_seeds, rent_refund_account, state::*, task_names};
 
 #[derive(Accounts)]
-pub struct CloseAutoTopOffV0<'info> {
+pub struct CloseAutoTopOffV1<'info> {
   #[account(mut)]
   pub authority: Signer<'info>,
   #[account(
@@ -124,7 +124,7 @@ pub fn burn_dc_balance<'info>(
   )
 }
 
-pub fn handler<'info>(ctx: Context<'_, '_, '_, 'info, CloseAutoTopOffV0<'info>>) -> Result<()> {
+pub fn handler<'info>(ctx: Context<'_, '_, '_, 'info, CloseAutoTopOffV1<'info>>) -> Result<()> {
   let auto_top_off = ctx.accounts.auto_top_off.load()?;
   let queue_authority_bump = auto_top_off.queue_authority_bump;
   let remaining_hnt_balance = ctx.accounts.hnt_account.amount;

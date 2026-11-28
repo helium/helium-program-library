@@ -6,7 +6,7 @@ If you are looking for a quick start guide, check out the [Getting Started](/doc
 
 ## Instructions
 
-### close_auto_top_off_v0
+### close_auto_top_off_v1
 
 #### Accounts
 
@@ -38,7 +38,7 @@ If you are looking for a quick start guide, check out the [Getting Started](/doc
 | Name | Type | Docs |
 | ---- | ---- | ---- |
 
-### close_legacy_auto_top_off
+### close_legacy_auto_top_off_v1
 
 #### Accounts
 

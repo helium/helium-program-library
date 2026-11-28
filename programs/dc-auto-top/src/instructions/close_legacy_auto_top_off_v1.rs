@@ -11,7 +11,7 @@ const AUTHORITY: Pubkey = pubkey!("89oNwxpAssUhCHcMYd5zNrqGcGtW5kdPTfazTnNnRqst"
 const HNT_MINT: Pubkey = pubkey!("hntyVP6YFm1Hg25TN9WGLqM12b8TQmcknKrdu1oxWux");
 
 #[derive(Accounts)]
-pub struct CloseLegacyAutoTopOff<'info> {
+pub struct CloseLegacyAutoTopOffV1<'info> {
   #[account(mut, address = AUTHORITY)]
   pub authority: Signer<'info>,
   #[account(
@@ -62,7 +62,7 @@ pub fn close<'info>(info: AccountInfo<'info>, sol_destination: AccountInfo<'info
   info.realloc(0, false).map_err(Into::into)
 }
 
-pub fn handler(ctx: Context<CloseLegacyAutoTopOff>) -> Result<()> {
+pub fn handler(ctx: Context<CloseLegacyAutoTopOffV1>) -> Result<()> {
   let bump: u8 = ctx.bumps.auto_top_off;
   let delegated_data_credits = ctx.accounts.delegated_data_credits.key();
   let authority = ctx.accounts.authority.key();

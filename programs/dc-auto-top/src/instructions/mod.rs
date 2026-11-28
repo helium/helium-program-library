@@ -1,17 +1,19 @@
 use anchor_lang::prelude::*;
 
-pub mod close_auto_top_off_v0;
+pub mod close_auto_top_off_v1;
 pub mod close_dca_v0;
-pub mod close_legacy_auto_top_off;
+pub mod close_legacy_auto_top_off_v1;
+pub mod deprecated;
 pub mod initialize_auto_top_off_v0;
 pub mod schedule_task_v0;
 pub mod top_off_dc_v0;
 pub mod top_off_hnt_v0;
 pub mod update_auto_top_off_v0;
 
-pub use close_auto_top_off_v0::*;
+pub use close_auto_top_off_v1::*;
 pub use close_dca_v0::*;
-pub use close_legacy_auto_top_off::*;
+pub use close_legacy_auto_top_off_v1::*;
+pub use deprecated::*;
 pub use initialize_auto_top_off_v0::*;
 pub use schedule_task_v0::*;
 pub use top_off_dc_v0::*;

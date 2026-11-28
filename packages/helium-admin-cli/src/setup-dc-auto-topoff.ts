@@ -232,7 +232,7 @@ export async function run(args: any = process.argv) {
 
     // Close the old auto topoff
     const closeIx = await dcAutoTopoffProgram.methods
-      .closeAutoTopOffV0()
+      .closeAutoTopOffV1()
       .accounts({
         autoTopOff: autoTopOff!,
         rentRefund: authority,

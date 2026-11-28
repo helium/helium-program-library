@@ -59,6 +59,7 @@ import {
 } from "./utils/bankrun";
 import { DCA_TEST_SIGNER, DCA_TEST_URL } from "./utils/dca-test-server";
 import { expectAnchorError } from "./utils/expectAnchorError";
+import { expectDeprecated } from "./utils/deprecated";
 
 const DC_AUTO_TOP = new PublicKey(
   "topqqzQZroCyRrgyM5zVq6xkFDVnfF13iixSjajydgU"
@@ -105,7 +106,7 @@ const SUB_DAO = new PublicKey("Gm9xDCJawDEKDrrQW6haw94gABaYzQwCq4ZQU8h8bd22");
 const CIRCUIT_BREAKER = new PublicKey(
   "sZgXQVqAv9atfSuwNJnHgSf4tqsos6kRajANmBaBmSx"
 );
-// The only authority close_legacy_auto_top_off accepts.
+// The only authority close_legacy_auto_top_off_v1 accepts.
 const LEGACY_AUTHORITY = new PublicKey(
   "89oNwxpAssUhCHcMYd5zNrqGcGtW5kdPTfazTnNnRqst"
 );
@@ -713,6 +714,11 @@ describe("dc-auto-topoff under bankrun", () => {
     // The DCA mint has 6 decimals against HNT's 8.
     return perOrder.muln(100);
   }
+
+  it("fails each deprecated close instruction with Deprecated", async () => {
+    await expectDeprecated(provider, program.programId, "close_auto_top_off_v0", 20);
+    await expectDeprecated(provider, program.programId, "close_legacy_auto_top_off", 9);
+  });
 
   // The control for the test below. Identical fixture but funded, so it establishes that
   // everything other than the rent shortfall is satisfied -- without it, "no DCA was created"
@@ -1814,7 +1820,7 @@ describe("dc-auto-topoff under bankrun", () => {
 
   describe("closing the top off", () => {
     /**
-     * A top off close_auto_top_off_v0 accepts, with both legs queued by `payer`, or by `me`
+     * A top off close_auto_top_off_v1 accepts, with both legs queued by `payer`, or by `me`
      * without one. The close parses the dao and its HNT mint and closes the HNT and DC accounts,
      * so each is a real account.
      */
@@ -1867,7 +1873,7 @@ describe("dc-auto-topoff under bankrun", () => {
       remainingAccounts: AccountMeta[] = []
     ) =>
       program.methods
-        .closeAutoTopOffV0()
+        .closeAutoTopOffV1()
         .accounts({
           autoTopOff,
           rentRefund: me,
@@ -2050,7 +2056,7 @@ describe("dc-auto-topoff under bankrun", () => {
             recentBlockhash: (await ctx.banksClient.getLatestBlockhash())![0],
             instructions: [
               await program.methods
-                .closeLegacyAutoTopOff()
+                .closeLegacyAutoTopOffV1()
                 .accounts({ delegatedDataCredits, dcAccount, dcMint: DC_MINT })
                 .instruction(),
             ],

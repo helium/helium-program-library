@@ -46,4 +46,7 @@ pub enum ErrorCode {
 
   #[msg("The rent refund of the task is not writable")]
   RentRefundAccountNotWritable,
+
+  #[msg("The instruction is deprecated")]
+  Deprecated,
 }

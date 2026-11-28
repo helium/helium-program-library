@@ -947,7 +947,7 @@ describe("dc-auto-topoff", () => {
       const { supply } = await getMint(provider.connection, dcMint);
 
       await program.methods
-        .closeAutoTopOffV0()
+        .closeAutoTopOffV1()
         .accounts({
           autoTopOff,
           rentRefund: me,
@@ -962,7 +962,7 @@ describe("dc-auto-topoff", () => {
 
     it("should close the auto topoff", async () => {
       await program.methods
-        .closeAutoTopOffV0()
+        .closeAutoTopOffV1()
         .accounts({
           autoTopOff,
           rentRefund: me,
