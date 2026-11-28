@@ -40,8 +40,8 @@ export const INSTRUCTION_CU_TABLE: Record<string, number> = {
   "tdcam4m5U74pEZQrsQ7fVAav4AUXXc6z8fkhvExfRVN:34871f9c70464b03": 110885,
   // tuktuk_dca.lend_v0 (max=35294) [localnet]; checks the DCA service task
   "tdcam4m5U74pEZQrsQ7fVAav4AUXXc6z8fkhvExfRVN:e10f950c9015525e": 35294,
-  // tuktuk_dca.check_repay_v0 (max=64810) [localnet]; checks the DCA service task
-  "tdcam4m5U74pEZQrsQ7fVAav4AUXXc6z8fkhvExfRVN:98c73c1c865777ea": 64810,
+  // tuktuk_dca.check_repay_v1 (max=64810) [localnet]; checks the DCA service task
+  "tdcam4m5U74pEZQrsQ7fVAav4AUXXc6z8fkhvExfRVN:be50288ee15afd19": 64810,
   // tuktuk_dca.swap_v0 (max=33968) [localnet]; checks the DCA service task
   "tdcam4m5U74pEZQrsQ7fVAav4AUXXc6z8fkhvExfRVN:40bf7037e883ce31": 33968,
   // circuit_breaker.update_mint_windowed_breaker_v0 (n=1, med=2118, max=2118) [localnet]
@@ -345,12 +345,12 @@ export const INSTRUCTION_CU_TABLE: Record<string, number> = {
   "memMa1HG4odAFmUbGWfPwS1WWfK95k99F2YTkGvyxZr:df262bb30be50e09": 18642,
   // hexboosting.close_boost_v1 (n=1, med=3130, max=3130) [localnet]
   "hexbnKYoA2GercNNhHUCCfrTRWrHjT6ujKPXTa5NPqJ:dc96b2aac596d965": 3130,
-  // dc_auto_top.close_auto_top_off_v0: 174000 is an estimate for mainnet, where the close
+  // dc_auto_top.close_auto_top_off_v1: 174000 is an estimate for mainnet, where the close
   // burns the remaining DC first. It is not a measurement. Measured on localnet: max=112915.
   // Measured on mainnet before the burn was added: n=1, med=106264, max=138509.
-  "topqqzQZroCyRrgyM5zVq6xkFDVnfF13iixSjajydgU:c2d0b1ae6462c4d9": 174000,
-  // dc_auto_top.close_legacy_auto_top_off (max=61895) [localnet]
-  "topqqzQZroCyRrgyM5zVq6xkFDVnfF13iixSjajydgU:f894f956672a5c16": 61895,
+  "topqqzQZroCyRrgyM5zVq6xkFDVnfF13iixSjajydgU:a2776db750af1643": 174000,
+  // dc_auto_top.close_legacy_auto_top_off_v1 (max=61895) [localnet]
+  "topqqzQZroCyRrgyM5zVq6xkFDVnfF13iixSjajydgU:5e75159af8e2f7e3": 61895,
   // tuktuk_dca.initialize_dca_nested_v0 (n=1, med=88794, max=88794) [localnet]
   "tdcam4m5U74pEZQrsQ7fVAav4AUXXc6z8fkhvExfRVN:50afa90952dcb70a": 88794,
   // circuit_breaker.update_account_windowed_breaker_v0 (n=1, med=2115, max=2115) [localnet]
@@ -363,13 +363,13 @@ export const INSTRUCTION_CU_TABLE: Record<string, number> = {
   "fanqeMu3fw8R4LwKNbahPtYXJsyLL6NXyfe2BqzhfB6:f49b9aa5eb7f2cbb": 204750,
   // fanout.unstake_v0 (n=1, med=65264, max=65264) [localnet]
   "fanqeMu3fw8R4LwKNbahPtYXJsyLL6NXyfe2BqzhfB6:c72b785167076870": 65264,
-  // hpl_crons.return_pyth_task_v0 (n=2570, med=8979, max=9083); localnet max 11258
+  // hpl_crons.return_pyth_task_v1 (n=2570, med=8979, max=9083); localnet max 11258
   // after it reads the running task
-  "hcrLPFgFUY6sCUKzqLWxXx5bntDiDCrAZVcrXfx9AHu:e84f95190fa03200": 11258,
+  "hcrLPFgFUY6sCUKzqLWxXx5bntDiDCrAZVcrXfx9AHu:2b2e4d1e02dab0a3": 11258,
   // hpl_crons.requeue_entity_claim_v1 (n=3749, med=26828, max=27552)
   "hcrLPFgFUY6sCUKzqLWxXx5bntDiDCrAZVcrXfx9AHu:76852f41b6df15f5": 27474,
-  // hpl_crons.requeue_entity_claim_cron_v0 (n=2, med=222731, max=222731) [localnet]
-  "hcrLPFgFUY6sCUKzqLWxXx5bntDiDCrAZVcrXfx9AHu:3c3b1b7914ef48fa": 222731,
+  // hpl_crons.requeue_entity_claim_cron_v1 (n=2, med=222731, max=222731) [localnet]
+  "hcrLPFgFUY6sCUKzqLWxXx5bntDiDCrAZVcrXfx9AHu:7ebbabe75cc9bebf": 222731,
   // hpl_crons.requeue_wallet_claim_v0 (n=870, med=25507, max=26591)
   "hcrLPFgFUY6sCUKzqLWxXx5bntDiDCrAZVcrXfx9AHu:30728631ae0f54d1": 26461,
   // hpl_crons.close_entity_claim_cron_v0 (n=11, med=33442, max=55887)
@@ -406,10 +406,10 @@ export const INSTRUCTION_CU_TABLE: Record<string, number> = {
   "nprx42sXf5rpVnwBWEdRg1d8tuCWsTuVLys1pRWwE6p:15971c9c1db8613a": 2190,
   // hpl_crons.queue_proxy_vote_v0 (n=95, med=61130, max=71513)
   "hcrLPFgFUY6sCUKzqLWxXx5bntDiDCrAZVcrXfx9AHu:65c66c00c6a7d26b": 67013,
-  // hpl_crons.queue_relinquish_expired_vote_marker_v0 (n=14, med=93457, max=102510) [localnet]
-  "hcrLPFgFUY6sCUKzqLWxXx5bntDiDCrAZVcrXfx9AHu:a7cdabd11aa26a5c": 102510,
-  // hpl_crons.queue_relinquish_expired_proxy_vote_marker_v0 (n=15, med=78498, max=87402) [localnet]
-  "hcrLPFgFUY6sCUKzqLWxXx5bntDiDCrAZVcrXfx9AHu:20974d436927fd12": 87402,
+  // hpl_crons.queue_relinquish_expired_vote_marker_v1 (n=14, med=93457, max=102510) [localnet]
+  "hcrLPFgFUY6sCUKzqLWxXx5bntDiDCrAZVcrXfx9AHu:7b645511b9e3b40a": 102510,
+  // hpl_crons.queue_relinquish_expired_proxy_vote_marker_v1 (n=15, med=78498, max=87402) [localnet]
+  "hcrLPFgFUY6sCUKzqLWxXx5bntDiDCrAZVcrXfx9AHu:398031d2369187a5": 87402,
   // hpl_crons.close_relinquish_task_v0 (n=3, med=1583, max=1583) [localnet]
   "hcrLPFgFUY6sCUKzqLWxXx5bntDiDCrAZVcrXfx9AHu:de6b88b52b0f4359": 1583,
   // voter_stake_registry.relinquish_expired_vote_v0 (n=1810, med=7073, max=10481).
