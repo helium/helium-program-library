@@ -607,7 +607,26 @@ describe("hpl-crons", () => {
             ComputeBudgetProgram.setComputeUnitLimit({ units: 1400000 }),
           ])
           .rpcAndKeys({ skipPreflight: true });
-        return { marker: vote.pubkeys.marker!, proposal, proposalConfig };
+        // Undoing the vote removes the proposal from the position.
+        const discard = () =>
+          vsrProgram.methods
+            .relinquishVoteV1({ choice: 0 })
+            .accountsPartial({
+              registrar,
+              proposal,
+              position,
+              proposalConfig,
+              stateController: me,
+              onVoteHook: PublicKey.default,
+              rentRefund: me,
+            })
+            .rpc({ skipPreflight: true });
+        return {
+          marker: vote.pubkeys.marker!,
+          proposal,
+          proposalConfig,
+          discard,
+        };
       };
       const newProxyMarker = async () => {
         const { proposalConfig, proposal } = await initVotingProposal(
@@ -762,14 +781,18 @@ describe("hpl-crons", () => {
       // Queues relinquish tasks of one size, each for a new marker. tuktuk sizes a task up to
       // the last address its instructions use, and the address order changes from marker to
       // marker. So this simulates each task, and skips the markers whose task has another size.
+      // A skipped vote marker's vote is undone, so the position does not collect proposals.
       const sameSizeRelinquish = (
-        newMarker: () => Promise<{ marker: PublicKey }>,
+        newMarker: () => Promise<{
+          marker: PublicKey;
+          discard?: () => Promise<unknown>;
+        }>,
         relinquish: typeof voteRelinquish | typeof proxyRelinquish,
       ) => {
         let size: number | undefined;
         return async (freeTaskId: number, task: PublicKey) => {
           while (true) {
-            const { marker } = await newMarker();
+            const { marker, discard } = await newMarker();
             const queue = relinquish(
               marker,
               new anchor.BN(0),
@@ -779,6 +802,7 @@ describe("hpl-crons", () => {
             const space = await simulatedTaskSpace(queue, task);
             size ??= space;
             if (space === size) return queue.rpc({ skipPreflight: true });
+            await discard?.();
           }
         };
       };
