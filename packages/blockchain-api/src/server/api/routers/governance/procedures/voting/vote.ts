@@ -336,7 +336,7 @@ export const vote = publicProcedure.governance.vote.handler(
         if (relinquishQueueing?.kind === "queue") {
           proxyInstructions.push(
             await hplCronsProgram.methods
-              .queueRelinquishExpiredProxyVoteMarkerV0({
+              .queueRelinquishExpiredProxyVoteMarkerV1({
                 freeTaskId: task2,
                 triggerTs: endTs,
               })
@@ -393,7 +393,7 @@ export const vote = publicProcedure.governance.vote.handler(
         if (relinquishQueueing.kind === "queue") {
           instructions.push(
             await hplCronsProgram.methods
-              .queueRelinquishExpiredVoteMarkerV0({
+              .queueRelinquishExpiredVoteMarkerV1({
                 freeTaskId,
                 triggerTs: endTs,
               })

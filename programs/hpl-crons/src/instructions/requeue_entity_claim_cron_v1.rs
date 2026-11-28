@@ -13,7 +13,7 @@ use tuktuk_program::{
 use crate::{error::ErrorCode, HELIUM_TASK_QUEUE};
 
 #[derive(Accounts)]
-pub struct RequeueEntityClaimCronV0<'info> {
+pub struct RequeueEntityClaimCronV1<'info> {
   #[account(mut)]
   pub payer: Signer<'info>,
   #[account(
@@ -81,7 +81,7 @@ pub struct RequeueEntityClaimCronV0<'info> {
   pub next_schedule_task: UncheckedAccount<'info>,
 }
 
-pub fn handler(ctx: Context<RequeueEntityClaimCronV0>) -> Result<()> {
+pub fn handler(ctx: Context<RequeueEntityClaimCronV1>) -> Result<()> {
   requeue_cron_task_v1(
     CpiContext::new_with_signer(
       ctx.accounts.cron_program.to_account_info(),

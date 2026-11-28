@@ -221,15 +221,23 @@ pub mod hpl_crons {
     remove_entity_from_cron_v0::handler(ctx, args)
   }
 
-  pub fn requeue_entity_claim_cron_v0(ctx: Context<RequeueEntityClaimCronV0>) -> Result<()> {
-    requeue_entity_claim_cron_v0::handler(ctx)
+  pub fn requeue_entity_claim_cron_v0(_ctx: Context<Deprecated>) -> Result<()> {
+    err!(error::ErrorCode::Deprecated)
   }
 
-  pub fn queue_relinquish_expired_vote_marker_v0(
-    ctx: Context<QueueRelinquishExpiredVoteMarkerV0>,
-    args: QueueRelinquishExpiredVoteMarkerArgsV0,
+  pub fn requeue_entity_claim_cron_v1(ctx: Context<RequeueEntityClaimCronV1>) -> Result<()> {
+    requeue_entity_claim_cron_v1::handler(ctx)
+  }
+
+  pub fn queue_relinquish_expired_vote_marker_v0(_ctx: Context<Deprecated>) -> Result<()> {
+    err!(error::ErrorCode::Deprecated)
+  }
+
+  pub fn queue_relinquish_expired_vote_marker_v1(
+    ctx: Context<QueueRelinquishExpiredVoteMarkerV1>,
+    args: QueueRelinquishExpiredVoteMarkerArgsV1,
   ) -> Result<()> {
-    queue_relinquish_expired_vote_marker_v0::handler(ctx, args)
+    queue_relinquish_expired_vote_marker_v1::handler(ctx, args)
   }
 
   pub fn queue_resolve_proposal_v0(
@@ -252,11 +260,15 @@ pub mod hpl_crons {
     requeue_proxy_vote_v0::handler(ctx)
   }
 
-  pub fn queue_relinquish_expired_proxy_vote_marker_v0(
-    ctx: Context<QueueRelinquishExpiredProxyVoteMarkerV0>,
-    args: QueueRelinquishExpiredProxyVoteMarkerArgsV0,
+  pub fn queue_relinquish_expired_proxy_vote_marker_v0(_ctx: Context<Deprecated>) -> Result<()> {
+    err!(error::ErrorCode::Deprecated)
+  }
+
+  pub fn queue_relinquish_expired_proxy_vote_marker_v1(
+    ctx: Context<QueueRelinquishExpiredProxyVoteMarkerV1>,
+    args: QueueRelinquishExpiredProxyVoteMarkerArgsV1,
   ) -> Result<()> {
-    queue_relinquish_expired_proxy_vote_marker_v0::handler(ctx, args)
+    queue_relinquish_expired_proxy_vote_marker_v1::handler(ctx, args)
   }
 
   pub fn queue_wallet_claim_v0(
@@ -306,11 +318,15 @@ pub mod hpl_crons {
     requeue_entity_claim_v1::handler(ctx)
   }
 
-  pub fn return_pyth_task_v0(
-    ctx: Context<ReturnPythTaskV0>,
-    args: ReturnPythTaskArgsV0,
+  pub fn return_pyth_task_v0(_ctx: Context<Deprecated>) -> Result<()> {
+    err!(error::ErrorCode::Deprecated)
+  }
+
+  pub fn return_pyth_task_v1(
+    ctx: Context<ReturnPythTaskV1>,
+    args: ReturnPythTaskArgsV1,
   ) -> Result<tuktuk_program::RunTaskReturnV0> {
-    return_pyth_task_v0::handler(ctx, args)
+    return_pyth_task_v1::handler(ctx, args)
   }
 
   pub fn close_relinquish_task_v0(ctx: Context<CloseRelinquishTaskV0>) -> Result<()> {

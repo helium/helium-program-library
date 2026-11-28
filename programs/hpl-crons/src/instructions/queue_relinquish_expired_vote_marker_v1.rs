@@ -22,13 +22,13 @@ use tuktuk_program::{
 use voter_stake_registry::state::{PositionV0, VoteMarkerV0};
 
 #[derive(AnchorSerialize, AnchorDeserialize)]
-pub struct QueueRelinquishExpiredVoteMarkerArgsV0 {
+pub struct QueueRelinquishExpiredVoteMarkerArgsV1 {
   pub free_task_id: u16,
   pub trigger_ts: i64,
 }
 
 #[derive(Accounts)]
-pub struct QueueRelinquishExpiredVoteMarkerV0<'info> {
+pub struct QueueRelinquishExpiredVoteMarkerV1<'info> {
   #[account(mut)]
   pub payer: Signer<'info>,
   pub voter: Signer<'info>,
@@ -71,8 +71,8 @@ pub struct QueueRelinquishExpiredVoteMarkerV0<'info> {
 }
 
 pub fn handler(
-  ctx: Context<QueueRelinquishExpiredVoteMarkerV0>,
-  args: QueueRelinquishExpiredVoteMarkerArgsV0,
+  ctx: Context<QueueRelinquishExpiredVoteMarkerV1>,
+  args: QueueRelinquishExpiredVoteMarkerArgsV1,
 ) -> Result<()> {
   record_relinquish_task(
     ctx.accounts.relinquish_task.key(),

@@ -12,7 +12,7 @@ use crate::error::ErrorCode;
 /// Passthrough: Just returns the tasks passed to it as args.
 /// This is useful for remote transactions to schedule themselves.
 #[derive(Accounts)]
-pub struct ReturnPythTaskV0<'info> {
+pub struct ReturnPythTaskV1<'info> {
   pub task_queue: Account<'info, TaskQueueV0>,
   // The handler funds the returned task by transferring into this account, so it must be
   // writable even for direct (non-run_task) invocations built from the IDL.
@@ -36,14 +36,14 @@ fn pyth_task_url(url: &str) -> Option<(&str, u8)> {
 }
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Default)]
-pub struct ReturnPythTaskArgsV0 {
+pub struct ReturnPythTaskArgsV1 {
   pub index: u8,
   pub free_tasks: u8,
 }
 
 pub fn handler(
-  ctx: Context<ReturnPythTaskV0>,
-  args: ReturnPythTaskArgsV0,
+  ctx: Context<ReturnPythTaskV1>,
+  args: ReturnPythTaskArgsV1,
 ) -> Result<RunTaskReturnV0> {
   // A pyth verification chain hands the next step back to the queue one step at a time, so a
   // single returned task is all this instruction ever needs.

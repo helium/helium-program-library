@@ -37,7 +37,7 @@ export const requeueAutomation =
 
       const instructions = [
         await hplCronsProgram.methods
-          .requeueEntityClaimCronV0()
+          .requeueEntityClaimCronV1()
           .accounts({
             taskQueue: TASK_QUEUE_ID,
             cronJob,

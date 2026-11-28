@@ -234,7 +234,7 @@ If you are looking for a quick start guide, check out the [Getting Started](/doc
 | ---- | --------------- | ---- |
 | args | [object Object] |      |
 
-### queue_relinquish_expired_proxy_vote_marker_v0
+### queue_relinquish_expired_proxy_vote_marker_v1
 
 #### Accounts
 
@@ -255,7 +255,7 @@ If you are looking for a quick start guide, check out the [Getting Started](/doc
 | ---- | --------------- | ---- |
 | args | [object Object] |      |
 
-### queue_relinquish_expired_vote_marker_v0
+### queue_relinquish_expired_vote_marker_v1
 
 #### Accounts
 
@@ -344,7 +344,7 @@ If you are looking for a quick start guide, check out the [Getting Started](/doc
 | ---- | --------------- | ---- |
 | args | [object Object] |      |
 
-### requeue_entity_claim_cron_v0
+### requeue_entity_claim_cron_v1
 
 #### Accounts
 
@@ -440,7 +440,7 @@ If you are looking for a quick start guide, check out the [Getting Started](/doc
 | ---- | --------------- | ---- |
 | args | [object Object] |      |
 
-### return_pyth_task_v0
+### return_pyth_task_v1
 
 #### Accounts
 
@@ -854,14 +854,14 @@ undefined
 | ------------ | ---- |
 | free_task_id | u16  |
 
-### QueueRelinquishExpiredProxyVoteMarkerArgsV0
+### QueueRelinquishExpiredProxyVoteMarkerArgsV1
 
 | Field        | Type |
 | ------------ | ---- |
 | free_task_id | u16  |
 | trigger_ts   | i64  |
 
-### QueueRelinquishExpiredVoteMarkerArgsV0
+### QueueRelinquishExpiredVoteMarkerArgsV1
 
 | Field        | Type |
 | ------------ | ---- |
@@ -936,7 +936,7 @@ undefined
 | ----- | --------------- |
 | nodes | [object Object] |
 
-### ReturnPythTaskArgsV0
+### ReturnPythTaskArgsV1
 
 | Field      | Type |
 | ---------- | ---- |

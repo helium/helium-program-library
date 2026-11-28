@@ -63,7 +63,7 @@ export async function run(args: any = process.argv) {
   if (cronJobAcc.removedFromQueue) {
     await sendInstructionsWithPriorityFee(provider, [
       await program.methods
-        .requeueEntityClaimCronV0()
+        .requeueEntityClaimCronV1()
         .accounts({
           taskQueue,
           cronJob,

@@ -38,4 +38,6 @@ pub enum ErrorCode {
   InvalidPythStep,
   #[msg("The proposal is not in the Helium namespace")]
   ProposalNotInNamespace,
+  #[msg("The instruction is deprecated")]
+  Deprecated,
 }

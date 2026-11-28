@@ -435,7 +435,7 @@ describe("POST /governance/vote queues the marker's relinquish task", () => {
       const result = await voteYes();
 
       expect(relinquishInstructions(result)).to.deep.eq([
-        { name: "queueRelinquishExpiredVoteMarkerV0", remaining: [] },
+        { name: "queueRelinquishExpiredVoteMarkerV1", remaining: [] },
       ]);
     });
 
@@ -446,7 +446,7 @@ describe("POST /governance/vote queues the marker's relinquish task", () => {
 
       expect(relinquishInstructions(result)).to.deep.eq([
         {
-          name: "queueRelinquishExpiredVoteMarkerV0",
+          name: "queueRelinquishExpiredVoteMarkerV1",
           remaining: [{ pubkey: STORED_TASK.toBase58(), isWritable: false }],
         },
       ]);
@@ -472,7 +472,7 @@ describe("POST /governance/vote queues the marker's relinquish task", () => {
       const result = await voteYes();
 
       expect(relinquishInstructions(result)).to.deep.eq([
-        { name: "queueRelinquishExpiredProxyVoteMarkerV0", remaining: [] },
+        { name: "queueRelinquishExpiredProxyVoteMarkerV1", remaining: [] },
       ]);
     });
 
@@ -483,7 +483,7 @@ describe("POST /governance/vote queues the marker's relinquish task", () => {
 
       expect(relinquishInstructions(result)).to.deep.eq([
         {
-          name: "queueRelinquishExpiredProxyVoteMarkerV0",
+          name: "queueRelinquishExpiredProxyVoteMarkerV1",
           remaining: [{ pubkey: STORED_TASK.toBase58(), isWritable: false }],
         },
       ]);

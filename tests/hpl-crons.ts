@@ -66,6 +66,7 @@ import { initTestDao, initTestSubdao } from "./utils/daos";
 import { ensureVSRIdl } from "./utils/fixtures";
 import { getUnixTimestamp } from "./utils/solana";
 import { createPosition, initVotingProposal, initVsr } from "./utils/vsr";
+import { expectDeprecated } from "./utils/deprecated";
 
 describe("hpl-crons", () => {
   anchor.setProvider(anchor.AnchorProvider.local("http://127.0.0.1:8899"));
@@ -287,6 +288,17 @@ describe("hpl-crons", () => {
     }
     return queue;
   };
+
+  it("fails each deprecated v0 instruction with Deprecated", async () => {
+    for (const [name, numAccounts] of [
+      ["requeue_entity_claim_cron_v0", 15],
+      ["queue_relinquish_expired_vote_marker_v0", 10],
+      ["queue_relinquish_expired_proxy_vote_marker_v0", 8],
+      ["return_pyth_task_v0", 4],
+    ] as const) {
+      await expectDeprecated(provider, program.programId, name, numAccounts);
+    }
+  });
 
   // Regression test for the mainnet outage where queue_end_epoch blew the 32KB
   // SBF heap ("memory allocation failed, out of memory") while serializing the
@@ -707,7 +719,7 @@ describe("hpl-crons", () => {
         payer?: Keypair,
       ) =>
         program.methods
-          .queueRelinquishExpiredVoteMarkerV0({ freeTaskId, triggerTs })
+          .queueRelinquishExpiredVoteMarkerV1({ freeTaskId, triggerTs })
           .accounts({
             payer: payer?.publicKey ?? me,
             marker,
@@ -724,7 +736,7 @@ describe("hpl-crons", () => {
         payer?: Keypair,
       ) =>
         program.methods
-          .queueRelinquishExpiredProxyVoteMarkerV0({ freeTaskId, triggerTs })
+          .queueRelinquishExpiredProxyVoteMarkerV1({ freeTaskId, triggerTs })
           .accounts({
             payer: payer?.publicKey ?? me,
             marker,
@@ -1393,9 +1405,9 @@ describe("hpl-crons", () => {
               })
               .rpc({ skipPreflight: true, commitment: "confirmed" }),
           ),
-          queue_relinquish_expired_vote_marker_v0: await errorOf(
+          queue_relinquish_expired_vote_marker_v1: await errorOf(
             program.methods
-              .queueRelinquishExpiredVoteMarkerV0({ freeTaskId: 2, triggerTs })
+              .queueRelinquishExpiredVoteMarkerV1({ freeTaskId: 2, triggerTs })
               .accounts({
                 payer: me,
                 marker: voteMarker,
@@ -1405,9 +1417,9 @@ describe("hpl-crons", () => {
               })
               .rpc({ skipPreflight: true, commitment: "confirmed" }),
           ),
-          queue_relinquish_expired_proxy_vote_marker_v0: await errorOf(
+          queue_relinquish_expired_proxy_vote_marker_v1: await errorOf(
             program.methods
-              .queueRelinquishExpiredProxyVoteMarkerV0({
+              .queueRelinquishExpiredProxyVoteMarkerV1({
                 freeTaskId: 3,
                 triggerTs,
               })
@@ -1424,8 +1436,8 @@ describe("hpl-crons", () => {
         expect(refusals).to.deep.eq({
           queue_wallet_claim_v0: "InvalidTaskQueue 6007",
           queue_proxy_vote_v0: "InvalidTaskQueue 6007",
-          queue_relinquish_expired_vote_marker_v0: "InvalidTaskQueue 6007",
-          queue_relinquish_expired_proxy_vote_marker_v0: "InvalidTaskQueue 6007",
+          queue_relinquish_expired_vote_marker_v1: "InvalidTaskQueue 6007",
+          queue_relinquish_expired_proxy_vote_marker_v1: "InvalidTaskQueue 6007",
         });
         expect(
           await provider.connection.getMultipleAccountsInfo(tasks),
@@ -1578,7 +1590,7 @@ describe("hpl-crons", () => {
 
   // A pyth verification chain advances one step at a time, so the task it hands back carries a
   // fixed spawn budget rather than a caller-chosen one.
-  describe("return_pyth_task_v0", () => {
+  describe("return_pyth_task_v1", () => {
     const taskId = 20;
     let task: PublicKey;
     // Signs the remote transactions of the tasks this suite runs.
@@ -1624,7 +1636,7 @@ describe("hpl-crons", () => {
       let code: string | undefined;
       try {
         await program.methods
-          .returnPythTaskV0({ index: 0, freeTasks })
+          .returnPythTaskV1({ index: 0, freeTasks })
           .accountsPartial({ task, taskQueue, payer: me })
           .rpc();
       } catch (e: any) {
@@ -1636,7 +1648,7 @@ describe("hpl-crons", () => {
     }
 
     // Queues a task at `url` whose remote transaction, signed by `pythSigner`, calls
-    // return_pyth_task_v0 with `args`, and builds the instructions that run it. The run hands
+    // return_pyth_task_v1 with `args`, and builds the instructions that run it. The run hands
     // the task it returns the account `returnedTask`.
     const pythRun = async (
       url: string,
@@ -1670,7 +1682,7 @@ describe("hpl-crons", () => {
           const { transaction, remainingAccounts } = compileTransaction(
             [
               await program.methods
-                .returnPythTaskV0(args)
+                .returnPythTaskV1(args)
                 .accountsPartial({ task, taskQueue, payer: pythPayer })
                 .instruction(),
             ],
@@ -1744,7 +1756,7 @@ describe("hpl-crons", () => {
       expect(
         await errorOf(
           program.methods
-            .returnPythTaskV0({ index: 1, freeTasks: 1 })
+            .returnPythTaskV1({ index: 1, freeTasks: 1 })
             .accountsPartial({ task, taskQueue, payer: me })
             .rpc()
         )
@@ -2855,7 +2867,7 @@ describe("hpl-crons", () => {
     });
   });
 
-  describe("requeue_entity_claim_cron_v0", () => {
+  describe("requeue_entity_claim_cron_v1", () => {
     let queueAuthority: PublicKey;
 
     before(async () => {
@@ -2951,7 +2963,7 @@ describe("hpl-crons", () => {
       const task = await firstFreeTask(queue);
       const { nextScheduleTask } = await cronJobState(cronJob);
       await program.methods
-        .requeueEntityClaimCronV0()
+        .requeueEntityClaimCronV1()
         .accounts({
           userAuthority: user.publicKey,
           taskQueue: queue,

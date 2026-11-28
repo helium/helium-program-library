@@ -228,7 +228,7 @@ describe("estimateAutomationFunding", () => {
       taskReturnAccountFundingLamports: 0,
     });
 
-    // requeue_entity_claim_cron_v0 queues a new schedule task from the wallet.
+    // requeue_entity_claim_cron_v1 queues a new schedule task from the wallet.
     expect(estimate.rentFeeLamports).to.equal(
       requeueTaskRentLamports + minCrankRewardLamports,
     );

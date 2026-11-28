@@ -1603,7 +1603,7 @@ describe("governance", () => {
       const names = await instructionNames(data!.transactionData);
       expect(names).to.include("queueProxyVoteV0");
       expect(names).to.not.include("countProxyVoteV0");
-      expect(names).to.not.include("queueRelinquishExpiredVoteMarkerV0");
+      expect(names).to.not.include("queueRelinquishExpiredVoteMarkerV1");
 
       // #then the assign transactions submit successfully
       const sigs = await signAndSubmitTransactionData(

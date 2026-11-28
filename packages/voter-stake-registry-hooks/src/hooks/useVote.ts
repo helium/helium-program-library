@@ -290,7 +290,7 @@ export const useVote = (proposalKey: PublicKey) => {
               proxyVoteInstructions.push(
                 await hplCronsProgram.methods
                   // @ts-ignore
-                  .queueRelinquishExpiredProxyVoteMarkerV0({
+                  .queueRelinquishExpiredProxyVoteMarkerV1({
                     freeTaskId: task2,
                     triggerTs: endTs!,
                   })
@@ -351,7 +351,7 @@ export const useVote = (proposalKey: PublicKey) => {
                 if (relinquishQueueing.kind === "queue") {
                   instructions.push(
                     await hplCronsProgram.methods
-                      .queueRelinquishExpiredVoteMarkerV0({
+                      .queueRelinquishExpiredVoteMarkerV1({
                         freeTaskId: freeTaskId!,
                         triggerTs: endTs!,
                       })

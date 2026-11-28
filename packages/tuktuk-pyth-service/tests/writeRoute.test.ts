@@ -60,7 +60,7 @@ describe("POST /v1/write/:priceUpdateId", () => {
     },
     ...changes,
   });
-  // A continuation task as return_pyth_task_v0 stores it.
+  // A continuation task as return_pyth_task_v1 stores it.
   const stepTask = (query: string) =>
     remoteTask({
       transaction: {

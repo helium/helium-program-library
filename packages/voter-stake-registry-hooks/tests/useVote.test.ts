@@ -375,7 +375,7 @@ describe("useVote queues the marker's relinquish task", () => {
 
     it("names no extra account when the marker has no relinquish task", async () => {
       expect(relinquishInstructions(await voteYes(owned))).to.deep.eq([
-        { name: "queueRelinquishExpiredVoteMarkerV0", remaining: [] },
+        { name: "queueRelinquishExpiredVoteMarkerV1", remaining: [] },
       ]);
     });
 
@@ -384,7 +384,7 @@ describe("useVote queues the marker's relinquish task", () => {
 
       expect(relinquishInstructions(await voteYes(owned))).to.deep.eq([
         {
-          name: "queueRelinquishExpiredVoteMarkerV0",
+          name: "queueRelinquishExpiredVoteMarkerV1",
           remaining: [{ pubkey: STORED_TASK.toBase58(), isWritable: false }],
         },
       ]);
@@ -410,7 +410,7 @@ describe("useVote queues the marker's relinquish task", () => {
 
     it("names no extra account when the marker has no relinquish task", async () => {
       expect(relinquishInstructions(await voteYes(proxied))).to.deep.eq([
-        { name: "queueRelinquishExpiredProxyVoteMarkerV0", remaining: [] },
+        { name: "queueRelinquishExpiredProxyVoteMarkerV1", remaining: [] },
       ]);
     });
 
@@ -419,7 +419,7 @@ describe("useVote queues the marker's relinquish task", () => {
 
       expect(relinquishInstructions(await voteYes(proxied))).to.deep.eq([
         {
-          name: "queueRelinquishExpiredProxyVoteMarkerV0",
+          name: "queueRelinquishExpiredProxyVoteMarkerV1",
           remaining: [{ pubkey: STORED_TASK.toBase58(), isWritable: false }],
         },
       ]);

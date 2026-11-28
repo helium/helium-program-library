@@ -264,7 +264,7 @@ async function processVaaInstructions(
     let requeueInstruction: TransactionInstruction | null = null;
     if (!isLastInstruction) {
       requeueInstruction = await hplCronsProgram.methods
-        .returnPythTaskV0({
+        .returnPythTaskV1({
           index: nextIndex,
           // If next time we're at the last instruction, we don't need to requeue
           freeTasks: nextIndex + 1 >= allInstructions.length ? 0 : 1,
@@ -355,7 +355,7 @@ async function processVaaInstructions(
       if (!isLastInstruction) {
         instructions.push({
           instruction: await hplCronsProgram.methods
-            .returnPythTaskV0({
+            .returnPythTaskV1({
               index: currentIndex,
               freeTasks: currentIndex + 1 >= allInstructions.length ? 0 : 1,
             })
