@@ -952,7 +952,11 @@ describe("hpl-crons", () => {
         const payer = Keypair.generate();
         await fund(payer.publicKey, LAMPORTS_PER_SOL);
         const vote = await newVoteMarker();
-        await queueVoteRelinquish(vote.marker, new anchor.BN(0), payer);
+        const queued = await queueVoteRelinquish(
+          vote.marker,
+          new anchor.BN(0),
+          payer
+        );
 
         const relinquishTask = relinquishTaskKey(vote.marker);
         const info = await provider.connection.getAccountInfo(relinquishTask);
@@ -961,7 +965,11 @@ describe("hpl-crons", () => {
         expect(info!.lamports).to.eq(await rent(165));
 
         const close = (
-          accounts: { marker?: PublicKey; rentRefund?: PublicKey } = {},
+          accounts: {
+            marker?: PublicKey;
+            rentRefund?: PublicKey;
+            task?: PublicKey;
+          } = {}
         ) =>
           program.methods
             .closeRelinquishTaskV0()
@@ -969,6 +977,8 @@ describe("hpl-crons", () => {
               relinquishTask,
               marker: vote.marker,
               rentRefund: payer.publicKey,
+              task: queued.task,
+              taskQueue,
               ...accounts,
             })
             .rpc({ skipPreflight: true, commitment: "confirmed" });
@@ -986,13 +996,26 @@ describe("hpl-crons", () => {
             rentRefund: me,
           })
           .rpc({ skipPreflight: true });
-        // The account closes only for its own marker and to its own rent refund.
+        // The account closes only for its own marker and task, and to its own rent refund.
         expect(await errorOf(close({ rentRefund: me }))).to.eq(
           "RequireKeysEqViolated 2502",
         );
         expect(
           await errorOf(close({ marker: Keypair.generate().publicKey })),
         ).to.eq("RequireKeysEqViolated 2502");
+        expect(
+          await errorOf(close({ task: Keypair.generate().publicKey }))
+        ).to.eq("RequireKeysEqViolated 2502");
+        // The account stays while its task is queued.
+        expect(await errorOf(close())).to.eq("RelinquishTaskQueued 6012");
+        await tuktukProgram.methods
+          .dequeueTaskV0()
+          .accountsPartial({
+            task: queued.task,
+            taskQueue,
+            rentRefund: queued.rentRefund,
+          })
+          .rpc({ skipPreflight: true, commitment: "confirmed" });
         const payerBalance = await balance(payer.publicKey);
         await close();
 
@@ -1111,30 +1134,36 @@ describe("hpl-crons", () => {
         ]);
       });
 
-      it("runs a relinquish task after someone else closed its relinquish task account", async () => {
+      it("keeps a relinquish task account from someone else's close while its task is queued", async () => {
         const left: boolean[][] = [];
         for (const { marker, task, relinquish } of await endedWithRelinquishTask()) {
           const accounts = [marker, relinquishTaskKey(marker), task];
           await relinquish();
-          await program.methods
-            .closeRelinquishTaskV0()
-            .accounts({
-              relinquishTask: relinquishTaskKey(marker),
-              marker,
-              rentRefund: me,
-            })
-            .rpc({ skipPreflight: true });
+          expect(
+            await errorOf(
+              program.methods
+                .closeRelinquishTaskV0()
+                .accounts({
+                  relinquishTask: relinquishTaskKey(marker),
+                  marker,
+                  rentRefund: me,
+                  task,
+                  taskQueue,
+                })
+                .rpc({ skipPreflight: true, commitment: "confirmed" })
+            )
+          ).to.eq("RelinquishTaskQueued 6012");
           left.push(await exist(accounts));
           await run(task);
           left.push(await exist(accounts));
         }
 
-        // For the vote marker and for the proxy marker: only the task is left before it runs,
-        // and the run leaves nothing.
+        // For the vote marker and for the proxy marker: the relinquish task account and the
+        // task are left before the task runs, and the run leaves nothing.
         expect(left).to.deep.eq([
-          [false, false, true],
+          [false, true, true],
           [false, false, false],
-          [false, false, true],
+          [false, true, true],
           [false, false, false],
         ]);
       });

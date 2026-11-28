@@ -90,6 +90,8 @@ pub fn handler(
           relinquish_task: ctx.accounts.relinquish_task.key(),
           marker: ctx.accounts.marker.key(),
           rent_refund: ctx.accounts.relinquish_task.rent_refund,
+          task: ctx.accounts.task.key(),
+          task_queue: ctx.accounts.task_queue.key(),
         }
         .to_account_metas(None)
         .to_vec(),
