@@ -86,6 +86,7 @@ import {
   BUBBLEGUM_PROGRAM_ID,
   NOOP_PROGRAM_ID,
 } from "../packages/welcome-pack-sdk/src/functions/initializeWelcomePack";
+import { expectDeprecated } from "./utils/deprecated";
 
 chai.use(chaiAsPromised);
 const { expect } = chai;
@@ -295,6 +296,10 @@ describe("welcome-pack", () => {
         getAssetProofFn,
       })
     ).rpc({ skipPreflight: true });
+  });
+
+  it("fails claim_welcome_pack_v0 with Deprecated", async () => {
+    await expectDeprecated(provider, welcomePackProgram.programId, "claim_welcome_pack_v0", 20);
   });
 
   describe("with a welcome pack", () => {

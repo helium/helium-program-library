@@ -38,6 +38,10 @@ pub mod welcome_pack {
     initialize_welcome_pack_v0::handler(ctx, args)
   }
 
+  pub fn claim_welcome_pack_v0(_ctx: Context<Deprecated>) -> Result<()> {
+    err!(error::ErrorCode::Deprecated)
+  }
+
   pub fn claim_welcome_pack_v1<'info>(
     ctx: Context<'_, '_, '_, 'info, ClaimWelcomePackV1<'info>>,
     args: ClaimWelcomePackArgsV1,
