@@ -349,6 +349,8 @@ export const INSTRUCTION_CU_TABLE: Record<string, number> = {
   // burns the remaining DC first. It is not a measurement. Measured on localnet: max=112915.
   // Measured on mainnet before the burn was added: n=1, med=106264, max=138509.
   "topqqzQZroCyRrgyM5zVq6xkFDVnfF13iixSjajydgU:a2776db750af1643": 174000,
+  // dc_auto_top.close_auto_top_off_v0 (deprecated; empty DC accounts only) (n=1, med=106264, max=138509)
+  "topqqzQZroCyRrgyM5zVq6xkFDVnfF13iixSjajydgU:c2d0b1ae6462c4d9": 138509,
   // dc_auto_top.close_legacy_auto_top_off_v1 (max=61895) [localnet]
   "topqqzQZroCyRrgyM5zVq6xkFDVnfF13iixSjajydgU:5e75159af8e2f7e3": 61895,
   // tuktuk_dca.initialize_dca_nested_v0 (n=1, med=88794, max=88794) [localnet]

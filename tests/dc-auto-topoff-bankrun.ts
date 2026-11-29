@@ -715,8 +715,7 @@ describe("dc-auto-topoff under bankrun", () => {
     return perOrder.muln(100);
   }
 
-  it("fails each deprecated close instruction with Deprecated", async () => {
-    await expectDeprecated(provider, program.programId, "close_auto_top_off_v0", 20);
+  it("fails the deprecated legacy close instruction with Deprecated", async () => {
     await expectDeprecated(provider, program.programId, "close_legacy_auto_top_off", 9);
   });
 
@@ -1824,7 +1823,7 @@ describe("dc-auto-topoff under bankrun", () => {
      * without one. The close parses the dao and its HNT mint and closes the HNT and DC accounts,
      * so each is a real account.
      */
-    async function closableAutoTopOff(payer?: Keypair) {
+    async function closableAutoTopOff(payer?: Keypair, dcBalance = 0n) {
       const [autoTopOff] = autoTopOffKey(DELEGATED_DATA_CREDITS, me);
       const { autoTopOff: created } = await autoTopOffWith(
         50_000_000,
@@ -1840,7 +1839,7 @@ describe("dc-auto-topoff under bankrun", () => {
           hntAccount: await ataWith(MAINNET_HNT_MINT, autoTopOff, 0n),
           escrowAccount: ESCROW_ACCOUNT,
           circuitBreaker: CIRCUIT_BREAKER,
-          dcAccount: await ataWith(await createMint(0), autoTopOff, 0n),
+          dcAccount: await ataWith(await createMint(0), autoTopOff, dcBalance),
         }
       );
       expect(created.toBase58()).to.equal(autoTopOff.toBase58());
@@ -1881,6 +1880,38 @@ describe("dc-auto-topoff under bankrun", () => {
         })
         .remainingAccounts(remainingAccounts)
         .rpc();
+
+    describe("with the deprecated close_auto_top_off_v0", () => {
+      const closeTopOffV0 = (autoTopOff: PublicKey) =>
+        program.methods
+          .closeAutoTopOffV0()
+          .accounts({
+            autoTopOff,
+            rentRefund: me,
+            hntMint: MAINNET_HNT_MINT,
+          })
+          .rpc();
+
+      it("closes a top off whose DC account is empty", async () => {
+        const autoTopOff = await closableAutoTopOff();
+        const { nextTask, nextHntTask, dcAccount } =
+          await program.account.autoTopOffV0.fetch(autoTopOff);
+
+        await closeTopOffV0(autoTopOff);
+
+        expect(await readAccount(ctx, nextTask)).to.equal(null);
+        expect(await readAccount(ctx, nextHntTask)).to.equal(null);
+        expect(await readAccount(ctx, dcAccount)).to.equal(null);
+        expect(await readAccount(ctx, autoTopOff)).to.equal(null);
+      });
+
+      it("fails with DcBalanceRequiresV1 when the DC account holds a balance", async () => {
+        const autoTopOff = await closableAutoTopOff(undefined, 1n);
+
+        await expectError("DcBalanceRequiresV1", closeTopOffV0(autoTopOff));
+        expect(await readAccount(ctx, autoTopOff)).to.not.equal(null);
+      });
+    });
 
     it("refunds tasks the authority queued with no remaining account", async () => {
       const autoTopOff = await closableAutoTopOff();

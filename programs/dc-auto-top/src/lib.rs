@@ -67,8 +67,10 @@ pub mod dc_auto_top {
     instructions::update_auto_top_off_v0::handler(ctx, args)
   }
 
-  pub fn close_auto_top_off_v0(_ctx: Context<Deprecated>) -> Result<()> {
-    err!(errors::ErrorCode::Deprecated)
+  pub fn close_auto_top_off_v0<'info>(
+    ctx: Context<'_, '_, '_, 'info, CloseAutoTopOffV0<'info>>,
+  ) -> Result<()> {
+    instructions::close_auto_top_off_v0::handler(ctx)
   }
 
   pub fn close_auto_top_off_v1<'info>(

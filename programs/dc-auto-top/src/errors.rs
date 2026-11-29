@@ -49,4 +49,7 @@ pub enum ErrorCode {
 
   #[msg("The instruction is deprecated")]
   Deprecated,
+
+  #[msg("The DC account holds a balance; close with close_auto_top_off_v1")]
+  DcBalanceRequiresV1,
 }

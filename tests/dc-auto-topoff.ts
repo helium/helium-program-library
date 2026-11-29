@@ -946,6 +946,18 @@ describe("dc-auto-topoff", () => {
       );
       const { supply } = await getMint(provider.connection, dcMint);
 
+      // The deprecated V0 cannot close a DC account that holds a balance.
+      await expectAnchorError(
+        program.methods
+          .closeAutoTopOffV0()
+          .accounts({
+            autoTopOff,
+            rentRefund: me,
+          })
+          .rpc(),
+        "DcBalanceRequiresV1"
+      );
+
       await program.methods
         .closeAutoTopOffV1()
         .accounts({
