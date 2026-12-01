@@ -973,6 +973,16 @@ describe("dc-auto-topoff", () => {
       );
     });
 
+    it("closes a top off with no DCA through the deprecated V0", async () => {
+      await program.methods
+        .closeAutoTopOffV0()
+        .accounts({ autoTopOff, rentRefund: me })
+        .rpc({ skipPreflight: true });
+
+      expect(await program.account.autoTopOffV0.fetchNullable(autoTopOff)).to.be
+        .null;
+    });
+
     it("should close the auto topoff", async () => {
       await program.methods
         .closeAutoTopOffV1()

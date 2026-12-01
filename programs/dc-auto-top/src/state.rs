@@ -1,5 +1,21 @@
 use anchor_lang::prelude::*;
 
+/// The `dca` value initialize_auto_top_off_v0 records. It is seeded with the DC mint, so no DCA
+/// lives there: a top off still holding it has not had its refill leg record a DCA.
+pub fn initial_dca(auto_top_off: &Pubkey, dc_mint: &Pubkey, hnt_mint: &Pubkey) -> Pubkey {
+  Pubkey::find_program_address(
+    &[
+      b"dca",
+      auto_top_off.as_ref(),
+      dc_mint.as_ref(),
+      hnt_mint.as_ref(),
+      0_u16.to_le_bytes().as_ref(),
+    ],
+    &tuktuk_dca::ID,
+  )
+  .0
+}
+
 #[account(zero_copy)]
 pub struct AutoTopOffV0 {
   pub authority: Pubkey,

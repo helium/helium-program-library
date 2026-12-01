@@ -367,7 +367,14 @@ describe("dc-auto-topoff under bankrun", () => {
       dcaSwapAmount: new anchor.BN(250_000000),
       dcaIntervalSeconds: new anchor.BN(300),
       dcaInputPriceOracle: USDC_PRICE_FEED,
-      dca: PublicKey.default,
+      // What initialize_auto_top_off_v0 records: the index 0 address seeded with the DC mint,
+      // where no DCA lives.
+      dca: dcaKey(
+        autoTopOff,
+        (fieldOverrides.dcMint as PublicKey) ?? PublicKey.default,
+        (fieldOverrides.hntMint as PublicKey) ?? hntMint,
+        0
+      )[0],
       // Nothing is scheduled yet; schedule_task_v0 below records both times.
       nextTaskTime: new anchor.BN(0),
       nextHntTaskTime: new anchor.BN(0),

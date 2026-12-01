@@ -100,12 +100,18 @@ pub fn handler<'info>(ctx: Context<'_, '_, '_, 'info, CloseAutoTopOffV0<'info>>)
     ErrorCode::DcBalanceRequiresV1
   );
   // V0 cannot read the DCA, and closing the auto top off strands an open DCA's input. V1
-  // checks that it is closed.
+  // checks that it is closed. V0 closes only a top off with no DCA recorded.
+  let auto_top_off = ctx.accounts.auto_top_off.load()?;
   require!(
-    ctx.accounts.auto_top_off.load()?.dca == Pubkey::default(),
+    auto_top_off.dca == Pubkey::default()
+      || auto_top_off.dca
+        == initial_dca(
+          &ctx.accounts.auto_top_off.key(),
+          &auto_top_off.dc_mint,
+          &auto_top_off.hnt_mint,
+        ),
     ErrorCode::DcaRequiresV1
   );
-  let auto_top_off = ctx.accounts.auto_top_off.load()?;
   let queue_authority_bump = auto_top_off.queue_authority_bump;
   let remaining_hnt_balance = ctx.accounts.hnt_account.amount;
   let delegated_data_credits = auto_top_off.delegated_data_credits;

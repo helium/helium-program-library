@@ -149,17 +149,11 @@ pub fn handler(
     dca_interval_seconds: args.dca_interval_seconds,
     dca_input_price_oracle: ctx.accounts.dca_input_price_oracle.key(),
     dca_url,
-    dca: Pubkey::find_program_address(
-      &[
-        b"dca",
-        ctx.accounts.auto_top_off.key().as_ref(),
-        ctx.accounts.data_credits.dc_mint.as_ref(),
-        ctx.accounts.data_credits.hnt_mint.as_ref(),
-        0_u16.to_le_bytes().as_ref(),
-      ],
-      &tuktuk_dca::ID,
-    )
-    .0,
+    dca: initial_dca(
+      &ctx.accounts.auto_top_off.key(),
+      &ctx.accounts.data_credits.dc_mint,
+      &ctx.accounts.data_credits.hnt_mint,
+    ),
     dca_index: 0,
     reserved: [0; 4],
     // Neither leg is scheduled yet; schedule_task_v0 records both times when it queues them.
