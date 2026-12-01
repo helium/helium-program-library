@@ -164,13 +164,16 @@ async function processVaaInstructions(
     return reply.status(400).send({ message: "Step out of range" });
   }
 
-  // Continuation pre-flight: if the encoded VAA account is gone, another chain
-  // consumed it and our remaining instructions are a foregone failure — bail
-  // with a no-op memo tx so tuktuk doesn't burn retries. A wrong *status* is
-  // NOT trusted here: our RPC has been observed lagging >10s on account reads,
-  // so status mismatches are logged and left to the turner's simulation.
+  // Continuation pre-flight: if the encoded VAA account is gone, or another
+  // chain has moved it out of Writing, our remaining instructions are a
+  // foregone failure — bail with a no-op memo tx so tuktuk doesn't burn
+  // retries. Our RPC has been observed lagging >10s on account reads, so a
+  // wrong *status* is trusted only once the task is older than the stale-read
+  // window; before that it is logged and left to the turner's simulation.
   if (index > 0) {
     const onlyPriceUpdateLeft = index === allInstructions.length - 1;
+    const queuedAgoSecs =
+      Math.floor(Date.now() / 1000) - taskQueuedAt.toNumber();
 
     let accountInfo = await deps.connection.getAccountInfo(tuktukEncodedVaa);
 
@@ -178,8 +181,6 @@ async function processVaaInstructions(
     // create (the continuation task is queued by the same transaction). If the
     // task was queued moments ago, re-poll before concluding it's gone.
     if (!accountInfo) {
-      const queuedAgoSecs =
-        Math.floor(Date.now() / 1000) - taskQueuedAt.toNumber();
       if (queuedAgoSecs < STALE_READ_WINDOW_SECS) {
         const deadline = Date.now() + PREFLIGHT_POLL_TIMEOUT_MS;
         while (!accountInfo && Date.now() < deadline) {
@@ -209,14 +210,26 @@ async function processVaaInstructions(
 
     const status = accountInfo.data[ENCODED_VAA_STATUS_OFFSET];
     if (!onlyPriceUpdateLeft && status !== ENCODED_VAA_STATUS_WRITING) {
-      // Serve the writes anyway: our RPC has been observed lagging >10s on
-      // account reads, while the crank turner simulates against its own RPC
-      // with a fresh view. If the state is genuinely wrong the sim fails and
-      // the turner retries; bailing here on a stale read costs the whole tick.
       const statusName =
         status === ENCODED_VAA_STATUS_VERIFIED
           ? "Verified"
           : `status=${status}`;
+      // Past the stale-read window the status is real: a newer chain re-used
+      // this feed's account, and these writes can never land.
+      if (queuedAgoSecs >= STALE_READ_WINDOW_SECS) {
+        return sendMemoResponse(
+          reply,
+          task,
+          taskQueuedAt,
+          tuktukProgram,
+          `pyth: encoded VAA ${tuktukEncodedVaa.toBase58()} reads ${statusName}, not Writing; another chain re-used it`,
+          deps.keypair,
+        );
+      }
+      // Serve the writes anyway: our RPC has been observed lagging >10s on
+      // account reads, while the crank turner simulates against its own RPC
+      // with a fresh view. If the state is genuinely wrong the sim fails and
+      // the turner retries; bailing here on a stale read costs the whole tick.
       request.log.warn(
         `pyth: encoded VAA ${tuktukEncodedVaa.toBase58()} reads ${statusName}, not Writing; serving writes and deferring to turner simulation`,
       );

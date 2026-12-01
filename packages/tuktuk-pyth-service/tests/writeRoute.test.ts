@@ -277,6 +277,64 @@ describe("POST /v1/write/:priceUpdateId", () => {
     expect(res.json()).to.not.have.property("signature");
   });
 
+  // An encoded VAA account a newer chain has already moved to Verified.
+  const verifiedVaa = () => ({
+    data: Buffer.from([0, 0, 0, 0, 0, 0, 0, 0, 2]),
+  });
+  const decodeRemote = (res: any) =>
+    tuktukProgram.coder.accounts.decode(
+      "remoteTaskTransactionV0",
+      Buffer.from(res.json().transaction, "base64"),
+    );
+
+  it("ends an old continuation with a memo when its encoded VAA is not Writing", async () => {
+    // Queued 120 s ago: past the stale-read window, so the status is real.
+    storedTask = stepTask("?i=1");
+    encodedVaa = verifiedVaa();
+
+    const res = await post(pathFor(priceAccount, "?i=1"));
+
+    expect(res.statusCode).to.equal(200);
+    const body = res.json();
+    const remote = decodeRemote(res);
+    expect(remote.transaction.instructions).to.have.length(1);
+    const [memo] = remote.transaction.instructions;
+    expect(body.remaining_accounts[memo.programIdIndex].pubkey).to.equal(
+      "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
+    );
+    expect(Buffer.from(memo.data).toString("utf8")).to.contain(
+      "reads Verified, not Writing",
+    );
+  });
+
+  it("serves the writes of a recent continuation whose encoded VAA is not Writing", async () => {
+    // Queued 10 s ago: inside the stale-read window, so the read may lag.
+    storedTask = {
+      ...stepTask("?i=1"),
+      queuedAt: new BN(Math.floor(Date.now() / 1000) - 10),
+    };
+    encodedVaa = verifiedVaa();
+
+    const res = await post(pathFor(priceAccount, "?i=1"));
+
+    expect(res.statusCode).to.equal(200);
+    expect(
+      decodeRemote(res).transaction.instructions.map((ix: any) => [...ix.data]),
+    ).to.deep.equal([[2], [3]]);
+  });
+
+  it("serves the price update when it is the only step left, whatever the status", async () => {
+    storedTask = stepTask("?i=2");
+    encodedVaa = verifiedVaa();
+
+    const res = await post(pathFor(priceAccount, "?i=2"));
+
+    expect(res.statusCode).to.equal(200);
+    expect(
+      decodeRemote(res).transaction.instructions.map((ix: any) => [...ix.data]),
+    ).to.deep.equal([[3]]);
+  });
+
   it("ends the chain with a memo when a step fits no transaction", async () => {
     // The second step is larger than a remote task transaction can be.
     vaaInstructions = [
