@@ -52,4 +52,10 @@ pub enum ErrorCode {
 
   #[msg("The DC account holds a balance; close with close_auto_top_off_v1")]
   DcBalanceRequiresV1,
+
+  #[msg("The auto top off has run a DCA; close with close_auto_top_off_v1")]
+  DcaRequiresV1,
+
+  #[msg("The DCA of the auto top off is open; close it with close_dca_v0 first")]
+  DcaStillOpen,
 }

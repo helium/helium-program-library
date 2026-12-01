@@ -95,6 +95,64 @@ pub struct TopOffHntV0<'info> {
   pub dca_custom_signer: Signer<'info>,
 }
 
+/// The lamports the auto top off sends the custom signer so that it holds `total_rent`. The
+/// signer is shared across top-offs, so it never ends the run holding fewer lamports than its
+/// own rent exemption `r0`, other than none.
+fn dca_rent_needed(total_rent: u64, signer_lamports: u64, r0: u64) -> u64 {
+  if signer_lamports > total_rent && signer_lamports - total_rent < r0 {
+    total_rent + r0 - signer_lamports
+  } else {
+    total_rent.saturating_sub(signer_lamports)
+  }
+}
+
+/// The most orders, at most `orders`, whose rent the auto top off can pay from `spendable`,
+/// with the lamports it sends. Each order after the first holds one crank reward. None when
+/// not even one order fits.
+pub fn fit_dca_orders(
+  orders: u32,
+  base_rent: u64,
+  min_crank_reward: u64,
+  signer_lamports: u64,
+  spendable: u64,
+  r0: u64,
+) -> Option<(u32, u64)> {
+  let total = |orders: u32| {
+    min_crank_reward
+      .checked_mul(u64::from(orders.saturating_sub(1)))
+      .and_then(|crank_funds| crank_funds.checked_add(base_rent))
+  };
+  let fits = |orders: u32| {
+    let needed = dca_rent_needed(total(orders)?, signer_lamports, r0);
+    (needed <= spendable).then_some((orders, needed))
+  };
+  if orders == 0 {
+    return None;
+  }
+  // The total rent rises with the count, so the most orders the lamports cover is the first
+  // cap.
+  let available = spendable.saturating_add(signer_lamports);
+  let mut most = orders;
+  if min_crank_reward > 0 {
+    let over = available.checked_sub(base_rent)?;
+    most = most.min(u32::try_from(over / min_crank_reward + 1).unwrap_or(u32::MAX));
+  }
+  if let Some(fit) = fits(most) {
+    return Some(fit);
+  }
+  // There the total leaves the signer above zero but below `r0`, and the top-up to `r0` costs
+  // more than `spendable`. Fewer orders leave the signer at `r0` or more.
+  if min_crank_reward == 0 {
+    return None;
+  }
+  let below = available.checked_sub(r0)?.checked_sub(base_rent)?;
+  let fewer = (most - 1).min(u32::try_from(below / min_crank_reward + 1).unwrap_or(u32::MAX));
+  if fewer == 0 {
+    return None;
+  }
+  fits(fewer)
+}
+
 pub fn verify_running_in_tuktuk(
   instruction_sysvar: AccountInfo,
   task_id: Pubkey,
@@ -357,29 +415,23 @@ pub fn handler<'info>(
       let signer_lamports = ctx.accounts.dca_custom_signer.lamports();
       let spendable = auto_top_off_info.lamports().saturating_sub(min_rent_exempt);
 
-      // The order count is capped to the crank rewards the SOL pays for, so a short balance
-      // buys fewer orders rather than skipping the DCA.
-      let base_rent = dca_rent + ata_rent;
-      let available = spendable.saturating_add(signer_lamports);
-      if min_crank_reward > 0 && available >= base_rent {
-        let payable = ((available - base_rent) / min_crank_reward).saturating_add(1);
-        orders = orders.min(u32::try_from(payable).unwrap_or(u32::MAX));
-      }
-
-      // The DCA pays the crank reward of each order after the first, and holds those rewards
-      // from the start.
-      let crank_funds = min_crank_reward
-        .checked_mul(u64::from(orders.saturating_sub(1)))
-        .ok_or(ErrorCode::ArithmeticError)?;
-
-      let total_rent = dca_rent + ata_rent + crank_funds;
-      // The custom signer is shared across top-offs, so it never ends the run holding fewer
-      // lamports than its own rent exemption, other than none.
+      // The order count is capped to what the SOL pays for, so a short balance buys fewer
+      // orders rather than skipping the DCA.
       let r0 = Rent::get()?.minimum_balance(0);
-      let rent_needed = if signer_lamports > total_rent && signer_lamports - total_rent < r0 {
-        total_rent + r0 - signer_lamports
-      } else {
-        total_rent.saturating_sub(signer_lamports)
+      let fit = fit_dca_orders(
+        orders,
+        dca_rent + ata_rent,
+        min_crank_reward,
+        signer_lamports,
+        spendable,
+        r0,
+      );
+      let (rent_ok, rent_needed) = match fit {
+        Some((fit_orders, rent_needed)) => {
+          orders = fit_orders;
+          (true, rent_needed)
+        }
+        None => (false, dca_rent + ata_rent),
       };
 
       // Rent is all-or-nothing, so it is checked rather than debited: debiting past the
@@ -389,10 +441,9 @@ pub fn handler<'info>(
       // A DCA refunds only its two rents to the custom signer when it drains and closes. The
       // crank rewards go to the queue, so each run draws `(orders - 1) * min_crank_reward`
       // again. An abandoned DCA never refunds, so each replacement draws fresh rent from here.
-      let rent_ok = spendable >= rent_needed;
       if !rent_ok {
         msg!(
-          "Skipping DCA: needs {} lamports rent, {} available above rent exemption",
+          "Skipping DCA: needs at least {} lamports rent, {} available above rent exemption",
           rent_needed,
           spendable
         );
@@ -501,4 +552,76 @@ pub fn handler<'info>(
     tasks,
     accounts: vec![],
   })
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  const R0: u64 = 890_880;
+  const BASE: u64 = 3_000_000;
+  const CRANK: u64 = 10_000;
+
+  /// The most orders that fit, found by trying each count.
+  fn brute(orders: u32, base: u64, crank: u64, signer: u64, spendable: u64) -> Option<(u32, u64)> {
+    (1..=orders).rev().find_map(|o| {
+      let needed = dca_rent_needed(base + crank * u64::from(o - 1), signer, R0);
+      (needed <= spendable).then_some((o, needed))
+    })
+  }
+
+  #[test]
+  fn fits_fewer_orders_when_the_signer_would_end_below_its_rent() {
+    // 10 orders need the signer topped up to r0, and nothing is spendable. One order leaves
+    // the signer at r0 and needs nothing.
+    let total_10 = BASE + CRANK * 9;
+    for signer in [total_10, total_10 + R0 - 1, total_10 + R0, BASE + R0] {
+      assert_eq!(
+        fit_dca_orders(10, BASE, CRANK, signer, 0, R0),
+        brute(10, BASE, CRANK, signer, 0),
+        "signer {signer}"
+      );
+    }
+    assert_eq!(
+      fit_dca_orders(10, BASE, CRANK, BASE + R0, 0, R0),
+      Some((1, 0))
+    );
+  }
+
+  #[test]
+  fn skips_when_no_order_fits() {
+    assert_eq!(fit_dca_orders(10, BASE, CRANK, BASE - 1, 0, R0), None);
+    assert_eq!(fit_dca_orders(10, BASE, CRANK, BASE + 1, 0, R0), None);
+    assert_eq!(fit_dca_orders(0, BASE, CRANK, BASE + R0, R0, R0), None);
+  }
+
+  #[test]
+  fn matches_trying_each_count() {
+    let crank_rewards = [0, 1, 7_000, 300_000];
+    let balances = [
+      0,
+      1,
+      R0 - 1,
+      R0,
+      R0 + 1,
+      BASE,
+      BASE + R0 - 1,
+      BASE + R0,
+      BASE + 5 * R0,
+    ];
+    for &crank in &crank_rewards {
+      for &signer in &balances {
+        for &spendable in &balances {
+          for offset in [0, 1, 50_000, 450_000] {
+            let signer = signer + offset;
+            assert_eq!(
+              fit_dca_orders(12, BASE, crank, signer, spendable, R0),
+              brute(12, BASE, crank, signer, spendable),
+              "crank {crank} signer {signer} spendable {spendable}"
+            );
+          }
+        }
+      }
+    }
+  }
 }

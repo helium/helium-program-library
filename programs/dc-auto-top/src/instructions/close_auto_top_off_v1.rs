@@ -21,7 +21,10 @@ use tuktuk_program::{
   TaskQueueAuthorityV0,
 };
 
-use crate::{auto_top_off_seeds, queue_authority_seeds, rent_refund_account, state::*, task_names};
+use crate::{
+  auto_top_off_seeds, errors::ErrorCode, queue_authority_seeds, rent_refund_account, state::*,
+  task_names,
+};
 
 #[derive(Accounts)]
 pub struct CloseAutoTopOffV1<'info> {
@@ -102,6 +105,10 @@ pub struct CloseAutoTopOffV1<'info> {
   #[account(mut)]
   pub dc_mint: Box<Account<'info, Mint>>,
   pub data_credits_program: Program<'info, DataCredits>,
+  /// CHECK: The last DCA the auto top off started, or the default key when it started none.
+  /// The handler requires it closed.
+  #[account(address = auto_top_off.load()?.dca)]
+  pub dca: UncheckedAccount<'info>,
 }
 
 /// DC does not transfer, so a DC account's balance is burned before the account closes.
@@ -125,6 +132,11 @@ pub fn burn_dc_balance<'info>(
 }
 
 pub fn handler<'info>(ctx: Context<'_, '_, '_, 'info, CloseAutoTopOffV1<'info>>) -> Result<()> {
+  // Only this account can close the DCA, so closing it first would strand the DCA's input.
+  require!(
+    ctx.accounts.dca.key() == Pubkey::default() || ctx.accounts.dca.data_is_empty(),
+    ErrorCode::DcaStillOpen
+  );
   let auto_top_off = ctx.accounts.auto_top_off.load()?;
   let queue_authority_bump = auto_top_off.queue_authority_bump;
   let remaining_hnt_balance = ctx.accounts.hnt_account.amount;

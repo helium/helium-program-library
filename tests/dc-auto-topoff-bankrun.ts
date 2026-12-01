@@ -817,6 +817,58 @@ describe("dc-auto-topoff under bankrun", () => {
       expect(await readAccount(ctx, dca)).to.equal(null);
     });
 
+    /**
+     * The closes parse the dao and its HNT mint and close the HNT and DC accounts, so point the
+     * top off at real ones. The DCA leg is done with the test HNT mint by then.
+     */
+    async function makeClosable() {
+      const state = await program.account.autoTopOffV0.fetch(autoTopOff);
+      const info = (await provider.connection.getAccountInfo(autoTopOff))!;
+      const data = await program.coder.accounts.encode("autoTopOffV0", {
+        ...state,
+        dataCredits: DATA_CREDITS,
+        subDao: SUB_DAO,
+        dao: DAO,
+        dcMint: DC_MINT,
+        hntMint: MAINNET_HNT_MINT,
+        hntAccount: await ataWith(MAINNET_HNT_MINT, autoTopOff, 0n),
+        escrowAccount: ESCROW_ACCOUNT,
+        circuitBreaker: CIRCUIT_BREAKER,
+        dcAccount: await ataWith(await createMint(0), autoTopOff, 0n),
+      });
+      ctx.setAccount(autoTopOff, { ...info, data });
+    }
+
+    const closeTheTopOff = () =>
+      program.methods
+        .closeAutoTopOffV1()
+        .accounts({ autoTopOff, rentRefund: me, hntMint: MAINNET_HNT_MINT, dca })
+        .rpc();
+
+    it("refuses to close the top off while its DCA is open", async () => {
+      await makeClosable();
+
+      await expectError("DcaStillOpen", closeTheTopOff());
+      await expectError(
+        "DcaRequiresV1",
+        program.methods
+          .closeAutoTopOffV0()
+          .accounts({ autoTopOff, rentRefund: me, hntMint: MAINNET_HNT_MINT })
+          .rpc()
+      );
+      expect(await readAccount(ctx, autoTopOff)).to.not.equal(null);
+    });
+
+    it("closes the top off once its DCA is closed", async () => {
+      emptyTheTask();
+      await program.methods.closeDcaV0().accountsPartial(closeAccounts).rpc();
+      await makeClosable();
+
+      await closeTheTopOff();
+
+      expect(await readAccount(ctx, autoTopOff)).to.equal(null);
+    });
+
     it("refunds the DCA's task to the task queue with no remaining account", async () => {
       expect((await refundFor(closeAccounts.nextTask)).toBase58()).to.equal(
         taskQueue.toBase58()
@@ -1867,7 +1919,7 @@ describe("dc-auto-topoff under bankrun", () => {
         (await readAccount(ctx, task))!.length
       )) + 1;
 
-    const closeTopOff = (
+    const closeTopOff = async (
       autoTopOff: PublicKey,
       remainingAccounts: AccountMeta[] = []
     ) =>
@@ -1877,6 +1929,7 @@ describe("dc-auto-topoff under bankrun", () => {
           autoTopOff,
           rentRefund: me,
           hntMint: MAINNET_HNT_MINT,
+          dca: (await program.account.autoTopOffV0.fetch(autoTopOff)).dca,
         })
         .remainingAccounts(remainingAccounts)
         .rpc();

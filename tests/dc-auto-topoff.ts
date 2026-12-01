@@ -963,6 +963,7 @@ describe("dc-auto-topoff", () => {
         .accounts({
           autoTopOff,
           rentRefund: me,
+          dca: (await program.account.autoTopOffV0.fetch(autoTopOff)).dca,
         })
         .rpc({ skipPreflight: true });
 
@@ -978,6 +979,7 @@ describe("dc-auto-topoff", () => {
         .accounts({
           autoTopOff,
           rentRefund: me,
+          dca: (await program.account.autoTopOffV0.fetch(autoTopOff)).dca,
         })
         .rpc({ skipPreflight: true });
 

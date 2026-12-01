@@ -236,6 +236,7 @@ export async function run(args: any = process.argv) {
       .accounts({
         autoTopOff: autoTopOff!,
         rentRefund: authority,
+        dca: autoTopOffAcc.dca,
       })
       .remainingAccounts(
         await resolveTaskRentRefund(
