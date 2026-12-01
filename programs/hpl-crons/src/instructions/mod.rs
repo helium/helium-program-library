@@ -24,6 +24,7 @@ pub mod requeue_wallet_claim_v0;
 pub mod return_pyth_task_v1;
 pub mod start_delegation_claim_bot_v0;
 pub mod start_delegation_claim_bot_v1;
+pub mod start_delegation_claim_bot_v2;
 pub mod update_epoch_tracker;
 
 pub use add_entity_to_cron_v0::*;
@@ -52,4 +53,5 @@ pub use requeue_wallet_claim_v0::*;
 pub use return_pyth_task_v1::*;
 pub use start_delegation_claim_bot_v0::*;
 pub use start_delegation_claim_bot_v1::*;
+pub use start_delegation_claim_bot_v2::*;
 pub use update_epoch_tracker::*;

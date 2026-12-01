@@ -49,7 +49,7 @@ export async function run(args: any = process.argv) {
   const vsrProgram = await initVsr(provider);
   const hsdProgram = await initHsd(provider);
   const tuktukProgram = await initTuktuk(provider);
-  // start_delegation_claim_bot_v1 takes a start that the position authority did not sign only
+  // start_delegation_claim_bot_v2 takes a start that the position authority did not sign only
   // from the authority of the DAO's epoch tracker.
   const { authority: trackerAuthority } =
     await program.account.epochTrackerV0.fetch(
@@ -106,25 +106,28 @@ export async function run(args: any = process.argv) {
             const ata = await getAccount(provider.connection, ataAddr);
             const task = taskKey(taskQueue, taskId)[0];
             return await program.methods
-              .startDelegationClaimBotV1({ taskId })
+              .startDelegationClaimBotV2({ taskId })
               .accountsPartial({
-                delegationClaimBot: bot.publicKey,
-                task,
-                mint: bot.position.mint,
-                subDao: bot.delegatedPosition!.subDao,
-                positionAuthority: ata.owner,
-                positionTokenAccount: ataAddr,
-                taskQueue,
-                hntMint: HNT_MINT,
-                dao: daoKey(HNT_MINT)[0],
-                delegatedPosition: bot.account.delegatedPosition,
-                delegatorAta: getAssociatedTokenAddressSync(
-                  HNT_MINT,
-                  ata.owner,
-                  true
-                ),
-                nextTask: task,
-                rentRefund: bot.account.rentRefund,
+                common: {
+                  delegationClaimBot: bot.publicKey,
+                  task,
+                  mint: bot.position.mint,
+                  subDao: bot.delegatedPosition!.subDao,
+                  positionAuthority: ata.owner,
+                  positionTokenAccount: ataAddr,
+                  taskQueue,
+                  hntMint: HNT_MINT,
+                  dao: daoKey(HNT_MINT)[0],
+                  delegatedPosition: bot.account.delegatedPosition,
+                  delegatorAta: getAssociatedTokenAddressSync(
+                    HNT_MINT,
+                    ata.owner,
+                    true
+                  ),
+                  nextTask: task,
+                  rentRefund: bot.account.rentRefund,
+                },
+                epochTracker: epochTrackerKey(daoKey(HNT_MINT)[0])[0],
               })
               .instruction();
           }

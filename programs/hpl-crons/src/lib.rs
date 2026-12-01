@@ -312,6 +312,13 @@ pub mod hpl_crons {
     start_delegation_claim_bot_v1::handler(ctx, args)
   }
 
+  pub fn start_delegation_claim_bot_v2<'info>(
+    ctx: Context<'_, '_, '_, 'info, StartDelegationClaimBotV2<'info>>,
+    args: StartDelegationClaimBotArgsV0,
+  ) -> Result<()> {
+    start_delegation_claim_bot_v2::handler(ctx, args)
+  }
+
   pub fn requeue_entity_claim_v1(
     ctx: Context<RequeueEntityClaimV1>,
   ) -> Result<tuktuk_program::RunTaskReturnV0> {

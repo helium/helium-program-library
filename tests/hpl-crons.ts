@@ -1958,7 +1958,9 @@ describe("hpl-crons", () => {
 
     /**
      * start_delegation_claim_bot_v1 on the next free task id, with `payer` paying for the new
-     * task, or the wallet without one. The wallet of `sender` pays the transaction fee.
+     * task, or the wallet without one. The wallet of `sender` pays the transaction fee. With
+     * `version` "v2", it sends start_delegation_claim_bot_v2 with the same accounts and the epoch
+     * tracker of the DAO.
      */
     const start = async (
       { delegationClaimBot, delegatedPosition, mint }: Bot,
@@ -1974,7 +1976,8 @@ describe("hpl-crons", () => {
           PublicKey
         >
       > = {},
-      sender: Program<HplCrons> = program
+      sender: Program<HplCrons> = program,
+      version: "v1" | "v2" = "v1"
     ) => {
       const { taskBitmap, capacity } =
         await tuktukProgram.account.taskQueueV0.fetch(taskQueue);
@@ -1983,30 +1986,38 @@ describe("hpl-crons", () => {
       const { nextTask } = await program.account.delegationClaimBotV0.fetch(
         delegationClaimBot
       );
-      await sender.methods
-        .startDelegationClaimBotV1({ taskId })
-        .accountsPartial({
-          payer: payer?.publicKey ?? me,
-          queueAuthority,
-          delegationClaimBot,
+      const accounts = {
+        payer: payer?.publicKey ?? me,
+        queueAuthority,
+        delegationClaimBot,
+        taskQueue,
+        taskQueueAuthority: taskQueueAuthorityKey(
           taskQueue,
-          taskQueueAuthority: taskQueueAuthorityKey(
-            taskQueue,
-            queueAuthority
-          )[0],
-          task,
-          delegatedPosition,
-          subDao,
-          dao: botDao,
-          hntMint,
-          positionAuthority: me,
-          mint,
-          positionTokenAccount: getAssociatedTokenAddressSync(mint, me),
-          delegatorAta: getAssociatedTokenAddressSync(hntMint, me),
-          nextTask: nextTask.equals(PublicKey.default) ? task : nextTask,
-          rentRefund: me,
-          ...overrides,
-        })
+          queueAuthority
+        )[0],
+        task,
+        delegatedPosition,
+        subDao,
+        dao: botDao,
+        hntMint,
+        positionAuthority: me,
+        mint,
+        positionTokenAccount: getAssociatedTokenAddressSync(mint, me),
+        delegatorAta: getAssociatedTokenAddressSync(hntMint, me),
+        nextTask: nextTask.equals(PublicKey.default) ? task : nextTask,
+        rentRefund: me,
+        ...overrides,
+      };
+      const method =
+        version === "v1"
+          ? sender.methods
+              .startDelegationClaimBotV1({ taskId })
+              .accountsPartial(accounts)
+          : sender.methods.startDelegationClaimBotV2({ taskId }).accountsPartial({
+              common: accounts,
+              epochTracker: epochTrackerKey(botDao)[0],
+            });
+      await method
         .remainingAccounts(remainingAccounts)
         // The instruction derives four addresses, so its compute cost moves with their bumps.
         .preInstructions([
@@ -2122,22 +2133,6 @@ describe("hpl-crons", () => {
         program.programId,
         program.idl
       );
-
-    /** A client that sends start_delegation_claim_bot_v1 with the account list that ends before the epoch tracker. */
-    const clientWithoutTracker = () =>
-      initHplCrons(provider, program.programId, {
-        ...program.idl,
-        instructions: program.idl.instructions.map((ix) =>
-          ix.name === "startDelegationClaimBotV1"
-            ? {
-                ...ix,
-                accounts: ix.accounts.filter(
-                  ({ name }) => name !== "epochTracker"
-                ),
-              }
-            : ix
-        ),
-      });
 
     /** A delegated position with a claim bot that `payer` started, so its task refunds to `payer`. */
     const startedBot = async () => {
@@ -2269,7 +2264,7 @@ describe("hpl-crons", () => {
 
     // A bot stores its task queue, and only the Helium task queue takes a new bot. So the bot
     // refuses a different queue before the instruction examines the queue itself.
-    it("refuses start_delegation_claim_bot_v0 and start_delegation_claim_bot_v1 on a non-Helium queue", async () => {
+    it("refuses start_delegation_claim_bot_v0, v1 and v2 on a non-Helium queue", async () => {
       const foreignQueue = await initForeignQueue([queueAuthority]);
       const {
         bot: { delegationClaimBot, delegatedPosition, mint },
@@ -2309,11 +2304,21 @@ describe("hpl-crons", () => {
             .accountsPartial({ ...accounts, nextTask, rentRefund: me })
             .rpc({ skipPreflight: true, commitment: "confirmed" })
         ),
+        start_delegation_claim_bot_v2: await errorOf(
+          program.methods
+            .startDelegationClaimBotV2({ taskId: 0 })
+            .accountsPartial({
+              common: { ...accounts, nextTask, rentRefund: me },
+              epochTracker: epochTrackerKey(botDao)[0],
+            })
+            .rpc({ skipPreflight: true, commitment: "confirmed" })
+        ),
       };
 
       expect(refusals).to.deep.eq({
         start_delegation_claim_bot_v0: "ConstraintHasOne 2001",
         start_delegation_claim_bot_v1: "ConstraintHasOne 2001",
+        start_delegation_claim_bot_v2: "ConstraintHasOne 2001",
       });
       expect(await provider.connection.getAccountInfo(task)).to.be.null;
     });
@@ -2446,18 +2451,22 @@ describe("hpl-crons", () => {
         // The owner pays for the task, so the owner signs.
         const task = await start(bot, owner, [], holder);
         const stranger = await fundedKeypair();
-
-        expect(
-          await errorOf(
+        const restart = async (version: "v1" | "v2") =>
+          errorOf(
             start(
               bot,
               stranger,
               [rentRefundMeta(owner.publicKey)],
               holder,
-              await programOf(stranger)
+              await programOf(stranger),
+              version
             )
-          )
-        ).to.equal("Unauthorized 6014");
+          );
+
+        expect({ v1: await restart("v1"), v2: await restart("v2") }).to.deep.equal({
+          v1: "Unauthorized 6014",
+          v2: "Unauthorized 6014",
+        });
 
         const { nextTask } = await program.account.delegationClaimBotV0.fetch(
           bot.delegationClaimBot
@@ -2465,81 +2474,15 @@ describe("hpl-crons", () => {
         expect(nextTask.toBase58()).to.equal(task.toBase58());
       });
 
-      it("lets the tracker authority restart a bot with no live task", async () => {
-        const owner = await fundedKeypair();
-        const bot = await unstartedBot(owner);
-
-        // The wallet pays and is the authority of the epoch tracker. The owner does not sign.
-        const task = await start(
-          bot,
-          null,
-          [],
-          holderAccounts(bot, owner.publicKey)
-        );
-
-        const { nextTask } = await program.account.delegationClaimBotV0.fetch(
-          bot.delegationClaimBot
-        );
-        expect(nextTask.toBase58()).to.equal(task.toBase58());
-      });
-
-      it("starts a bot for the owner from the account list without the epoch tracker", async () => {
-        const owner = await fundedKeypair();
-        const bot = await unstartedBot(owner);
-
-        // The owner pays for the task, so the owner signs.
-        const task = await start(
-          bot,
-          owner,
-          [],
-          holderAccounts(bot, owner.publicKey),
-          await clientWithoutTracker()
-        );
-
-        const { nextTask } = await program.account.delegationClaimBotV0.fetch(
-          bot.delegationClaimBot
-        );
-        expect(nextTask.toBase58()).to.equal(task.toBase58());
-      });
-
-      it("refuses a start without the epoch tracker that the owner did not sign", async () => {
+      // v1 keeps the account list that ends before the epoch tracker, so it takes only the owner.
+      it("refuses a start that the owner did not sign, even from the tracker authority", async () => {
         const owner = await fundedKeypair();
         const bot = await unstartedBot(owner);
 
         // The wallet pays and is the authority of the epoch tracker. The owner does not sign.
         expect(
-          await errorOf(
-            start(
-              bot,
-              null,
-              [],
-              holderAccounts(bot, owner.publicKey),
-              await clientWithoutTracker()
-            )
-          )
+          await errorOf(start(bot, null, [], holderAccounts(bot, owner.publicKey)))
         ).to.equal("Unauthorized 6014");
-      });
-
-      it("refuses an admin restart while a future task is queued", async () => {
-        const owner = await fundedKeypair();
-        // The first claim of a position delegated this epoch waits for the end of the next epoch.
-        const bot = await unstartedBot(owner, 0);
-        const holder = holderAccounts(bot, owner.publicKey);
-        const task = await start(bot, null, [], holder);
-        const { trigger } = await tuktukProgram.account.taskV0.fetch(task);
-        // The refusal covers only a task whose trigger is still ahead of the clock.
-        expect(trigger.timestamp![0].toNumber()).to.be.greaterThan(
-          Date.now() / 1000
-        );
-
-        expect(await errorOf(start(bot, null, [], holder))).to.equal(
-          "TaskAlreadyQueued 6015"
-        );
-
-        const { nextTask } = await program.account.delegationClaimBotV0.fetch(
-          bot.delegationClaimBot
-        );
-        expect(nextTask.toBase58()).to.equal(task.toBase58());
       });
 
       it("does not lower last_claimed_epoch on restart", async () => {
@@ -2636,6 +2579,77 @@ describe("hpl-crons", () => {
             "ConstraintHasOne"
           );
         });
+      });
+    });
+
+    describe("start_delegation_claim_bot_v2", () => {
+      it("lets the tracker authority restart a bot with no live task", async () => {
+        const owner = await fundedKeypair();
+        const bot = await unstartedBot(owner);
+
+        // The wallet pays and is the authority of the epoch tracker. The owner does not sign.
+        const task = await start(
+          bot,
+          null,
+          [],
+          holderAccounts(bot, owner.publicKey),
+          program,
+          "v2"
+        );
+
+        const { nextTask } = await program.account.delegationClaimBotV0.fetch(
+          bot.delegationClaimBot
+        );
+        expect(nextTask.toBase58()).to.equal(task.toBase58());
+      });
+
+      it("refuses an admin restart while a future task is queued", async () => {
+        const owner = await fundedKeypair();
+        // The first claim of a position delegated this epoch waits for the end of the next epoch.
+        const bot = await unstartedBot(owner, 0);
+        const holder = holderAccounts(bot, owner.publicKey);
+        const task = await start(bot, null, [], holder, program, "v2");
+        const { trigger } = await tuktukProgram.account.taskV0.fetch(task);
+        // The refusal covers only a task whose trigger is still ahead of the clock.
+        expect(trigger.timestamp![0].toNumber()).to.be.greaterThan(
+          Date.now() / 1000
+        );
+
+        expect(
+          await errorOf(start(bot, null, [], holder, program, "v2"))
+        ).to.equal("TaskAlreadyQueued 6015");
+
+        const { nextTask } = await program.account.delegationClaimBotV0.fetch(
+          bot.delegationClaimBot
+        );
+        expect(nextTask.toBase58()).to.equal(task.toBase58());
+      });
+
+      it("refunds the replaced task to a writable remaining account for the owner", async () => {
+        const { bot, payer, task } = await startedBot();
+        const taskLamports = await lamportsHeldBy(task);
+        const before = await lamportsOf(payer.publicKey);
+
+        // The wallet owns the position and signs.
+        const newTask = await start(
+          bot,
+          await fundedKeypair(),
+          [rentRefundMeta(payer.publicKey)],
+          {},
+          program,
+          "v2"
+        );
+
+        expect(
+          await provider.connection.getAccountInfo(task, "confirmed")
+        ).to.equal(null);
+        expect(await lamportsOf(payer.publicKey)).to.equal(
+          before + taskLamports
+        );
+        const { nextTask } = await program.account.delegationClaimBotV0.fetch(
+          bot.delegationClaimBot
+        );
+        expect(nextTask.toBase58()).to.equal(newTask.toBase58());
       });
     });
 

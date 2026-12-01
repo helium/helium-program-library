@@ -517,6 +517,21 @@ If you are looking for a quick start guide, check out the [Getting Started](/doc
 | ---- | --------------- | ---- |
 | args | [object Object] |      |
 
+### start_delegation_claim_bot_v2
+
+#### Accounts
+
+| Name          | Mutability | Signer | Docs                                          |
+| ------------- | ---------- | ------ | --------------------------------------------- |
+| common        | immut      | no     | The accounts of start_delegation_claim_bot_v1 |
+| epoch_tracker | immut      | no     |                                               |
+
+#### Args
+
+| Name | Type            | Docs |
+| ---- | --------------- | ---- |
+| args | [object Object] |      |
+
 ### update_epoch_tracker
 
 #### Accounts

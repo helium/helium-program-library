@@ -64,7 +64,7 @@ export async function run(args: any = process.argv) {
   const vsrProgram = await initVsr(provider);
   const hsdProgram = await initHsd(provider);
   const tuktukProgram = await initTuktuk(provider);
-  // start_delegation_claim_bot_v1 takes a start that the position authority did not sign only
+  // start_delegation_claim_bot_v2 takes a start that the position authority did not sign only
   // from the authority of the DAO's epoch tracker.
   const { authority: trackerAuthority } =
     await program.account.epochTrackerV0.fetch(
@@ -153,34 +153,37 @@ export async function run(args: any = process.argv) {
     await getAccount(provider.connection, positionTokenAccount.address)
   ).owner;
   const { instruction, pubkeys } = await program.methods
-    .startDelegationClaimBotV1({
+    .startDelegationClaimBotV2({
       taskId: nextAvailable,
     })
     .accountsPartial({
-      delegationClaimBot: claimBot,
-      subDao: delegatedPositionAcc.subDao,
-      dao: subDaoAcc.dao,
-      mint: positionAcc.mint,
-      hntMint: daoAcc.hntMint,
-      positionAuthority,
-      positionTokenAccount: positionTokenAccount.address,
-      taskQueue,
-      delegatedPosition,
-      systemProgram: SystemProgram.programId,
-      delegatorAta: getAssociatedTokenAddressSync(
-        daoAcc.hntMint,
+      common: {
+        delegationClaimBot: claimBot,
+        subDao: delegatedPositionAcc.subDao,
+        dao: subDaoAcc.dao,
+        mint: positionAcc.mint,
+        hntMint: daoAcc.hntMint,
         positionAuthority,
-        true
-      ),
-      task,
-      nextTask:
-        claimBotAcc && !claimBotAcc.nextTask.equals(PublicKey.default)
-          ? claimBotAcc.nextTask
-          : task,
-      // A bot that this transaction creates does not exist yet, so anchor cannot read it.
-      rentRefund: claimBotAcc
-        ? claimBotAcc.rentRefund
-        : provider.wallet.publicKey,
+        positionTokenAccount: positionTokenAccount.address,
+        taskQueue,
+        delegatedPosition,
+        systemProgram: SystemProgram.programId,
+        delegatorAta: getAssociatedTokenAddressSync(
+          daoAcc.hntMint,
+          positionAuthority,
+          true
+        ),
+        task,
+        nextTask:
+          claimBotAcc && !claimBotAcc.nextTask.equals(PublicKey.default)
+            ? claimBotAcc.nextTask
+            : task,
+        // A bot that this transaction creates does not exist yet, so anchor cannot read it.
+        rentRefund: claimBotAcc
+          ? claimBotAcc.rentRefund
+          : provider.wallet.publicKey,
+      },
+      epochTracker: epochTrackerKey(subDaoAcc.dao)[0],
     })
     .remainingAccounts(
       claimBotAcc
@@ -189,7 +192,7 @@ export async function run(args: any = process.argv) {
     )
     .prepare();
 
-  console.log("Queue authority is", pubkeys.queueAuthority!.toBase58());
+  console.log("Queue authority is", pubkeys.common!.queueAuthority!.toBase58());
   instructions.push(instruction);
 
   await sendInstructionsWithPriorityFee(provider, instructions);

@@ -382,6 +382,9 @@ export const INSTRUCTION_CU_TABLE: Record<string, number> = {
   "hcrLPFgFUY6sCUKzqLWxXx5bntDiDCrAZVcrXfx9AHu:59d043dd74967d7c": 19434,
   // hpl_crons.start_delegation_claim_bot_v1 (n=33, max=212056) [localnet]
   "hcrLPFgFUY6sCUKzqLWxXx5bntDiDCrAZVcrXfx9AHu:881bfbc9a9530fce": 212056,
+  // hpl_crons.start_delegation_claim_bot_v2: measured on localnet, n=3, max=188227. The cost
+  // moves with PDA bumps, so this is the v1 max plus 5000 for the epoch tracker.
+  "hcrLPFgFUY6sCUKzqLWxXx5bntDiDCrAZVcrXfx9AHu:32c68952c5308df5": 217056,
   // hpl_crons.init_entity_claim_cron_v0 (n=20, med=238335, max=263828)
   "hcrLPFgFUY6sCUKzqLWxXx5bntDiDCrAZVcrXfx9AHu:25bbf0e2c259d539": 263828,
   // hpl_crons.remove_entity_from_cron_v0 (n=8, med=17357, max=18875)
