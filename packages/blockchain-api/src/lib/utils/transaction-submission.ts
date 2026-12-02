@@ -1,10 +1,10 @@
 import { Connection, VersionedTransaction } from "@solana/web3.js";
-import { PROGRAM_ID as WELCOME_PACK_PROGRAM_ID } from "@helium/welcome-pack-sdk";
 import { env } from "../env";
 import { v4 as uuidv4 } from "uuid";
 import bs58 from "bs58";
 import { getChewingGlassExplorerUrl, getExplorerUrl } from "./explorer";
 import { getCluster } from "../solana";
+import { callsWelcomePack } from "./claim-approval";
 import {
   shouldUseJitoBundle,
   simulateJitoBundle,
@@ -127,19 +127,6 @@ export interface BatchSubmissionResult {
   signatures?: string[];
   jitoBundleId?: string;
 }
-
-/**
- * Whether the transaction calls the welcome-pack program. A program id is
- * always a static key (a lookup table cannot supply one), so the bytes alone
- * decide. An index outside the static keys counts as a call.
- */
-const callsWelcomePack = (transaction: VersionedTransaction): boolean => {
-  const { staticAccountKeys, compiledInstructions } = transaction.message;
-  return compiledInstructions.some(({ programIdIndex }) => {
-    const program = staticAccountKeys[programIdIndex];
-    return !program || program.equals(WELCOME_PACK_PROGRAM_ID);
-  });
-};
 
 // Submit single transaction. A welcome-pack transaction is simulated first, so
 // one that would fail is never sent.

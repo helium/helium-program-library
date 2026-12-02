@@ -1,5 +1,8 @@
-import { claimApprovalMessage } from "@helium/welcome-pack-sdk";
-import type { PublicKey } from "@solana/web3.js";
+import {
+  claimApprovalMessage,
+  PROGRAM_ID as WELCOME_PACK_PROGRAM_ID,
+} from "@helium/welcome-pack-sdk";
+import type { PublicKey, VersionedTransaction } from "@solana/web3.js";
 import BN from "bn.js";
 import { ED25519_SIGNATURE_BYTES, verifyEd25519 } from "./ed25519";
 
@@ -122,3 +125,18 @@ export function verifyClaimApproval({
 
   return { ok: true, signature };
 }
+
+/**
+ * Whether the transaction calls the welcome-pack program. A program id is
+ * always a static key (a lookup table cannot supply one), so the bytes alone
+ * decide. An index outside the static keys counts as a call.
+ */
+export const callsWelcomePack = (
+  transaction: VersionedTransaction
+): boolean => {
+  const { staticAccountKeys, compiledInstructions } = transaction.message;
+  return compiledInstructions.some(({ programIdIndex }) => {
+    const program = staticAccountKeys[programIdIndex];
+    return !program || program.equals(WELCOME_PACK_PROGRAM_ID);
+  });
+};
