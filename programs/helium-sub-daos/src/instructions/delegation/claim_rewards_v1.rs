@@ -187,12 +187,8 @@ pub fn handler(ctx: Context<ClaimRewardsV1>, args: ClaimRewardsArgsV0) -> Result
   )
   .unwrap();
 
-  // For an epoch with no claims before delegation_rewards_claimed existed, the claims of one
-  // epoch never add up to more than the epoch issued. A claim that is larger than the
-  // unclaimed rest gets the rest, so the epoch can still be marked claimed.
-  // Accounts created before delegation_rewards_claimed existed read 0 claimed. For an epoch
-  // with claims paid before the upgrade, the cap is then the full delegation_rewards_issued,
-  // not the unclaimed rest. Each claim still pays only its own share.
+  // Cap each epoch's total claims at delegation_rewards_issued. Epochs claimed before this
+  // field existed read 0 claimed, so their cap is the full amount.
   let unclaimed = ctx
     .accounts
     .dao_epoch_info
