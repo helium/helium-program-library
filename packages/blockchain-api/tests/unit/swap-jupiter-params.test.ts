@@ -945,7 +945,8 @@ describe("swap endpoints' optional Jupiter parameters", () => {
         // again, but is not.
         const error = await rejection({ quoteResponse, userPublicKey: WALLET });
 
-        expect(error.code).to.eq("BAD_REQUEST");
+        expect(error.code).to.eq("QUOTE_EXPIRED");
+        expect(error.status).to.eq(400);
         expect(error.message).to.match(QUOTE_EXPIRED);
         expect(buildCalls()).to.have.length(2);
         expect(warnings).to.have.length(1);
@@ -960,7 +961,8 @@ describe("swap endpoints' optional Jupiter parameters", () => {
 
         const error = await rejection({ quoteResponse, userPublicKey: WALLET });
 
-        expect(error.code).to.eq("BAD_REQUEST");
+        expect(error.code).to.eq("QUOTE_EXPIRED");
+        expect(error.status).to.eq(400);
         expect(error.message).to.match(QUOTE_EXPIRED);
         expect(buildCalls()).to.have.length(1);
         expect(warnings).to.have.length(1);
@@ -977,7 +979,8 @@ describe("swap endpoints' optional Jupiter parameters", () => {
 
         const error = await rejection({ quoteResponse, userPublicKey: WALLET });
 
-        expect(error.code).to.eq("BAD_REQUEST");
+        expect(error.code).to.eq("QUOTE_EXPIRED");
+        expect(error.status).to.eq(400);
         expect(error.message).to.match(QUOTE_EXPIRED);
         expect(buildCalls()).to.have.length(1);
       });
@@ -1006,7 +1009,8 @@ describe("swap endpoints' optional Jupiter parameters", () => {
 
         const error = await rejection({ quoteResponse, userPublicKey: WALLET });
 
-        expect(error.code).to.eq("BAD_REQUEST");
+        expect(error.code).to.eq("QUOTE_EXPIRED");
+        expect(error.status).to.eq(400);
         expect(error.message).to.match(QUOTE_EXPIRED);
         expect(buildCalls()).to.have.length(1);
       });
@@ -1811,6 +1815,18 @@ describe("swap endpoints' optional Jupiter parameters", () => {
             size: 1133,
             retryMaxBytes: 1079,
           });
+        });
+
+        it("refuses with TRANSACTION_TOO_LARGE when the retry's minimum output is below the quote's", async () => {
+          const bytes = (await dataAtLimit()) + 1;
+          const quoteResponse = { ...(await quote()), otherAmountThreshold: "773" };
+          buildOverrides = swapWithData(bytes);
+          // No slippage above 0 keeps 773 out at a minimum of 773.
+          buildAnswers = [{}, { outAmount: "773", otherAmountThreshold: "770" }];
+
+          const error = await rejection({ quoteResponse, userPublicKey: WALLET });
+
+          expect(error.code).to.eq("TRANSACTION_TOO_LARGE");
         });
 
         it("keeps JUPITER_ERROR when the retry answers with otherInstructions", async () => {

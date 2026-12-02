@@ -440,7 +440,7 @@ export const getInstructions = publicProcedure.swap.getInstructions.handler(
             retried: attempts.length > 1,
             passed: false,
           });
-          throw errors.BAD_REQUEST({ message: QUOTE_EXPIRED_MESSAGE });
+          throw errors.QUOTE_EXPIRED({ message: QUOTE_EXPIRED_MESSAGE });
         }
         build = await requestBuild(Number(slippageBps), maxBytes);
       }
@@ -517,16 +517,19 @@ export const getInstructions = publicProcedure.swap.getInstructions.handler(
           message: tooLargeMessage(firstSize),
         });
       }
-      // Any bad request on the retry is refused as too large. The first build
-      // of the same pair just succeeded, so in practice it is "No routes
-      // found" or a minimum output below the quote's: no route fits, and a
-      // fresh quote finds the same oversized one. Every other failure keeps
-      // its own error.
+      // A bad request or an expired quote on the retry is refused as too
+      // large. The first build of the same pair just succeeded, so in practice
+      // it is "No routes found" or a minimum output below the quote's: no
+      // route fits, and a fresh quote finds the same oversized one. Every
+      // other failure keeps its own error.
       try {
         build = await buildKeepingMinimum(retryMaxBytes);
         tx = await compileSwap(build);
       } catch (error) {
-        if (error instanceof ORPCError && error.code === "BAD_REQUEST") {
+        if (
+          error instanceof ORPCError &&
+          (error.code === "BAD_REQUEST" || error.code === "QUOTE_EXPIRED")
+        ) {
           throw errors.TRANSACTION_TOO_LARGE({
             message: tooLargeMessage(firstSize),
           });
