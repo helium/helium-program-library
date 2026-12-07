@@ -78,7 +78,6 @@
     "@types/mocha": "^9.0.0",
     "@types/pg": "^8.6.6",
     "chai": "^4.3.4",
-    "embedded-postgres": "18.4.0-beta.17",
     "git-format-staged": "^2.1.3",
     "mocha": "^9.0.3",
     "ts-loader": "^9.2.3",

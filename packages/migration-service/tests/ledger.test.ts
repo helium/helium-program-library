@@ -14,7 +14,6 @@ import {
   TransactionMessage,
   VersionedTransaction,
 } from "@solana/web3.js";
-import bs58 from "bs58";
 import { expect } from "chai";
 import { createServer, Server } from "http";
 import { AddressInfo } from "net";
@@ -106,8 +105,6 @@ describe("getMigrateTransactions", () => {
   ) => { err: unknown; logs: string[] } | null;
   /** The account the RPC holds for the source wallet. */
   let sourceAccount: any;
-  /** The last valid block height of each blockhash the RPC gave out. */
-  let blockHeights: Map<string, number>;
   /** How many assets the RPC holds on a page of the source wallet's assets. */
   let assetsOnPage: (page: number) => number;
   /** The limit and page of each asset read. */
@@ -183,13 +180,9 @@ describe("getMigrateTransactions", () => {
         return withContext(params[0].map(() => null));
       case "getBalance":
         return withContext(5_000_000);
-      case "getMinimumBalanceForRentExemption":
-        return 2039280;
       case "getLatestBlockhash": {
         const blockhash = Keypair.generate().publicKey.toBase58();
-        const lastValidBlockHeight = 1000 + blockHeights.size;
-        blockHeights.set(blockhash, lastValidBlockHeight);
-        return withContext({ blockhash, lastValidBlockHeight });
+        return withContext({ blockhash, lastValidBlockHeight: 1000 });
       }
       case "getPriorityFeeEstimate":
         return { priorityFeeEstimate: 1000 };
@@ -227,7 +220,6 @@ describe("getMigrateTransactions", () => {
 
   beforeEach(() => {
     signed = [];
-    blockHeights = new Map();
     assetsOnPage = () => 0;
     assetReads = [];
     simulationError = () => null;
@@ -247,11 +239,7 @@ describe("getMigrateTransactions", () => {
   });
 
   it("needs the source signature on every transaction and keeps each token's create, transfer and close together", async () => {
-    const { transactions: txs } = await getMigrateTransactions(
-      provider,
-      from,
-      to
-    );
+    const txs = await getMigrateTransactions(provider, from, to);
 
     expect(txs.length).to.be.greaterThan(1);
     for (const tx of txs) {
@@ -325,49 +313,6 @@ describe("getMigrateTransactions", () => {
     expect(assetReads).to.have.length(21);
   });
 
-  it("estimates the fee payer's spend as the rent of each account it funds plus each transaction's fees", async () => {
-    const { transactions: txs, feePayerLamports } =
-      await getMigrateTransactions(provider, from, to);
-
-    // 30 destination token accounts at the stubbed rent of 2039280 lamports.
-    const rent = BigInt(30 * 2039280);
-    // The fee payer and the source sign each transaction, at 5000 lamports a
-    // signature.
-    const baseFees = BigInt(2 * 5000 * txs.length);
-    // At the stubbed price of 1000 micro-lamports per unit, each transaction's
-    // priority fee is at least 1 lamport and at most 1400 (1.4M units).
-    expect(feePayerLamports >= rent + baseFees + BigInt(txs.length)).to.equal(
-      true
-    );
-    expect(
-      feePayerLamports <= rent + baseFees + BigInt(1400 * txs.length)
-    ).to.equal(true);
-  });
-
-  it("returns each transaction's fee payer signature and the last block height their blockhash is valid at", async () => {
-    const {
-      transactions: txs,
-      signatures,
-      lastValidBlockHeight,
-    } = await getMigrateTransactions(provider, from, to);
-
-    expect(txs.length).to.be.greaterThan(1);
-    expect(signatures).to.have.length(txs.length);
-    txs.forEach((tx, i) => {
-      expect(tx.message.staticAccountKeys[0].toBase58()).to.equal(
-        provider.wallet.publicKey.toBase58()
-      );
-      expect(tx.signatures[0].some((byte) => byte !== 0)).to.equal(true);
-      expect(signatures[i]).to.equal(bs58.encode(tx.signatures[0]));
-    });
-
-    const blockhashes = new Set(txs.map((tx) => tx.message.recentBlockhash));
-    expect(blockhashes.size).to.equal(1);
-    const [blockhash] = [...blockhashes];
-    expect(blockHeights.get(blockhash)).to.be.a("number");
-    expect(lastValidBlockHeight).to.equal(blockHeights.get(blockhash));
-  });
-
   it("refuses to sign when a transaction fails simulation", async () => {
     simulationError = () => ({
       err: { InstructionError: [3, { Custom: 1 }] },
@@ -410,11 +355,7 @@ describe("getMigrateTransactions", () => {
   it("signs when only the final SOL sweep is short of lamports", async () => {
     simulationError = (tx) => (sweeps(tx) ? insufficientLamports(tx) : null);
 
-    const { transactions: txs } = await getMigrateTransactions(
-      provider,
-      from,
-      to
-    );
+    const txs = await getMigrateTransactions(provider, from, to);
 
     expect(sweeps(txs[txs.length - 1])).to.equal(true);
     expect(signed).to.have.length(txs.length);
@@ -452,11 +393,7 @@ describe("getMigrateTransactions", () => {
     sourceAccount.data = [Buffer.alloc(80).toString("base64"), "base64"];
     sourceAccount.space = 80;
 
-    const { transactions: txs } = await getMigrateTransactions(
-      provider,
-      from,
-      to
-    );
+    const txs = await getMigrateTransactions(provider, from, to);
 
     expect(txs.some(sweeps)).to.equal(false);
     expect(txs.length).to.be.greaterThan(0);
@@ -466,11 +403,7 @@ describe("getMigrateTransactions", () => {
   it("leaves out the sweep for a source the system program does not own", async () => {
     sourceAccount.owner = TOKEN_PROGRAM_ID.toBase58();
 
-    const { transactions: txs } = await getMigrateTransactions(
-      provider,
-      from,
-      to
-    );
+    const txs = await getMigrateTransactions(provider, from, to);
 
     expect(txs.some(sweeps)).to.equal(false);
     expect(txs.length).to.be.greaterThan(0);

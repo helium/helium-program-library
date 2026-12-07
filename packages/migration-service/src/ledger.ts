@@ -4,15 +4,12 @@ import {
   AssetProof,
   batchInstructionsToTxsWithPriorityFee,
   chunks,
-  COMPUTE_BUDGET_IX_LIMIT,
-  COMPUTE_BUDGET_IX_PRICE,
   getAssetProof,
   getAssetsByOwner,
   truthy,
   toVersionedTx,
 } from "@helium/spl-utils";
 import { init as initVsr } from "@helium/voter-stake-registry-sdk";
-import bs58 from "bs58";
 import {
   createTransferInstruction,
   PROGRAM_ID as BUBBLEGUM_PROGRAM_ID,
@@ -23,20 +20,17 @@ import {
   SPL_NOOP_PROGRAM_ID,
 } from "@solana/spl-account-compression";
 import {
-  ASSOCIATED_TOKEN_PROGRAM_ID,
   createAssociatedTokenAccountIdempotentInstruction,
   createCloseAccountInstruction,
   createTransferCheckedInstruction,
   createTransferInstruction as createTokenTransfer,
   getAssociatedTokenAddressSync,
-  getMinimumBalanceForRentExemptAccount,
   getMint,
   TOKEN_PROGRAM_ID,
 } from "@solana/spl-token";
 import {
   AccountInfo,
   AccountMeta,
-  ComputeBudgetProgram,
   ParsedAccountData,
   PublicKey,
   SystemProgram,
@@ -48,8 +42,6 @@ import {
 /** A built transaction failed simulation, so none of them was signed. */
 export class MigrateSimulationError extends Error {}
 
-// The base fee the cluster charges for each signature a transaction needs.
-const LAMPORTS_PER_SIGNATURE = BigInt(5000);
 // The assets of a wallet are read in pages of this many.
 const ASSET_PAGE_LIMIT = 50;
 // The most pages of assets that one migration reads.
@@ -59,17 +51,7 @@ export async function getMigrateTransactions(
   provider: AnchorProvider,
   from: PublicKey,
   to: PublicKey
-): Promise<{
-  transactions: VersionedTransaction[];
-  // An upper bound on what these cost the fee payer: the rent of the accounts
-  // it funds, and the base and priority fees.
-  feePayerLamports: bigint;
-  // The id of each transaction. The fee payer is the first signer, so its
-  // signature is the id.
-  signatures: string[];
-  // The last block height at which the transactions can land.
-  lastValidBlockHeight: number;
-}> {
+): Promise<VersionedTransaction[]> {
   const assetApiUrl =
     process.env.ASSET_API_URL || provider.connection.rpcEndpoint;
   // Read every page of the wallet's assets. A page with fewer assets than the
@@ -286,10 +268,9 @@ export async function getMigrateTransactions(
     { version: 0 }
   );
 
-  // Every transaction carries the one blockhash read here, so
-  // `lastValidBlockHeight` is the true end of their lifetime.
-  const { blockhash, lastValidBlockHeight } =
-    await provider.connection.getLatestBlockhash("confirmed");
+  const { blockhash } = await provider.connection.getLatestBlockhash(
+    "confirmed"
+  );
   const txs = transactions.map((draft) =>
     toVersionedTx({ ...draft, recentBlockhash: blockhash })
   );
@@ -335,29 +316,7 @@ export async function getMigrateTransactions(
     }
   });
 
-  // The fee payer funds the destination token account of each NFT, token and
-  // position moved, and pays each transaction's base and priority fees.
-  const fundedAccounts =
-    [...transferAssetIxns, ...transferTokenInstructions]
-      .flat()
-      .filter((ix) => ix.programId.equals(ASSOCIATED_TOKEN_PROGRAM_ID)).length +
-    positions.length;
-  const feePayerLamports =
-    BigInt(fundedAccounts) *
-      BigInt(await getMinimumBalanceForRentExemptAccount(provider.connection)) +
-    txs.reduce(
-      (sum, tx) =>
-        sum +
-        BigInt(tx.message.header.numRequiredSignatures) *
-          LAMPORTS_PER_SIGNATURE,
-      BigInt(0)
-    ) +
-    transactions.reduce(
-      (sum, { instructions }) => sum + priorityFeeLamports(instructions),
-      BigInt(0)
-    );
-
-  const signed = await Promise.all(
+  return Promise.all(
     txs.map((tx, i) => {
       const draft = transactions[i];
       tx.serialize();
@@ -377,29 +336,7 @@ export async function getMigrateTransactions(
       return tx;
     })
   );
-  return {
-    transactions: signed,
-    feePayerLamports,
-    signatures: signed.map((tx) => bs58.encode(tx.signatures[0])),
-    lastValidBlockHeight,
-  };
 }
-
-// The lamports a transaction's compute unit limit and price add to its fee.
-const priorityFeeLamports = (instructions: TransactionInstruction[]) => {
-  let units = BigInt(0);
-  let microLamports = BigInt(0);
-  for (const { programId, data } of instructions) {
-    if (programId.equals(ComputeBudgetProgram.programId)) {
-      if (data[0] === COMPUTE_BUDGET_IX_LIMIT) {
-        units = BigInt(data.readUInt32LE(1));
-      } else if (data[0] === COMPUTE_BUDGET_IX_PRICE) {
-        microLamports = data.readBigUInt64LE(1);
-      }
-    }
-  }
-  return (units * microLamports + BigInt(999_999)) / BigInt(1_000_000);
-};
 
 const mapProof = (assetProof: AssetProof): AccountMeta[] => {
   if (!assetProof.proof || assetProof.proof.length === 0) {
