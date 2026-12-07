@@ -129,8 +129,9 @@ export const relinquishVote = publicProcedure.governance.relinquishVote.handler(
             message: `Wallet does not own or have proxy for position ${positionMints[i]}`,
           });
         }
-        // proxiedRelinquishVoteV1 goes through the proposal, which the registrar
-        // refuses, and only the owner can sign relinquishForeignVoteV0.
+        // This API relinquishes a vote on a proposal outside the registrar's
+        // namespace only with relinquishForeignVoteV0, which the owner must sign.
+        // One such position refuses the whole request, as in vote.ts.
         if (isForeignProposal(registrar, proposalAcc)) {
           throw errors.BAD_REQUEST({
             message: `Only the owner of position ${positionMints[i]} can relinquish its vote on proposal ${proposalKey}: its registrar only accepts proposals in namespace ${registrar.proposalNamespace.toBase58()}`,

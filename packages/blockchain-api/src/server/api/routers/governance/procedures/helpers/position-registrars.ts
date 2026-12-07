@@ -1,5 +1,5 @@
 import { init as initVsr } from "@helium/voter-stake-registry-sdk";
-import { PublicKey } from "@solana/web3.js";
+import { fetchRegistrarsByKey } from "./list-positions";
 
 type VsrProgram = Awaited<ReturnType<typeof initVsr>>;
 type Position = Awaited<
@@ -28,16 +28,9 @@ export const requirePositionRegistrars = async (
     }
     return position;
   });
-  const registrarKeys = Array.from(
-    new Set(positions.map((position) => position.registrar.toBase58())),
-  );
-  const registrarAccounts = registrarKeys.length
-    ? await vsrProgram.account.registrar.fetchMultiple(
-        registrarKeys.map((key) => new PublicKey(key)),
-      )
-    : [];
-  const registrarByKey = new Map(
-    registrarKeys.map((key, i) => [key, registrarAccounts[i]] as const),
+  const registrarByKey = await fetchRegistrarsByKey(
+    vsrProgram,
+    positions.map((account) => ({ account })),
   );
   return positions.map((position, i) => {
     const registrar = registrarByKey.get(position.registrar.toBase58());
