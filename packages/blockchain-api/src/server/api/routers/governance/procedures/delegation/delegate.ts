@@ -220,7 +220,11 @@ export const delegate = publicProcedure.governance.delegatePositions.handler(
         });
       }
 
-      requireOwnedPosition(positionOwnership[i], positionMints[i], errors);
+      requireOwnedPosition(
+        positionOwnership[i].isOwner,
+        positionMints[i],
+        errors,
+      );
 
       const registrarKey = positionAcc.registrar.toBase58();
       let registrar = registrarCache.get(registrarKey);

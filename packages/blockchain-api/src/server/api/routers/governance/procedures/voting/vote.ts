@@ -38,6 +38,7 @@ import BN from "bn.js";
 import {
   TASK_QUEUE,
   validatePositionOwnershipBatch,
+  requirePositionRegistrars,
   buildBatchedTransactions,
   isForeignProposal,
 } from "../helpers";
@@ -136,7 +137,7 @@ export const vote = publicProcedure.governance.vote.handler(
 
     // Ownership for every position in one batched call (ceil(N/100) round-trips
     // instead of one getAccountInfo per position).
-    const isOwnerByIndex = await validatePositionOwnershipBatch(
+    const ownershipByIndex = await validatePositionOwnershipBatch(
       connection,
       positionMintPubkeys,
       walletPubkey,
@@ -148,40 +149,25 @@ export const vote = publicProcedure.governance.vote.handler(
     // a large proxied voter triggers ~2 sequential RPCs per position and the
     // request exceeds the gateway timeout. Owned positions need their registrar
     // too, for its proposal namespace.
-    const registrarKeySet = new Set<string>();
-    positionAccounts.forEach((acc: (typeof positionAccounts)[number]) => {
-      if (acc) {
-        registrarKeySet.add(acc.registrar.toBase58());
-      }
-    });
-    const registrarKeysToFetch: string[] = Array.from(registrarKeySet);
-    const registrarAccounts = registrarKeysToFetch.length
-      ? await vsrProgram.account.registrar.fetchMultiple(
-          registrarKeysToFetch.map((k: string) => new PublicKey(k)),
-        )
-      : [];
-    const registrarByKey = new Map<string, (typeof registrarAccounts)[number]>(
-      registrarKeysToFetch.map(
-        (k: string, i: number) => [k, registrarAccounts[i]] as const,
-      ),
+    const positions = await requirePositionRegistrars(
+      vsrProgram,
+      positionMints,
+      positionAccounts,
+      errors,
     );
 
     const proxyAssignmentIndexes: number[] = [];
     const proxyAssignmentKeys: PublicKey[] = [];
     for (let i = 0; i < positionMints.length; i++) {
-      const acc = positionAccounts[i];
-      if (acc && !isOwnerByIndex[i]) {
-        const registrar = registrarByKey.get(acc.registrar.toBase58());
-        if (registrar) {
-          proxyAssignmentIndexes.push(i);
-          proxyAssignmentKeys.push(
-            proxyAssignmentKey(
-              registrar.proxyConfig,
-              positionMintPubkeys[i],
-              walletPubkey,
-            )[0],
-          );
-        }
+      if (!ownershipByIndex[i].isOwner) {
+        proxyAssignmentIndexes.push(i);
+        proxyAssignmentKeys.push(
+          proxyAssignmentKey(
+            positions[i].registrar.proxyConfig,
+            positionMintPubkeys[i],
+            walletPubkey,
+          )[0],
+        );
       }
     }
     const proxyAssignmentAccounts = proxyAssignmentKeys.length
@@ -201,22 +187,16 @@ export const vote = publicProcedure.governance.vote.handler(
       const positionMint = positionMints[i];
       const positionMintPubkey = positionMintPubkeys[i];
       const positionPubkey = positionPubkeys[i];
-      const positionAcc = positionAccounts[i];
+      const { position: positionAcc, registrar } = positions[i];
 
-      if (!positionAcc) {
-        throw errors.NOT_FOUND({
-          message: `Position ${positionMint} not found`,
-        });
-      }
-
-      const registrar = registrarByKey.get(positionAcc.registrar.toBase58());
-      if (registrar && isForeignProposal(registrar, proposalAcc)) {
+      // One foreign position refuses the whole request, not only its own vote.
+      if (isForeignProposal(registrar, proposalAcc)) {
         throw errors.BAD_REQUEST({
           message: `Position ${positionMint} cannot vote on proposal ${proposalKey}: its registrar only accepts proposals in namespace ${registrar.proposalNamespace.toBase58()}`,
         });
       }
 
-      const isOwner = isOwnerByIndex[i];
+      const isOwner = ownershipByIndex[i].isOwner;
 
       let isProxied = false;
       if (!isOwner) {

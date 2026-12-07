@@ -4,6 +4,10 @@ import { resolve } from "path";
 import { deflateSync } from "zlib";
 import { Program } from "@anchor-lang/core";
 import {
+  delegatedPositionKey,
+  PROGRAM_ID as HSD_PROGRAM_ID,
+} from "@helium/helium-sub-daos-sdk";
+import {
   PROGRAM_ID as HPL_CRONS_PROGRAM_ID,
   relinquishTaskKey,
 } from "@helium/hpl-crons-sdk";
@@ -12,6 +16,7 @@ import {
   proxyAssignmentKey,
 } from "@helium/nft-proxy-sdk";
 import {
+  organizationKey,
   PROGRAM_ID as ORGANIZATION_PROGRAM_ID,
   proposalKey as organizationProposalKey,
 } from "@helium/organization-sdk";
@@ -40,6 +45,7 @@ import { call, ORPCError } from "@orpc/server";
 import BN from "bn.js";
 import { expect } from "chai";
 import { after, before, beforeEach, describe, it } from "mocha";
+import { isForeignProposal } from "../../src/server/api/routers/governance/procedures/helpers/proposal-namespace";
 import { forgetServerModules } from "../e2e/helpers/server";
 import { startStubRpc, withContext } from "./helpers/stub-rpc";
 
@@ -53,6 +59,8 @@ type RelinquishVoteModule =
   typeof import("../../src/server/api/routers/governance/procedures/voting/relinquish-vote");
 type RelinquishPositionVotesModule =
   typeof import("../../src/server/api/routers/governance/procedures/voting/relinquish-position-votes");
+type AssignModule =
+  typeof import("../../src/server/api/routers/governance/procedures/proxy/assign");
 
 const REPO = resolve(__dirname, "../../../..");
 /** The IDLs the stub serves on chain. */
@@ -92,6 +100,10 @@ const ORGANIZATION = Keypair.generate().publicKey;
 const RENT_REFUND = Keypair.generate().publicKey;
 /** The task a relinquish task recorded for the marker on an earlier vote. */
 const STORED_TASK = Keypair.generate().publicKey;
+/** The proxy the wallet assigns its position to. */
+const PROXY_KEY = Keypair.generate().publicKey;
+/** The organization whose proposals a proxy assignment propagates votes on. */
+const HELIUM_ORGANIZATION = organizationKey("Helium")[0];
 
 type IdlType = string | Record<string, any>;
 type IdlField = { name: string; type: IdlType } | IdlType;
@@ -207,6 +219,8 @@ describe("POST /governance voting endpoints", () => {
   let vote: VoteModule["vote"];
   let relinquishVote: RelinquishVoteModule["relinquishVote"];
   let relinquishPositionVotes: RelinquishPositionVotesModule["relinquishPositionVotes"];
+  let assign: AssignModule["assign"];
+  let vsrIdlJson: string;
   let vsr: Program<any>;
   let hplCrons: Program<any>;
   let tuktuk: Program<any>;
@@ -432,6 +446,60 @@ describe("POST /governance voting endpoints", () => {
     },
   });
 
+  /** The writable and signer flags of each account of the first VSR instruction. */
+  const vsrAccountFlags = (result: {
+    transactionData: { transactions: { serializedTransaction: string }[] };
+  }) => {
+    const { message } = VersionedTransaction.deserialize(
+      Buffer.from(
+        result.transactionData.transactions[0].serializedTransaction,
+        "base64"
+      )
+    );
+    const keys = message.staticAccountKeys;
+    const ix = message.compiledInstructions.find((i) =>
+      keys[i.programIdIndex].equals(VSR_PROGRAM_ID)
+    )!;
+    const idlIx = vsr.idl.instructions.find((i: any) =>
+      Buffer.from(ix.data.subarray(0, 8)).equals(Buffer.from(i.discriminator))
+    )!;
+    return Object.fromEntries(
+      idlIx.accounts.map((account: any, j: number) => [
+        account.name,
+        {
+          isWritable: message.isAccountWritable(ix.accountKeyIndexes[j]),
+          isSigner: message.isAccountSigner(ix.accountKeyIndexes[j]),
+        },
+      ])
+    );
+  };
+
+  /** The markers of the proxy-vote tasks the returned transactions queue. */
+  const queuedProxyVoteMarkers = (result: {
+    transactionData: { transactions: { serializedTransaction: string }[] };
+  }) =>
+    result.transactionData.transactions.flatMap(({ serializedTransaction }) => {
+      const { message } = VersionedTransaction.deserialize(
+        Buffer.from(serializedTransaction, "base64")
+      );
+      const keys = message.staticAccountKeys;
+      const idlIx = hplCrons.idl.instructions.find(
+        (i: any) => i.name === "queueProxyVoteV0"
+      )!;
+      const markerIndex = idlIx.accounts.findIndex(
+        (account: any) => account.name === "marker"
+      );
+      return message.compiledInstructions
+        .filter(
+          (ix) =>
+            keys[ix.programIdIndex].equals(HPL_CRONS_PROGRAM_ID) &&
+            Buffer.from(ix.data.subarray(0, 8)).equals(
+              Buffer.from(idlIx.discriminator)
+            )
+        )
+        .map((ix) => keys[ix.accountKeyIndexes[markerIndex]].toBase58());
+    });
+
   const voteYes = () =>
     call(vote, {
       walletAddress: WALLET.toBase58(),
@@ -486,6 +554,7 @@ describe("POST /governance voting endpoints", () => {
         readFileSync(path, "utf8"),
       ])
     ) as Record<keyof typeof IDLS, string>;
+    vsrIdlJson = idlJson.vsr;
 
     process.env.PG_USER = "test";
     process.env.PG_NAME = "test";
@@ -533,6 +602,8 @@ describe("POST /governance voting endpoints", () => {
       await import("../../src/server/api/routers/governance/procedures/voting/relinquish-vote"));
     ({ relinquishPositionVotes } =
       await import("../../src/server/api/routers/governance/procedures/voting/relinquish-position-votes"));
+    ({ assign } =
+      await import("../../src/server/api/routers/governance/procedures/proxy/assign"));
   });
 
   after(() => {
@@ -552,7 +623,10 @@ describe("POST /governance voting endpoints", () => {
   describe("for a position the wallet holds", () => {
     const marker = voteMarkerKey(POSITION_MINT, PROPOSAL)[0];
 
-    beforeEach(setUpOwnedPosition);
+    beforeEach(async () => {
+      await setUpOwnedPosition();
+      await setUpRegistrar();
+    });
 
     it("names no extra account when the marker has no relinquish task", async () => {
       const result = await voteYes();
@@ -647,6 +721,9 @@ describe("POST /governance voting endpoints", () => {
 
       expect(error).to.be.instanceOf(ORPCError);
       expect((error as ORPCError<string, unknown>).code).to.eq("BAD_REQUEST");
+      expect((error as Error).message).to.eq(
+        `Position ${POSITION_MINT.toBase58()} cannot vote on proposal ${PROPOSAL.toBase58()}: its registrar only accepts proposals in namespace ${otherNamespace.toBase58()}`
+      );
     });
 
     it("relinquishes a vote without the proposal", async () => {
@@ -657,6 +734,47 @@ describe("POST /governance voting endpoints", () => {
       const result = await relinquishYes();
 
       expect(vsrInstructions(result)).to.deep.eq([foreignRelinquish(PROPOSAL)]);
+      expect(
+        result.transactionData.transactions.map(
+          ({ metadata }) => metadata?.description
+        )
+      ).to.deep.eq([
+        `Relinquish every choice on proposal ${PROPOSAL.toBase58()}`,
+      ]);
+    });
+
+    it("marks the accounts of a relinquish without the proposal", async () => {
+      await setUpOwnedPosition();
+      await setUpRegistrar(otherNamespace);
+      await setUpVote(PROPOSAL);
+
+      const result = await relinquishYes();
+
+      expect(vsrAccountFlags(result)).to.deep.eq({
+        registrar: { isWritable: true, isSigner: false },
+        position: { isWritable: true, isSigner: false },
+        mint: { isWritable: false, isSigner: false },
+        tokenAccount: { isWritable: false, isSigner: false },
+        // The owner also pays the fee, which makes it writable.
+        owner: { isWritable: true, isSigner: true },
+        marker: { isWritable: true, isSigner: false },
+        proposal: { isWritable: false, isSigner: false },
+        rentRefund: { isWritable: true, isSigner: false },
+        systemProgram: { isWritable: false, isSigner: false },
+      });
+    });
+
+    it("refuses to relinquish the vote of a position proxied to the wallet", async () => {
+      await setUpProxiedPosition();
+      await setUpRegistrar(otherNamespace);
+
+      const error = await relinquishYes().catch((e) => e);
+
+      expect(error).to.be.instanceOf(ORPCError);
+      expect((error as ORPCError<string, unknown>).code).to.eq("BAD_REQUEST");
+      expect((error as Error).message).to.eq(
+        `Only the owner of position ${POSITION_MINT.toBase58()} can relinquish its vote on proposal ${PROPOSAL.toBase58()}: its registrar only accepts proposals in namespace ${otherNamespace.toBase58()}`
+      );
     });
 
     it("relinquishes every vote of a position without the proposal", async () => {
@@ -700,6 +818,151 @@ describe("POST /governance voting endpoints", () => {
       expect(vsrInstructions(result).map(({ name }) => name)).to.deep.eq([
         "relinquishVoteV1",
       ]);
+    });
+  });
+
+  describe("when the position's registrar is missing", () => {
+    beforeEach(setUpOwnedPosition);
+
+    it("refuses a vote", async () => {
+      const error = await voteYes().catch((e) => e);
+
+      expect(error).to.be.instanceOf(ORPCError);
+      expect((error as ORPCError<string, unknown>).code).to.eq("NOT_FOUND");
+      expect((error as Error).message).to.eq(
+        `Registrar ${REGISTRAR.toBase58()} of position ${POSITION_MINT.toBase58()} not found`
+      );
+    });
+
+    it("refuses a relinquish", async () => {
+      await setUpVote(PROPOSAL);
+
+      const error = await relinquishYes().catch((e) => e);
+
+      expect(error).to.be.instanceOf(ORPCError);
+      expect((error as ORPCError<string, unknown>).code).to.eq("NOT_FOUND");
+      expect((error as Error).message).to.eq(
+        `Registrar ${REGISTRAR.toBase58()} of position ${POSITION_MINT.toBase58()} not found`
+      );
+    });
+  });
+
+  describe("when the wallet assigns a delegated position to a proxy", () => {
+    const sameNamespaceProposal = organizationProposalKey(
+      HELIUM_ORGANIZATION,
+      0
+    )[0];
+    const otherNamespaceProposal = organizationProposalKey(
+      HELIUM_ORGANIZATION,
+      1
+    )[0];
+
+    beforeEach(async () => {
+      await setUpOwnedPosition();
+      await setUpRegistrar(NAMESPACE);
+      set(delegatedPositionKey(POSITION)[0], HSD_PROGRAM_ID, Buffer.alloc(8));
+      set(
+        HELIUM_ORGANIZATION,
+        ORGANIZATION_PROGRAM_ID,
+        await encodeAccount(organization, "organizationV0", { numProposals: 2 })
+      );
+      set(
+        sameNamespaceProposal,
+        PROPOSAL_PROGRAM_ID,
+        accounts.get(PROPOSAL.toBase58())!.data
+      );
+      set(
+        otherNamespaceProposal,
+        PROPOSAL_PROGRAM_ID,
+        await encodeAccount(proposal, "proposalV0", {
+          state: { voting: { startTs: new BN(NOW - DAY) } },
+          namespace: Keypair.generate().publicKey,
+        })
+      );
+      for (const proposalKey of [sameNamespaceProposal, otherNamespaceProposal]) {
+        set(
+          proxyVoteMarkerKey(PROXY_KEY, proposalKey)[0],
+          VSR_PROGRAM_ID,
+          await encodeAccount(vsr, "proxyMarkerV0", {
+            voter: PROXY_KEY,
+            proposal: proposalKey,
+            choices: [0],
+          })
+        );
+      }
+    });
+
+    it("queues the proxy's vote only on the proposal the registrar accepts", async () => {
+      const result = await call(assign, {
+        walletAddress: WALLET.toBase58(),
+        positionMints: [POSITION_MINT.toBase58()],
+        proxyKey: PROXY_KEY.toBase58(),
+        expirationTime: NOW + DAY,
+      });
+
+      expect(queuedProxyVoteMarkers(result)).to.deep.eq([
+        proxyVoteMarkerKey(PROXY_KEY, sameNamespaceProposal)[0].toBase58(),
+      ]);
+    });
+  });
+
+  describe("isForeignProposal", () => {
+    const otherNamespace = Keypair.generate().publicKey;
+
+    /** The registrar, encoded and decoded with `program`'s IDL. */
+    const decodeRegistrar = async (
+      program: Program<any>,
+      fields: Record<string, unknown>
+    ) =>
+      program.coder.accounts.decode(
+        "registrar",
+        await encodeAccount(program, "registrar", fields)
+      );
+
+    it("treats a registrar decoded without the namespace field as unset", async () => {
+      const idl = JSON.parse(vsrIdlJson);
+      const registrarType = idl.types.find((t: any) => t.name === "Registrar");
+      registrarType.type.fields = registrarType.type.fields.filter(
+        (field: any) => field.name !== "proposal_namespace"
+      );
+      const oldVsr = new Program<any>(idl, vsr.provider);
+
+      const registrar = await decodeRegistrar(oldVsr, {});
+
+      expect(registrar).not.to.have.property("proposalNamespace");
+      expect(isForeignProposal(registrar, { namespace: NAMESPACE })).to.eq(
+        false
+      );
+    });
+
+    it("treats a zeroed namespace as unset", async () => {
+      const registrar = await decodeRegistrar(vsr, {
+        proposalNamespace: new PublicKey(Buffer.alloc(32)),
+      });
+
+      expect(isForeignProposal(registrar, { namespace: NAMESPACE })).to.eq(
+        false
+      );
+    });
+
+    it("accepts a proposal in the namespace", async () => {
+      const registrar = await decodeRegistrar(vsr, {
+        proposalNamespace: NAMESPACE,
+      });
+
+      expect(isForeignProposal(registrar, { namespace: NAMESPACE })).to.eq(
+        false
+      );
+    });
+
+    it("rejects a proposal in another namespace", async () => {
+      const registrar = await decodeRegistrar(vsr, {
+        proposalNamespace: otherNamespace,
+      });
+
+      expect(isForeignProposal(registrar, { namespace: NAMESPACE })).to.eq(
+        true
+      );
     });
   });
 });

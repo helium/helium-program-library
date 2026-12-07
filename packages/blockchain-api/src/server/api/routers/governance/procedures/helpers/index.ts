@@ -11,3 +11,4 @@ export * from "./delegation-accounts";
 export * from "./claim-bot-accounts";
 export * from "./delegation-submission";
 export * from "./proposal-namespace";
+export * from "./position-registrars";

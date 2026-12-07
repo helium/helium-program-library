@@ -25,6 +25,8 @@ import {
   requirePositionOwnership,
   buildBatchedTransactions,
   isForeignProposal,
+  relinquishForeignVoteInstruction,
+  requirePositionRegistrars,
 } from "../helpers";
 import type { InstructionGroup } from "../helpers";
 
@@ -72,8 +74,11 @@ export const relinquishPositionVotes =
         throw errors.NOT_FOUND({ message: "Organization not found" });
       }
 
-      const registrar = await vsrProgram.account.registrar.fetch(
-        positionAcc.registrar,
+      const [{ registrar }] = await requirePositionRegistrars(
+        vsrProgram,
+        [positionMint],
+        [positionAcc],
+        errors,
       );
 
       const proposalKeys = Array(organizationAcc.numProposals)
@@ -127,20 +132,12 @@ export const relinquishPositionVotes =
 
         if (isForeignProposal(registrar, account)) {
           instructions.push(
-            await vsrProgram.methods
-              .relinquishForeignVoteV0()
-              .accountsStrict({
-                registrar: positionAcc.registrar,
-                position: positionPubkey,
-                mint: positionMintPubkey,
-                tokenAccount,
-                owner: walletPubkey,
-                marker: markerPubkey,
-                proposal: pubkey,
-                rentRefund: marker.rentRefund,
-                systemProgram: SystemProgram.programId,
-              })
-              .instruction(),
+            await relinquishForeignVoteInstruction(vsrProgram, {
+              position: positionPubkey,
+              tokenAccount,
+              owner: walletPubkey,
+              proposal: pubkey,
+            }),
           );
         } else if (typeof account.state.voting !== "undefined") {
           for (const choice of marker.choices) {
