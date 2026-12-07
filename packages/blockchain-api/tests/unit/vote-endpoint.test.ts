@@ -302,6 +302,16 @@ describe("POST /governance voting endpoints", () => {
       })
     );
 
+  /** The voter stake registry as its IDL read before the namespace field. */
+  const vsrWithoutNamespace = () => {
+    const idl = JSON.parse(vsrIdlJson);
+    const registrarType = idl.types.find((t: any) => t.name === "Registrar");
+    registrarType.type.fields = registrarType.type.fields.filter(
+      (field: any) => field.name !== "proposal_namespace"
+    );
+    return new Program<any>(idl, vsr.provider);
+  };
+
   /** The wallet's vote for choice 0 on `proposalKey`. */
   const setUpVote = async (proposalKey: PublicKey) =>
     set(
@@ -764,17 +774,32 @@ describe("POST /governance voting endpoints", () => {
       });
     });
 
-    it("refuses to relinquish the vote of a position proxied to the wallet", async () => {
+    it("relinquishes the wallet's proxy vote for a position proxied to it", async () => {
       await setUpProxiedPosition();
       await setUpRegistrar(otherNamespace);
-
-      const error = await relinquishYes().catch((e) => e);
-
-      expect(error).to.be.instanceOf(ORPCError);
-      expect((error as ORPCError<string, unknown>).code).to.eq("BAD_REQUEST");
-      expect((error as Error).message).to.eq(
-        `Only the owner of position ${POSITION_MINT.toBase58()} can relinquish its vote on proposal ${PROPOSAL.toBase58()}: its registrar only accepts proposals in namespace ${otherNamespace.toBase58()}`
+      set(
+        proxyVoteMarkerKey(WALLET, PROPOSAL)[0],
+        VSR_PROGRAM_ID,
+        await encodeAccount(vsr, "proxyMarkerV0", {
+          voter: WALLET,
+          proposal: PROPOSAL,
+          choices: [0],
+        })
       );
+
+      const result = await relinquishYes();
+
+      expect(vsrInstructions(result)).to.deep.eq([
+        {
+          name: "proxiedRelinquishVoteV1",
+          accounts: {
+            marker: proxyVoteMarkerKey(WALLET, PROPOSAL)[0].toBase58(),
+            voter: WALLET.toBase58(),
+            proposal: PROPOSAL.toBase58(),
+            systemProgram: SystemProgram.programId.toBase58(),
+          },
+        },
+      ]);
     });
 
     it("relinquishes every vote of a position without the proposal", async () => {
@@ -906,6 +931,43 @@ describe("POST /governance voting endpoints", () => {
     });
   });
 
+  describe("for a registrar written before the namespace field", () => {
+    beforeEach(async () => {
+      await setUpOwnedPosition();
+      // initialize_registrar_v0 allocates 60 spare bytes past the struct, and
+      // resize_to_fit pads 64. A registrar update_registrar_namespace_v0 never
+      // touched ends in those zeroed spare bytes, where the field now lies.
+      set(
+        REGISTRAR,
+        VSR_PROGRAM_ID,
+        Buffer.concat([
+          await encodeAccount(vsrWithoutNamespace(), "registrar", {
+            proxyConfig: PROXY_CONFIG,
+          }),
+          Buffer.alloc(60),
+        ])
+      );
+    });
+
+    it("votes through the proposal", async () => {
+      const result = await voteYes();
+
+      expect(vsrInstructions(result).map(({ name }) => name)).to.deep.eq([
+        "voteV0",
+      ]);
+    });
+
+    it("relinquishes a vote through the proposal", async () => {
+      await setUpVote(PROPOSAL);
+
+      const result = await relinquishYes();
+
+      expect(vsrInstructions(result).map(({ name }) => name)).to.deep.eq([
+        "relinquishVoteV1",
+      ]);
+    });
+  });
+
   describe("isForeignProposal", () => {
     const otherNamespace = Keypair.generate().publicKey;
 
@@ -920,14 +982,7 @@ describe("POST /governance voting endpoints", () => {
       );
 
     it("treats a registrar decoded without the namespace field as unset", async () => {
-      const idl = JSON.parse(vsrIdlJson);
-      const registrarType = idl.types.find((t: any) => t.name === "Registrar");
-      registrarType.type.fields = registrarType.type.fields.filter(
-        (field: any) => field.name !== "proposal_namespace"
-      );
-      const oldVsr = new Program<any>(idl, vsr.provider);
-
-      const registrar = await decodeRegistrar(oldVsr, {});
+      const registrar = await decodeRegistrar(vsrWithoutNamespace(), {});
 
       expect(registrar).not.to.have.property("proposalNamespace");
       expect(isForeignProposal(registrar, { namespace: NAMESPACE })).to.eq(
