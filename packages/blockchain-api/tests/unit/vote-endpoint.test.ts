@@ -11,6 +11,10 @@ import {
   PROGRAM_ID as PROXY_PROGRAM_ID,
   proxyAssignmentKey,
 } from "@helium/nft-proxy-sdk";
+import {
+  PROGRAM_ID as ORGANIZATION_PROGRAM_ID,
+  proposalKey as organizationProposalKey,
+} from "@helium/organization-sdk";
 import { PROGRAM_ID as PROPOSAL_PROGRAM_ID } from "@helium/proposal-sdk";
 import { useBackwardsCompatibleIdl } from "@helium/spl-utils";
 import { PROGRAM_ID as STATE_CONTROLLER_PROGRAM_ID } from "@helium/state-controller-sdk";
@@ -29,9 +33,10 @@ import {
   Connection,
   Keypair,
   PublicKey,
+  SystemProgram,
   VersionedTransaction,
 } from "@solana/web3.js";
-import { call } from "@orpc/server";
+import { call, ORPCError } from "@orpc/server";
 import BN from "bn.js";
 import { expect } from "chai";
 import { after, before, beforeEach, describe, it } from "mocha";
@@ -44,6 +49,10 @@ import { startStubRpc, withContext } from "./helpers/stub-rpc";
  */
 type VoteModule =
   typeof import("../../src/server/api/routers/governance/procedures/voting/vote");
+type RelinquishVoteModule =
+  typeof import("../../src/server/api/routers/governance/procedures/voting/relinquish-vote");
+type RelinquishPositionVotesModule =
+  typeof import("../../src/server/api/routers/governance/procedures/voting/relinquish-position-votes");
 
 const REPO = resolve(__dirname, "../../../..");
 /** The IDLs the stub serves on chain. */
@@ -55,6 +64,7 @@ const IDLS = {
     "packages/tuktuk-dca-service/tests/fixtures/tuktuk.json"
   ),
   proposal: resolve(REPO, "packages/spl-utils/src/idl/proposal.json"),
+  organization: resolve(REPO, "packages/spl-utils/src/idl/organization.json"),
   stateController: resolve(
     REPO,
     "packages/spl-utils/src/idl/state_controller.json"
@@ -76,6 +86,10 @@ const PROXY_CONFIG = Keypair.generate().publicKey;
 const PROPOSAL = Keypair.generate().publicKey;
 const PROPOSAL_CONFIG = Keypair.generate().publicKey;
 const RESOLUTION_SETTINGS = Keypair.generate().publicKey;
+/** The namespace of the proposal. */
+const NAMESPACE = Keypair.generate().publicKey;
+const ORGANIZATION = Keypair.generate().publicKey;
+const RENT_REFUND = Keypair.generate().publicKey;
 /** The task a relinquish task recorded for the marker on an earlier vote. */
 const STORED_TASK = Keypair.generate().publicKey;
 
@@ -189,14 +203,17 @@ const rpcResult = (method: string, params: any[]): unknown => {
 
 let server: Server;
 
-describe("POST /governance/vote queues the marker's relinquish task", () => {
+describe("POST /governance voting endpoints", () => {
   let vote: VoteModule["vote"];
+  let relinquishVote: RelinquishVoteModule["relinquishVote"];
+  let relinquishPositionVotes: RelinquishPositionVotesModule["relinquishPositionVotes"];
   let vsr: Program<any>;
   let hplCrons: Program<any>;
   let tuktuk: Program<any>;
   let proposal: Program<any>;
   let stateController: Program<any>;
   let proxy: Program<any>;
+  let organization: Program<any>;
   // The on-chain IDL accounts every case keeps.
   let idlAddresses: Set<string>;
 
@@ -207,6 +224,7 @@ describe("POST /governance/vote queues the marker's relinquish task", () => {
       PROPOSAL_PROGRAM_ID,
       await encodeAccount(proposal, "proposalV0", {
         state: { voting: { startTs: new BN(NOW - DAY) } },
+        namespace: NAMESPACE,
         proposalConfig: PROPOSAL_CONFIG,
         maxChoicesPerVoter: 1,
         choices: [
@@ -249,12 +267,53 @@ describe("POST /governance/vote queues the marker's relinquish task", () => {
       await encodeAccount(vsr, "positionV0", {
         registrar: REGISTRAR,
         mint: POSITION_MINT,
+        numActiveVotes: 1,
       })
     );
     set(
       getAssociatedTokenAddressSync(POSITION_MINT, WALLET, true),
       TOKEN_PROGRAM_ID,
       Buffer.alloc(165)
+    );
+  };
+
+  /** The registrar, accepting proposals in `proposalNamespace`. */
+  const setUpRegistrar = async (proposalNamespace = PublicKey.default) =>
+    set(
+      REGISTRAR,
+      VSR_PROGRAM_ID,
+      await encodeAccount(vsr, "registrar", {
+        proxyConfig: PROXY_CONFIG,
+        proposalNamespace,
+      })
+    );
+
+  /** The wallet's vote for choice 0 on `proposalKey`. */
+  const setUpVote = async (proposalKey: PublicKey) =>
+    set(
+      voteMarkerKey(POSITION_MINT, proposalKey)[0],
+      VSR_PROGRAM_ID,
+      await encodeAccount(vsr, "voteMarkerV0", {
+        voter: WALLET,
+        registrar: REGISTRAR,
+        proposal: proposalKey,
+        mint: POSITION_MINT,
+        choices: [0],
+        rentRefund: RENT_REFUND,
+      })
+    );
+
+  /** An organization whose only proposal, at `orgProposal`, is the voting one. */
+  const setUpOrganizationProposal = async (orgProposal: PublicKey) => {
+    set(
+      ORGANIZATION,
+      ORGANIZATION_PROGRAM_ID,
+      await encodeAccount(organization, "organizationV0", { numProposals: 1 })
+    );
+    set(
+      orgProposal,
+      PROPOSAL_PROGRAM_ID,
+      accounts.get(PROPOSAL.toBase58())!.data
     );
   };
 
@@ -268,11 +327,7 @@ describe("POST /governance/vote queues the marker's relinquish task", () => {
         mint: POSITION_MINT,
       })
     );
-    set(
-      REGISTRAR,
-      VSR_PROGRAM_ID,
-      await encodeAccount(vsr, "registrar", { proxyConfig: PROXY_CONFIG })
-    );
+    await setUpRegistrar();
     set(
       proxyAssignmentKey(PROXY_CONFIG, POSITION_MINT, WALLET)[0],
       PROXY_PROGRAM_ID,
@@ -313,6 +368,69 @@ describe("POST /governance/vote queues the marker's relinquish task", () => {
         },
       })
     );
+
+  const relinquishYes = () =>
+    call(relinquishVote, {
+      walletAddress: WALLET.toBase58(),
+      proposalKey: PROPOSAL.toBase58(),
+      positionMints: [POSITION_MINT.toBase58()],
+      choice: 0,
+    });
+
+  const relinquishAllVotes = () =>
+    call(relinquishPositionVotes, {
+      walletAddress: WALLET.toBase58(),
+      positionMint: POSITION_MINT.toBase58(),
+      organization: ORGANIZATION.toBase58(),
+    });
+
+  /** The voter stake registry instructions across the returned transactions. */
+  const vsrInstructions = (result: {
+    transactionData: { transactions: { serializedTransaction: string }[] };
+  }) =>
+    result.transactionData.transactions.flatMap(({ serializedTransaction }) => {
+      const { message } = VersionedTransaction.deserialize(
+        Buffer.from(serializedTransaction, "base64")
+      );
+      const keys = message.staticAccountKeys;
+      return message.compiledInstructions
+        .filter((ix) => keys[ix.programIdIndex].equals(VSR_PROGRAM_ID))
+        .map((ix) => {
+          const discriminator = Buffer.from(ix.data.subarray(0, 8));
+          const idlIx = vsr.idl.instructions.find((i: any) =>
+            discriminator.equals(Buffer.from(i.discriminator))
+          )!;
+          return {
+            name: idlIx.name,
+            accounts: Object.fromEntries(
+              idlIx.accounts.map((account: any, j: number) => [
+                account.name,
+                keys[ix.accountKeyIndexes[j]].toBase58(),
+              ])
+            ),
+          };
+        });
+    });
+
+  /** The relinquish of the position's vote on `proposalKey` that skips the proposal. */
+  const foreignRelinquish = (proposalKey: PublicKey) => ({
+    name: "relinquishForeignVoteV0",
+    accounts: {
+      registrar: REGISTRAR.toBase58(),
+      position: POSITION.toBase58(),
+      mint: POSITION_MINT.toBase58(),
+      tokenAccount: getAssociatedTokenAddressSync(
+        POSITION_MINT,
+        WALLET,
+        true
+      ).toBase58(),
+      owner: WALLET.toBase58(),
+      marker: voteMarkerKey(POSITION_MINT, proposalKey)[0].toBase58(),
+      proposal: proposalKey.toBase58(),
+      rentRefund: RENT_REFUND.toBase58(),
+      systemProgram: SystemProgram.programId.toBase58(),
+    },
+  });
 
   const voteYes = () =>
     call(vote, {
@@ -387,6 +505,7 @@ describe("POST /governance/vote queues the marker's relinquish task", () => {
     hplCrons = program(idlJson.hplCrons);
     tuktuk = program(idlJson.tuktuk);
     proposal = program(idlJson.proposal);
+    organization = program(idlJson.organization);
     stateController = program(idlJson.stateController);
     proxy = new Program<any>(
       useBackwardsCompatibleIdl(PROXY_PROGRAM_ID, null),
@@ -410,6 +529,10 @@ describe("POST /governance/vote queues the marker's relinquish task", () => {
     forgetServerModules();
     ({ vote } =
       await import("../../src/server/api/routers/governance/procedures/voting/vote"));
+    ({ relinquishVote } =
+      await import("../../src/server/api/routers/governance/procedures/voting/relinquish-vote"));
+    ({ relinquishPositionVotes } =
+      await import("../../src/server/api/routers/governance/procedures/voting/relinquish-position-votes"));
   });
 
   after(() => {
@@ -497,6 +620,86 @@ describe("POST /governance/vote queues the marker's relinquish task", () => {
 
       expect(relinquishInstructions(result)).to.deep.eq([]);
       expect(result.transactionData.transactions).to.have.length(1);
+    });
+  });
+
+  describe("when the registrar accepts another proposal namespace", () => {
+    const otherNamespace = Keypair.generate().publicKey;
+
+    it("refuses a vote from a position the wallet holds", async () => {
+      await setUpOwnedPosition();
+      await setUpRegistrar(otherNamespace);
+
+      const error = await voteYes().catch((e) => e);
+
+      expect(error).to.be.instanceOf(ORPCError);
+      expect((error as ORPCError<string, unknown>).code).to.eq("BAD_REQUEST");
+      expect((error as Error).message).to.eq(
+        `Position ${POSITION_MINT.toBase58()} cannot vote on proposal ${PROPOSAL.toBase58()}: its registrar only accepts proposals in namespace ${otherNamespace.toBase58()}`
+      );
+    });
+
+    it("refuses a vote from a position proxied to the wallet", async () => {
+      await setUpProxiedPosition();
+      await setUpRegistrar(otherNamespace);
+
+      const error = await voteYes().catch((e) => e);
+
+      expect(error).to.be.instanceOf(ORPCError);
+      expect((error as ORPCError<string, unknown>).code).to.eq("BAD_REQUEST");
+    });
+
+    it("relinquishes a vote without the proposal", async () => {
+      await setUpOwnedPosition();
+      await setUpRegistrar(otherNamespace);
+      await setUpVote(PROPOSAL);
+
+      const result = await relinquishYes();
+
+      expect(vsrInstructions(result)).to.deep.eq([foreignRelinquish(PROPOSAL)]);
+    });
+
+    it("relinquishes every vote of a position without the proposal", async () => {
+      const orgProposal = organizationProposalKey(ORGANIZATION, 0)[0];
+      await setUpOwnedPosition();
+      await setUpRegistrar(otherNamespace);
+      await setUpOrganizationProposal(orgProposal);
+      await setUpVote(orgProposal);
+
+      const result = await relinquishAllVotes();
+
+      expect(vsrInstructions(result)).to.deep.eq([
+        foreignRelinquish(orgProposal),
+      ]);
+    });
+  });
+
+  describe("when the registrar accepts the proposal namespace", () => {
+    beforeEach(async () => {
+      await setUpOwnedPosition();
+      await setUpRegistrar(NAMESPACE);
+    });
+
+    it("relinquishes a vote through the proposal", async () => {
+      await setUpVote(PROPOSAL);
+
+      const result = await relinquishYes();
+
+      expect(vsrInstructions(result).map(({ name }) => name)).to.deep.eq([
+        "relinquishVoteV1",
+      ]);
+    });
+
+    it("relinquishes every vote of a position through the proposal", async () => {
+      const orgProposal = organizationProposalKey(ORGANIZATION, 0)[0];
+      await setUpOrganizationProposal(orgProposal);
+      await setUpVote(orgProposal);
+
+      const result = await relinquishAllVotes();
+
+      expect(vsrInstructions(result).map(({ name }) => name)).to.deep.eq([
+        "relinquishVoteV1",
+      ]);
     });
   });
 });

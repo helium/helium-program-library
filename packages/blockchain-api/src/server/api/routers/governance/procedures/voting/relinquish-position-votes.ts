@@ -21,7 +21,11 @@ import {
   TransactionInstruction,
 } from "@solana/web3.js";
 import BN from "bn.js";
-import { requirePositionOwnership, buildBatchedTransactions } from "../helpers";
+import {
+  requirePositionOwnership,
+  buildBatchedTransactions,
+  isForeignProposal,
+} from "../helpers";
 import type { InstructionGroup } from "../helpers";
 
 export const relinquishPositionVotes =
@@ -46,7 +50,7 @@ export const relinquishPositionVotes =
         throw errors.NOT_FOUND({ message: "Position not found" });
       }
 
-      await requirePositionOwnership(
+      const tokenAccount = await requirePositionOwnership(
         connection,
         positionMintPubkey,
         walletPubkey,
@@ -67,6 +71,10 @@ export const relinquishPositionVotes =
       if (!organizationAcc) {
         throw errors.NOT_FOUND({ message: "Organization not found" });
       }
+
+      const registrar = await vsrProgram.account.registrar.fetch(
+        positionAcc.registrar,
+      );
 
       const proposalKeys = Array(organizationAcc.numProposals)
         .fill(0)
@@ -117,7 +125,24 @@ export const relinquishPositionVotes =
       } of markersWithChoices) {
         const instructions: TransactionInstruction[] = [];
 
-        if (typeof account.state.voting !== "undefined") {
+        if (isForeignProposal(registrar, account)) {
+          instructions.push(
+            await vsrProgram.methods
+              .relinquishForeignVoteV0()
+              .accountsStrict({
+                registrar: positionAcc.registrar,
+                position: positionPubkey,
+                mint: positionMintPubkey,
+                tokenAccount,
+                owner: walletPubkey,
+                marker: markerPubkey,
+                proposal: pubkey,
+                rentRefund: marker.rentRefund,
+                systemProgram: SystemProgram.programId,
+              })
+              .instruction(),
+          );
+        } else if (typeof account.state.voting !== "undefined") {
           for (const choice of marker.choices) {
             instructions.push(
               await vsrProgram.methods

@@ -23,13 +23,17 @@ import {
   proxyVoteMarkerKey,
   voteMarkerKey,
 } from "@helium/voter-stake-registry-sdk";
-import { NATIVE_MINT } from "@solana/spl-token";
+import {
+  getAssociatedTokenAddressSync,
+  NATIVE_MINT,
+} from "@solana/spl-token";
 import { PublicKey, SystemProgram } from "@solana/web3.js";
 import BN from "bn.js";
 import {
   TASK_QUEUE,
   validatePositionOwnershipBatch,
   buildBatchedTransactions,
+  isForeignProposal,
 } from "../helpers";
 import type { InstructionGroup } from "../helpers";
 
@@ -71,7 +75,8 @@ export const relinquishVote = publicProcedure.governance.relinquishVote.handler(
 
     // Batched ownership + proxy-assignment resolution (see vote.ts): one
     // getMultipleAccounts per 100 instead of ~2 sequential RPCs per position, so
-    // a large proxied relinquish doesn't exceed the gateway timeout.
+    // a large proxied relinquish doesn't exceed the gateway timeout. Owned
+    // positions need their registrar too, for its proposal namespace.
     const isOwnerByIndex = await validatePositionOwnershipBatch(
       connection,
       positionMintPubkeys,
@@ -79,13 +84,11 @@ export const relinquishVote = publicProcedure.governance.relinquishVote.handler(
     );
 
     const registrarKeySet = new Set<string>();
-    positionAccounts.forEach(
-      (acc: (typeof positionAccounts)[number], i: number) => {
-        if (acc && !isOwnerByIndex[i]) {
-          registrarKeySet.add(acc.registrar.toBase58());
-        }
-      },
-    );
+    positionAccounts.forEach((acc: (typeof positionAccounts)[number]) => {
+      if (acc) {
+        registrarKeySet.add(acc.registrar.toBase58());
+      }
+    });
     const registrarKeysToFetch: string[] = Array.from(registrarKeySet);
     const registrarAccounts = registrarKeysToFetch.length
       ? await vsrProgram.account.registrar.fetchMultiple(
@@ -158,18 +161,39 @@ export const relinquishVote = publicProcedure.governance.relinquishVote.handler(
         continue;
       }
 
+      const registrar = registrarByKey.get(positionAcc.registrar.toBase58());
+      const instruction =
+        registrar && isForeignProposal(registrar, proposalAcc)
+          ? await vsrProgram.methods
+              .relinquishForeignVoteV0()
+              .accountsStrict({
+                registrar: positionAcc.registrar,
+                position: positionPubkeys[i],
+                mint: positionMintPubkeys[i],
+                tokenAccount: getAssociatedTokenAddressSync(
+                  positionMintPubkeys[i],
+                  walletPubkey,
+                  true,
+                ),
+                owner: walletPubkey,
+                marker: markerKeys[i],
+                proposal: proposalPubkey,
+                rentRefund: marker.rentRefund,
+                systemProgram: SystemProgram.programId,
+              })
+              .instruction()
+          : await vsrProgram.methods
+              .relinquishVoteV1({ choice })
+              .accountsPartial({
+                proposal: proposalPubkey,
+                position: positionPubkeys[i],
+                marker: markerKeys[i],
+                voter: walletPubkey,
+              })
+              .instruction();
+
       groups.push({
-        instructions: [
-          await vsrProgram.methods
-            .relinquishVoteV1({ choice })
-            .accountsPartial({
-              proposal: proposalPubkey,
-              position: positionPubkeys[i],
-              marker: markerKeys[i],
-              voter: walletPubkey,
-            })
-            .instruction(),
-        ],
+        instructions: [instruction],
         metadata: {
           type: "voting_relinquish",
           description: `Relinquish vote for choice ${choice}`,

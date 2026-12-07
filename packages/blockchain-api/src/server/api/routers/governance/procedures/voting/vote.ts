@@ -39,6 +39,7 @@ import {
   TASK_QUEUE,
   validatePositionOwnershipBatch,
   buildBatchedTransactions,
+  isForeignProposal,
 } from "../helpers";
 import type { InstructionGroup } from "../helpers";
 
@@ -145,15 +146,14 @@ export const vote = publicProcedure.governance.vote.handler(
     // each position's registrar (→ proxyConfig), then fetch all proxy assignments
     // in one batched call instead of one fetchNullable per position. Without this,
     // a large proxied voter triggers ~2 sequential RPCs per position and the
-    // request exceeds the gateway timeout.
+    // request exceeds the gateway timeout. Owned positions need their registrar
+    // too, for its proposal namespace.
     const registrarKeySet = new Set<string>();
-    positionAccounts.forEach(
-      (acc: (typeof positionAccounts)[number], i: number) => {
-        if (acc && !isOwnerByIndex[i]) {
-          registrarKeySet.add(acc.registrar.toBase58());
-        }
-      },
-    );
+    positionAccounts.forEach((acc: (typeof positionAccounts)[number]) => {
+      if (acc) {
+        registrarKeySet.add(acc.registrar.toBase58());
+      }
+    });
     const registrarKeysToFetch: string[] = Array.from(registrarKeySet);
     const registrarAccounts = registrarKeysToFetch.length
       ? await vsrProgram.account.registrar.fetchMultiple(
@@ -206,6 +206,13 @@ export const vote = publicProcedure.governance.vote.handler(
       if (!positionAcc) {
         throw errors.NOT_FOUND({
           message: `Position ${positionMint} not found`,
+        });
+      }
+
+      const registrar = registrarByKey.get(positionAcc.registrar.toBase58());
+      if (registrar && isForeignProposal(registrar, proposalAcc)) {
+        throw errors.BAD_REQUEST({
+          message: `Position ${positionMint} cannot vote on proposal ${proposalKey}: its registrar only accepts proposals in namespace ${registrar.proposalNamespace.toBase58()}`,
         });
       }
 
