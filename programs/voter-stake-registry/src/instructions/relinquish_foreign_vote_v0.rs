@@ -62,13 +62,14 @@ pub fn handler(ctx: Context<RelinquishForeignVoteV0>) -> Result<()> {
     .position
     .remove_recent_proposal(ctx.accounts.proposal.key());
   ctx.accounts.position.registrar_paid_rent = u64::try_from(
-    i64::try_from(ctx.accounts.position.registrar_paid_rent).unwrap()
+    i64::try_from(ctx.accounts.position.registrar_paid_rent)
+      .map_err(|_| VsrError::ArithmeticError)?
       + resize_to_fit_pda(
         &ctx.accounts.registrar.to_account_info(),
         &ctx.accounts.position,
       )?,
   )
-  .unwrap();
+  .map_err(|_| VsrError::ArithmeticError)?;
 
   Ok(())
 }
