@@ -1,8 +1,8 @@
 ---
 "@helium/idls": minor
 "@helium/hpl-crons-sdk": patch
-"@helium/dc-auto-top-sdk": patch
-"@helium/tuktuk-dca-sdk": patch
+"@helium/dc-auto-top-sdk": minor
+"@helium/tuktuk-dca-sdk": minor
 "@helium/welcome-pack-sdk": patch
 "@helium/spl-utils": patch
 "@helium/voter-stake-registry-hooks": patch

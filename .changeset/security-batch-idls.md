@@ -2,7 +2,7 @@
 "@helium/idls": minor
 "@helium/helium-sub-daos-sdk": patch
 "@helium/voter-stake-registry-sdk": patch
-"@helium/mini-fanout-sdk": patch
+"@helium/mini-fanout-sdk": minor
 "@helium/tuktuk-dca-sdk": patch
 "@helium/dc-auto-top-sdk": patch
 ---
