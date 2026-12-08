@@ -16,7 +16,7 @@ import { readFileSync } from "fs";
 import path from "path";
 import { Sequelize } from "sequelize";
 import { sign } from "tweetnacl";
-import { registerProxyVote, urlOrigins } from "../src/proxyVoteRoute";
+import { registerProxyVote } from "../src/proxyVoteRoute";
 import {
   applySchema,
   seedPosition,
@@ -474,18 +474,5 @@ describe("POST /v1/proposals/:proposal/proxy-vote/:wallet", () => {
     const counts = withDiscriminator(body, COUNT_PROXY_VOTE);
     expect(counts).to.have.length(1);
     expect(counts[0].programId.toBase58()).to.equal(VSR_PROGRAM_ID.toBase58());
-  });
-});
-
-describe("urlOrigins", () => {
-  it("reads the origin of each entry in a comma-separated list", () => {
-    expect(
-      urlOrigins(" https://a.example/v1 , ,http://b.example:8080", "ORIGINS")
-    ).to.deep.equal(["https://a.example", "http://b.example:8080"]);
-  });
-
-  it("refuses an entry without an http or https scheme", () => {
-    expect(() => urlOrigins("a.example", "ORIGINS")).to.throw("ORIGINS");
-    expect(() => urlOrigins("ftp://a.example", "ORIGINS")).to.throw("ORIGINS");
   });
 });

@@ -70,14 +70,14 @@ const STALE_READ_WINDOW_SECS = 60;
 const PREFLIGHT_POLL_TIMEOUT_MS = 30_000;
 const PREFLIGHT_POLL_INTERVAL_MS = 1_000;
 
-async function sendMemoResponse(
+const sendMemoResponse = async (
   reply: any,
   task: PublicKey,
   taskQueuedAt: BN,
   tuktukProgram: Program<Tuktuk>,
   message: string,
   keypair: Keypair,
-) {
+) => {
   const memoInstruction = new TransactionInstruction({
     keys: [],
     programId: MEMO_PROGRAM_ID,
@@ -114,9 +114,9 @@ async function sendMemoResponse(
       is_writable: acc.isWritable,
     })),
   });
-}
+};
 
-async function processVaaInstructions(
+const processVaaInstructions = async (
   deps: WriteDeps,
   request: any,
   reply: any,
@@ -129,7 +129,7 @@ async function processVaaInstructions(
   priceUpdateId: string,
   feedId: number[],
   index: number = 0,
-) {
+) => {
   const tuktukProgram = await deps.getTuktukProgram();
   const [payer, payerBump] = customSignerKey(taskQueue, [
     Buffer.from("pyth-payer"),
@@ -433,30 +433,7 @@ async function processVaaInstructions(
     })),
   };
   reply.status(200).send(resp);
-}
-
-// The URL origins in a comma-separated envValue. Throws when an entry is not
-// an http or https URL.
-export const urlOrigins = (
-  envValue: string | undefined,
-  source: string,
-): string[] =>
-  (envValue || "")
-    .split(",")
-    .map((origin) => origin.trim())
-    .filter(Boolean)
-    .map((origin) => {
-      let url: URL | undefined;
-      try {
-        url = new URL(origin);
-      } catch {}
-      if (!url || (url.protocol !== "http:" && url.protocol !== "https:")) {
-        throw new Error(
-          `${source} entry "${origin}" needs an http or https scheme`,
-        );
-      }
-      return url.origin;
-    });
+};
 
 // Registered separately from index.ts so the route can be exercised with
 // fastify.inject() in a unit test; index.ts reads the keypair at import time.

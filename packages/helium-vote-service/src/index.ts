@@ -42,8 +42,8 @@ import {
 } from "./solana";
 import NodeCache from "node-cache";
 import { subDaoKey } from "@helium/helium-sub-daos-sdk";
-import { allowedTaskQueues } from "@helium/hpl-crons-sdk";
-import { ORG_IDS, registerProxyVote, urlOrigins } from "./proxyVoteRoute";
+import { allowedTaskQueues, urlOrigins } from "@helium/hpl-crons-sdk";
+import { ORG_IDS, registerProxyVote } from "./proxyVoteRoute";
 
 export const server: FastifyInstance = Fastify({
   logger: true,

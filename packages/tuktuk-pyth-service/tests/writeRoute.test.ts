@@ -13,7 +13,7 @@ import Fastify, { FastifyInstance } from "fastify";
 import { readFileSync } from "fs";
 import path from "path";
 import { sign } from "tweetnacl";
-import { registerWrite, urlOrigins } from "../src/writeRoute";
+import { registerWrite } from "../src/writeRoute";
 
 const ORIGIN = "https://tuktuk-pyth-v2.web.helium.io";
 
@@ -375,18 +375,5 @@ describe("POST /v1/write/:priceUpdateId", () => {
 
     expect(res.statusCode).to.equal(400);
     expect(res.json()).to.not.have.property("signature");
-  });
-});
-
-describe("urlOrigins", () => {
-  it("reads the origin of each entry in a comma-separated list", () => {
-    expect(
-      urlOrigins(" https://a.example/v1 , ,http://b.example:8080", "ORIGINS"),
-    ).to.deep.equal(["https://a.example", "http://b.example:8080"]);
-  });
-
-  it("refuses an entry without an http or https scheme", () => {
-    expect(() => urlOrigins("a.example", "ORIGINS")).to.throw("ORIGINS");
-    expect(() => urlOrigins("ftp://a.example", "ORIGINS")).to.throw("ORIGINS");
   });
 });

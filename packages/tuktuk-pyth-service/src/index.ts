@@ -1,7 +1,11 @@
 import { AnchorProvider, Program, Wallet } from "@anchor-lang/core";
 import { convertIdlToCamelCase } from "@anchor-lang/core/dist/cjs/idl";
 import cors from "@fastify/cors";
-import { allowedTaskQueues, init as initHplCrons } from "@helium/hpl-crons-sdk";
+import {
+  allowedTaskQueues,
+  init as initHplCrons,
+  urlOrigins,
+} from "@helium/hpl-crons-sdk";
 import { Tuktuk } from "@helium/tuktuk-idls/lib/types/tuktuk";
 import { customSignerKey, init } from "@helium/tuktuk-sdk";
 import { HermesClient } from "@pythnetwork/hermes-client";
@@ -31,7 +35,7 @@ import {
 } from "./env";
 import { PythPriceUpdate } from "./model";
 import { IDL } from "./wormhole";
-import { registerWrite, urlOrigins } from "./writeRoute";
+import { registerWrite } from "./writeRoute";
 
 // @ts-ignore
 const camelCaseIDL = convertIdlToCamelCase(IDL);

@@ -29,6 +29,7 @@ import {
 import {
   allowedTaskQueues,
   init as initHplCrons,
+  urlOrigins,
   verifyRemoteTask,
 } from "@helium/hpl-crons-sdk";
 import { HeliumEntityManager } from "@helium/idls/lib/types/helium_entity_manager";
@@ -88,18 +89,17 @@ export * from "./database";
 type IdlAccountItem = { name: string; accounts?: IdlAccountItem[] };
 
 /** The account names of an IDL instruction in the order of its account list, with groups flattened. */
-function flatAccountNames(accounts: readonly IdlAccountItem[]): string[] {
-  return accounts.flatMap((account) =>
+const flatAccountNames = (accounts: readonly IdlAccountItem[]): string[] =>
+  accounts.flatMap((account) =>
     account.accounts ? flatAccountNames(account.accounts) : [account.name]
   );
-}
 
 /**
  * The account names in which `signTransaction` lets the oracle key appear, per instruction.
  * The oracle key is the signer of the set-rewards instructions. In every other slot it would
  * pay rent or sign for an account that is not its own.
  */
-function oracleSlotsAllowed(instructionName: string): string[] {
+const oracleSlotsAllowed = (instructionName: string): string[] => {
   switch (instructionName) {
     case "setCurrentRewardsV0":
     case "setCurrentRewardsWrapperV0":
@@ -108,62 +108,44 @@ function oracleSlotsAllowed(instructionName: string): string[] {
     default:
       return [];
   }
-}
+};
 
 /**
- * The URL origins in a comma-separated `envValue`, or undefined when it is unset or empty.
+ * The URL origins in ORACLE_URL_ORIGINS, or undefined when it is unset or empty.
  * Throws when an entry is not an http or https URL.
  */
-function allowedUrlOrigins(
-  envValue?: string,
-  source = "ORACLE_URL_ORIGINS"
-): string[] | undefined {
-  const origins = (envValue || "")
-    .split(",")
-    .map((origin) => origin.trim())
-    .filter(Boolean)
-    .map((origin) => {
-      const noSchemeError = new Error(
-        `${source} entry "${origin}" has no http or https scheme. Each origin needs an http or https scheme.`
-      );
-      let url: URL;
-      try {
-        url = new URL(origin);
-      } catch {
-        throw noSchemeError;
-      }
-      if (url.protocol !== "http:" && url.protocol !== "https:") {
-        throw noSchemeError;
-      }
-      return url.origin;
-    });
+const configuredUrlOrigins = (): string[] | undefined => {
+  const origins = urlOrigins(
+    process.env.ORACLE_URL_ORIGINS,
+    "ORACLE_URL_ORIGINS"
+  );
   return origins.length > 0 ? origins : undefined;
-}
+};
 
 /**
  * The batch that a wallet claim request names, and the query that names it in the task URL.
  * Undefined when `batchNumber` is not a non-negative integer.
  */
-function parseBatch(
+const parseBatch = (
   // Fastify gives a string, or an array when the query has the key more than once.
   batchNumber?: unknown
-): { number: number; query: string } | undefined {
+): { number: number; query: string } | undefined => {
   if (batchNumber === undefined) return { number: 0, query: "" };
   const number = Number(batchNumber);
   if (!/^\d+$/.test(String(batchNumber)) || !Number.isSafeInteger(number)) {
     return undefined;
   }
   return { number, query: `?batchNumber=${number}` };
-}
+};
 
 /**
  * The task that a tuktuk request names in its body. Undefined when the body does not parse.
  */
-function parseTask(body: {
+const parseTask = (body: {
   task_queue: string;
   task: string;
   task_queued_at: number;
-}): { taskQueue: PublicKey; task: PublicKey; taskQueuedAt: BN } | undefined {
+}): { taskQueue: PublicKey; task: PublicKey; taskQueuedAt: BN } | undefined => {
   try {
     return {
       taskQueue: new PublicKey(body.task_queue),
@@ -173,7 +155,7 @@ function parseTask(body: {
   } catch {
     return undefined;
   }
-}
+};
 
 /** The public key that a path param names. Undefined when it names none. */
 const parsePublicKey = (value: string): PublicKey | undefined => {
@@ -217,9 +199,7 @@ export class OracleServer {
     // The URL of a tuktuk task must have one of these origins. When neither this nor
     // ORACLE_URL_ORIGINS gives any, start() takes the origin of this oracle's URL on the
     // lazy distributor.
-    private urlOrigins: string[] | undefined = allowedUrlOrigins(
-      process.env.ORACLE_URL_ORIGINS
-    )
+    private urlOrigins: string[] | undefined = configuredUrlOrigins()
   ) {
     const server: FastifyInstance = Fastify({
       logger: true,
@@ -269,11 +249,11 @@ export class OracleServer {
         `Lazy distributor ${this.lazyDistributor.toBase58()} has no oracle ${this.oracle.publicKey.toBase58()} at index ${oracleIndex}. Set ORACLE_INDEX or ORACLE_URL_ORIGINS.`
       );
     }
-    const origins = allowedUrlOrigins(
+    const origins = urlOrigins(
       entry.url,
       `Lazy distributor oracle ${oracleIndex} URL`
     );
-    if (!origins) {
+    if (origins.length === 0) {
       throw new Error(
         `Lazy distributor ${this.lazyDistributor.toBase58()} has no URL for oracle index ${oracleIndex}. Set ORACLE_URL_ORIGINS.`
       );
