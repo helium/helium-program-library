@@ -118,14 +118,32 @@ export async function run(args: any = process.argv) {
     ),
   ]);
 
+  // DCA accounts share one size, so this is one rent call, not one per DCA.
+  const sizes = [
+    ...new Set(dcaInfos.flatMap((info) => (info ? [info.data.length] : []))),
+  ];
+  const rentBySize = new Map(
+    await Promise.all(
+      sizes.map(
+        async (size) =>
+          [
+            size,
+            await provider.connection.getMinimumBalanceForRentExemption(size),
+          ] as const
+      )
+    )
+  );
+
   const instructions: TransactionInstruction[] = [];
   let total = new anchor.BN(0);
   for (const [i, { publicKey: dca, account }] of dcas.entries()) {
-    const info = dcaInfos[i]!;
+    const info = dcaInfos[i];
+    if (!info) {
+      console.log(`${dca.toBase58()}: skipped, account closed during the scan`);
+      continue;
+    }
     const spareLamports = new anchor.BN(info.lamports).subn(
-      await provider.connection.getMinimumBalanceForRentExemption(
-        info.data.length
-      )
+      rentBySize.get(info.data.length)!
     );
     const topUp = dcaTopUp({
       taskQueue: account.taskQueue,
