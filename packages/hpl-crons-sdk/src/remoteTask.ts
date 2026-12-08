@@ -118,3 +118,25 @@ export function allowedTaskQueues(envValue?: string): PublicKey[] {
     .map((queue) => new PublicKey(queue));
   return queues.length > 0 ? queues : [TASK_QUEUE_ID];
 }
+
+/** The URL origins in a comma-separated `envValue`. Throws when an entry is not an http or https URL. */
+export const urlOrigins = (
+  envValue: string | undefined,
+  source: string
+): string[] =>
+  (envValue || "")
+    .split(",")
+    .map((origin) => origin.trim())
+    .filter(Boolean)
+    .map((origin) => {
+      let url: URL | undefined;
+      try {
+        url = new URL(origin);
+      } catch {}
+      if (!url || (url.protocol !== "http:" && url.protocol !== "https:")) {
+        throw new Error(
+          `${source} entry "${origin}" needs an http or https scheme`
+        );
+      }
+      return url.origin;
+    });

@@ -2,7 +2,12 @@ import { BN } from "@anchor-lang/core";
 import { Keypair, PublicKey } from "@solana/web3.js";
 import { expect } from "chai";
 import { PROGRAM_ID as TUKTUK_PROGRAM_ID, taskKey } from "@helium/tuktuk-sdk";
-import { allowedTaskQueues, TASK_QUEUE_ID, verifyRemoteTask } from "../src";
+import {
+  allowedTaskQueues,
+  TASK_QUEUE_ID,
+  urlOrigins,
+  verifyRemoteTask,
+} from "../src";
 
 const NOW_SECS = 1_800_000_000;
 const QUEUED_AT = new BN(NOW_SECS - 5);
@@ -214,5 +219,27 @@ describe("allowedTaskQueues", () => {
         q.toBase58()
       )
     ).to.deep.equal(queues.map((q) => q.toBase58()));
+  });
+});
+
+describe("urlOrigins", () => {
+  it("reads the origin of each entry in a comma-separated list", () => {
+    expect(
+      urlOrigins(" https://a.example/v1 , ,http://b.example:8080", "ORIGINS")
+    ).to.deep.equal(["https://a.example", "http://b.example:8080"]);
+  });
+
+  it("reads no origin from an unset or blank value", () => {
+    expect(urlOrigins(undefined, "ORIGINS")).to.deep.equal([]);
+    expect(urlOrigins(" , ", "ORIGINS")).to.deep.equal([]);
+  });
+
+  it("refuses an entry without an http or https scheme", () => {
+    expect(() => urlOrigins("a.example", "ORIGINS")).to.throw(
+      'ORIGINS entry "a.example" needs an http or https scheme'
+    );
+    expect(() => urlOrigins("ftp://a.example", "ORIGINS")).to.throw(
+      'ORIGINS entry "ftp://a.example" needs an http or https scheme'
+    );
   });
 });
