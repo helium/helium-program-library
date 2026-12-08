@@ -11,6 +11,7 @@ use prost::Message as _;
 use rocket::{
   http::Status,
   serde::{json::Json, Deserialize, Serialize},
+  State,
 };
 use solana_sdk::{
   borsh0_10::try_from_slice_unchecked,
@@ -32,6 +33,9 @@ const COMMON_LOOKUP_TABLES: [Pubkey; 2] = [
   pubkey!("43eY9L2spbM2b1MPDFFBStUiFGt29ziZ1nc1xbpzsfVt"),
   pubkey!("Gfnhg9cf97YGLxvHK785zuK5GKEuBw8Y1W1YPo1i3QjL"),
 ];
+/// The environment variable that names more lookup tables to accept, comma separated. A cluster
+/// whose clients use another table with `HNT_DAO` at the same entry sets it.
+const EXTRA_LOOKUP_TABLES_VAR: &str = "EXTRA_LOOKUP_TABLES";
 /// The entry of `HNT_DAO` in each of `COMMON_LOOKUP_TABLES`. A lookup table only grows, so an
 /// entry keeps its index for as long as the table exists.
 const COMMON_LOOKUP_TABLE_HNT_DAO_INDEX: u8 = 28;
@@ -123,7 +127,10 @@ impl Signer for ExistingSigner {
 }
 
 #[post("/verify", format = "application/json", data = "<verify>")]
-async fn verify(verify: Json<VerifyRequest<'_>>) -> Result<Json<VerifyResult>, Status> {
+async fn verify(
+  verify: Json<VerifyRequest<'_>>,
+  lookup_tables: &State<LookupTables>,
+) -> Result<Json<VerifyResult>, Status> {
   let solana_txn_hex = hex::decode(verify.transaction).map_err(|e| {
     error!("failed to decode transaction: {:?}", e);
     Status::BadRequest
@@ -253,7 +260,7 @@ async fn verify(verify: Json<VerifyRequest<'_>>) -> Result<Json<VerifyResult>, S
       .map_or(false, |index| match account_keys.get(index) {
         Some(key) => *key == HNT_DAO,
         None => loaded_account(&solana_txn.message, index).map_or(false, |(table, entry)| {
-          COMMON_LOOKUP_TABLES.contains(&table) && entry == COMMON_LOOKUP_TABLE_HNT_DAO_INDEX
+          lookup_tables.0.contains(&table) && entry == COMMON_LOOKUP_TABLE_HNT_DAO_INDEX
         }),
       });
     if !dao_is_hnt {
@@ -338,9 +345,35 @@ fn is_read_only_signer(message: &VersionedMessage, key: &Pubkey) -> bool {
   )
 }
 
+/// The lookup tables whose `HNT_DAO` entry a data-only issue may load its dao from.
+struct LookupTables(Vec<Pubkey>);
+
+/// `COMMON_LOOKUP_TABLES`, then the tables in `extra` (comma separated). An invalid key in
+/// `extra` is an error, so a typo stops the server at start.
+fn lookup_tables(extra: Option<&str>) -> Result<LookupTables, String> {
+  let extra = extra
+    .unwrap_or_default()
+    .split(',')
+    .map(str::trim)
+    .filter(|key| !key.is_empty())
+    .map(|key| Pubkey::from_str(key).map_err(|e| format!("{EXTRA_LOOKUP_TABLES_VAR} {key}: {e}")))
+    .collect::<Result<Vec<_>, _>>()?;
+  Ok(LookupTables(
+    COMMON_LOOKUP_TABLES.into_iter().chain(extra).collect(),
+  ))
+}
+
+fn build_rocket(lookup_tables: LookupTables) -> rocket::Rocket<rocket::Build> {
+  rocket::build()
+    .manage(lookup_tables)
+    .mount("/", routes![health, verify])
+}
+
 #[launch]
 fn rocket() -> _ {
-  rocket::build().mount("/", routes![health, verify])
+  let extra = env::var(EXTRA_LOOKUP_TABLES_VAR).ok();
+  let tables = lookup_tables(extra.as_deref()).unwrap_or_else(|e| panic!("{e}"));
+  build_rocket(tables)
 }
 
 pub fn sighash(namespace: &str, name: &str) -> [u8; 8] {
@@ -556,7 +589,12 @@ mod tests {
   }
 
   fn post(body: String) -> Status {
-    Client::tracked(rocket())
+    post_with_tables(body, None)
+  }
+
+  // The status for `body` from a server that also accepts the tables in `extra`.
+  fn post_with_tables(body: String, extra: Option<&str>) -> Status {
+    Client::tracked(build_rocket(lookup_tables(extra).expect("parse tables")))
       .expect("build client")
       .post("/verify")
       .header(ContentType::JSON)
@@ -567,7 +605,8 @@ mod tests {
 
   // The transaction the handler returns for a request it accepts.
   fn post_for_transaction(body: String) -> VersionedTransaction {
-    let client = Client::tracked(rocket()).expect("build client");
+    let client = Client::tracked(build_rocket(lookup_tables(None).expect("parse tables")))
+      .expect("build client");
     let response = client
       .post("/verify")
       .header(ContentType::JSON)
@@ -613,6 +652,15 @@ mod tests {
   // The status of a v0 data-only issue with `lookups`, whose dao is account `dao` of the
   // message. The recipient pays, so it is a static key. Index 4 is the first loaded account.
   fn lookup_status(lookups: Vec<MessageAddressTableLookup>, dao: u8) -> Status {
+    lookup_status_with_tables(lookups, dao, None)
+  }
+
+  // As `lookup_status`, from a server that also accepts the tables in `extra`.
+  fn lookup_status_with_tables(
+    lookups: Vec<MessageAddressTableLookup>,
+    dao: u8,
+    extra: Option<&str>,
+  ) -> Status {
     let accounts = vec![0, 1, 4, 4, 4, 4, 4, dao, 4, 4, 0];
     let message = v0::Message {
       header: MessageHeader {
@@ -638,7 +686,7 @@ mod tests {
       signatures: vec![Signature::default(); 2],
       message: VersionedMessage::V0(message),
     };
-    post(request(&transaction))
+    post_with_tables(request(&transaction), extra)
   }
 
   // Two tables. A message numbers its loaded accounts after its 4 static keys: the writable
@@ -680,6 +728,33 @@ mod tests {
       readonly_indexes: vec![28],
     }];
     assert_eq!(lookup_status(lookups, 4), Status::Ok);
+  }
+
+  #[test]
+  fn signs_an_issue_that_loads_the_dao_from_its_entry_of_a_configured_lookup_table() {
+    let table = Pubkey::new_unique();
+    let lookups = || {
+      vec![MessageAddressTableLookup {
+        account_key: table,
+        writable_indexes: vec![],
+        readonly_indexes: vec![28],
+      }]
+    };
+    let extra = format!(" {}, {} ", Pubkey::new_unique(), table);
+    assert_eq!(
+      lookup_status_with_tables(lookups(), 4, Some(&extra)),
+      Status::Ok
+    );
+    assert_eq!(lookup_status(lookups(), 4), Status::BadRequest);
+  }
+
+  #[test]
+  fn refuses_to_start_with_an_invalid_configured_lookup_table() {
+    assert!(lookup_tables(Some("not-a-key")).is_err());
+    assert_eq!(
+      lookup_tables(Some("")).expect("parse tables").0,
+      COMMON_LOOKUP_TABLES.to_vec()
+    );
   }
 
   #[test]
