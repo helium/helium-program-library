@@ -284,8 +284,9 @@ export const registerProxyVote = (
           SystemProgram.transfer({
             fromPubkey: pdaWallet,
             toPubkey: task,
-            lamports:
-              2 * taskQueueAcc.minCrankReward.toNumber() * needsVote.length,
+            lamports: BigInt(
+              taskQueueAcc.minCrankReward.muln(2 * needsVote.length).toString()
+            ),
           }),
           // Count as many votes as possible
           ...(
