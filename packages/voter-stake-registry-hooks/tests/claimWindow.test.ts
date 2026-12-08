@@ -1,11 +1,10 @@
 import { expect } from "chai";
-import { EPOCH_LENGTH } from "@helium/helium-sub-daos-sdk";
+import { EPOCH_LENGTH, toClaimToEpoch } from "@helium/helium-sub-daos-sdk";
 import {
   ClaimDecision,
   EpochRewardsState,
   createClaimWindow,
   throwForSkippedEpoch,
-  toClaimToEpoch,
 } from "../src/utils/claimWindow";
 
 const lastClaimedEpoch = 20_000;

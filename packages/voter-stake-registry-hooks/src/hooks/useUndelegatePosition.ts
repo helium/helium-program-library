@@ -2,6 +2,7 @@ import {
   PROGRAM_ID,
   delegatedPositionKey,
   init,
+  toClaimToEpoch,
 } from "@helium/helium-sub-daos-sdk";
 import {
   Status,
@@ -13,11 +14,7 @@ import { useAsyncCallback } from "react-async-hook";
 import { MAX_TRANSACTIONS_PER_SIGNATURE_BATCH } from "../constants";
 import { useHeliumVsrState } from "../contexts/heliumVsrContext";
 import { PositionWithMeta } from "../sdk/types";
-import {
-  SkippedEpoch,
-  throwForSkippedEpoch,
-  toClaimToEpoch,
-} from "../utils/claimWindow";
+import { SkippedEpoch, throwForSkippedEpoch } from "../utils/claimWindow";
 import { formPositionClaims } from "../utils/formPositionClaims";
 import { fetchRegistrarUnixNow } from "../utils/registrarClock";
 import { fetchBackwardsCompatibleIdl } from "@helium/spl-utils";

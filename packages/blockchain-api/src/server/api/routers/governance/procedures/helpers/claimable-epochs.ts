@@ -3,6 +3,7 @@ import {
   EPOCH_LENGTH,
   init as initHsd,
   subDaoEpochInfoKey,
+  toClaimToEpoch,
 } from "@helium/helium-sub-daos-sdk";
 import { isClaimed } from "@helium/voter-stake-registry-sdk";
 import { Connection, PublicKey } from "@solana/web3.js";
@@ -90,9 +91,11 @@ export const getClaimableEpochRange = ({
   const isDecayedCliff = isDecayed && isCliff;
   const expirationCap = expirationCapEpoch(delegatedPosition.expirationTs);
 
-  const closeRequiresThroughEpoch = Math.min(
-    isDecayedCliff ? decayedEpoch - 1 : currentEpoch - 1,
-    expirationCap - 1,
+  const closeRequiresThroughEpoch = toClaimToEpoch(
+    unixNow,
+    lockup.endTs.toNumber(),
+    isCliff,
+    delegatedPosition.expirationTs.toNumber(),
   );
 
   const lastClaimedEpoch = delegatedPosition.lastClaimedEpoch.toNumber();

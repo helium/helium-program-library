@@ -10,6 +10,7 @@ import {
   init,
   PROGRAM_ID,
   subDaoEpochInfoKey,
+  toClaimToEpoch,
 } from "@helium/helium-sub-daos-sdk";
 import {
   delegationClaimBotKey,
@@ -48,11 +49,7 @@ import { useDelegatedPositions } from "./useDelegatedPositions";
 import { PREPAID_TX_FEES, usePositionsFees } from "./usePositionFees";
 import { useProxyConfig } from "./useProxyConfig";
 import { useRegistrar } from "./useRegistrar";
-import {
-  SkippedEpoch,
-  throwForSkippedEpoch,
-  toClaimToEpoch,
-} from "../utils/claimWindow";
+import { SkippedEpoch, throwForSkippedEpoch } from "../utils/claimWindow";
 import { formPositionClaims } from "../utils/formPositionClaims";
 import { getDelegationExpiration } from "../utils/getDelegationExpiration";
 import {
