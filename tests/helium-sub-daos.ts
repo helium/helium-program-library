@@ -254,6 +254,134 @@ describe("helium-sub-daos", () => {
       }
     });
 
+    it("claims an epoch with no delegation rewards, then changes the delegation", async () => {
+      const { position } = await createPosition(
+        ctx.vsrProgram,
+        provider,
+        ctx.registrar,
+        ctx.hntMint,
+        { lockupPeriods: 183, lockupAmount: 100 },
+        ctx.positionAuthorityKp,
+      );
+      await ctx.program.methods
+        .delegateV0()
+        .accountsPartial({
+          position,
+          subDao: ctx.subDao,
+          positionAuthority: ctx.positionAuthorityKp.publicKey,
+        })
+        .signers([ctx.positionAuthorityKp])
+        .rpc({ skipPreflight: true });
+      await ctx.program.methods
+        .updateDaoV0({
+          authority: null,
+          emissionSchedule: null,
+          hstEmissionSchedule: null,
+          hstPool: null,
+          netEmissionsCap: null,
+          proposalNamespace: null,
+          delegatorRewardsPercent: new BN(0),
+          rewardsEscrow: null,
+        })
+        .accountsPartial({ dao: ctx.dao })
+        .rpc({ skipPreflight: true });
+
+      // The epoch after the delegation is scored and issued with no delegation rewards.
+      const epoch = currentEpoch(
+        new BN(Number(await getUnixTimestamp(provider))),
+      ).add(new BN(1));
+      await ctx.vsrProgram.methods
+        .setTimeOffsetV0(new BN(EPOCH_LENGTH))
+        .accountsPartial({ registrar: ctx.registrar })
+        .rpc({ skipPreflight: true });
+      await ctx.program.methods
+        .calculateUtilityScoreV0({ epoch })
+        .preInstructions([
+          ComputeBudgetProgram.setComputeUnitLimit({ units: 400000 }),
+        ])
+        .accountsPartial({
+          subDao: ctx.subDao,
+          dao: ctx.dao,
+          hntPriceOracle: null,
+        })
+        .rpc({ skipPreflight: true });
+      await ctx.program.methods
+        .issueRewardsV0({ epoch })
+        .accountsPartial({
+          subDao: ctx.subDao,
+          supplementVault: null,
+          councilVault: null,
+        })
+        .rpc({ skipPreflight: true });
+
+      // Once that epoch is over, the position must claim it to change its delegation.
+      await ctx.vsrProgram.methods
+        .setTimeOffsetV0(new BN(EPOCH_LENGTH * 2))
+        .accountsPartial({ registrar: ctx.registrar })
+        .rpc({ skipPreflight: true });
+      const { subDao: newSubDao } = await initTestSubdao({
+        hsdProgram: ctx.program,
+        provider,
+        authority: me,
+        dao: ctx.dao,
+        epochRewards: 100,
+        numTokens: new BN(0),
+      });
+      const changeDelegation = () =>
+        ctx.program.methods
+          .changeDelegationV0()
+          .accountsPartial({
+            position,
+            oldSubDao: ctx.subDao,
+            subDao: newSubDao,
+            positionAuthority: ctx.positionAuthorityKp.publicKey,
+          })
+          .signers([ctx.positionAuthorityKp])
+          .rpc();
+      await expect(changeDelegation()).to.eventually.be.rejectedWith(
+        "Error Code: ClaimBeforeChangeDelegation",
+      );
+
+      const claim = ctx.program.methods
+        .claimRewardsV1({ epoch })
+        .accountsPartial({
+          position,
+          subDao: ctx.subDao,
+          payer: ctx.positionAuthorityKp.publicKey,
+          positionAuthority: ctx.positionAuthorityKp.publicKey,
+        })
+        .signers([ctx.positionAuthorityKp]);
+      const { daoEpochInfo, delegatorAta, delegatedPosition } =
+        await claim.pubkeys();
+      const daoEpochInfoAcc = await ctx.program.account.daoEpochInfoV0.fetch(
+        daoEpochInfo!,
+      );
+      expect(daoEpochInfoAcc.delegationRewardsIssued.toNumber()).to.eq(0);
+      expect(daoEpochInfoAcc.doneIssuingRewards).to.be.true;
+      const { value: before } =
+        await provider.connection.getTokenAccountBalance(delegatorAta!);
+      await claim.rpc({ skipPreflight: true });
+
+      const { value: after } = await provider.connection.getTokenAccountBalance(
+        delegatorAta!,
+      );
+      expect(after.amount).to.eq(before.amount);
+      const delegatedPositionAcc =
+        await ctx.program.account.delegatedPositionV0.fetch(delegatedPosition!);
+      expect(delegatedPositionAcc.lastClaimedEpoch.toString()).to.eq(
+        epoch.toString(),
+      );
+
+      await changeDelegation();
+      expect(
+        (
+          await ctx.program.account.delegatedPositionV0.fetch(
+            delegatedPosition!,
+          )
+        ).subDao.toBase58(),
+      ).to.eq(newSubDao.toBase58());
+    });
+
     describe("backstop ceiling", () => {
       it("computes the deployer cap when an oracle is supplied", async () => {
         await ctx.vsrProgram.methods
