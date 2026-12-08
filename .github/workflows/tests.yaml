@@ -251,7 +251,6 @@ jobs:
       - run: pnpm --filter @helium/automation-hooks test
       - run: pnpm --filter @helium/tuktuk-dca-service test
       - run: pnpm --filter @helium/tokens-to-rent-service test
-      - run: pnpm --filter @helium/distributor-oracle test
 
   test-testing-guard:
     name: TESTING Build Guard
@@ -506,6 +505,7 @@ jobs:
       - run: pnpm --filter @helium/voter-stake-registry-hooks test
       - run: pnpm --filter @helium/helium-admin-cli test
       - run: pnpm --filter @helium/hpl-crons-sdk test
+      - run: pnpm --filter @helium/distributor-oracle test
 
   test-blockchain-api-unit:
     needs: [build, build-ts]
