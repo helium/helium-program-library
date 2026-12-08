@@ -17,8 +17,6 @@ use super::{
 };
 use crate::{error::ErrorCode, get_sub_dao_epoch_info_seed, state::*};
 
-const HNT_EPOCH: u64 = 20117;
-
 #[derive(Accounts)]
 pub struct ChangeDelegationV0<'info> {
   #[account(mut)]

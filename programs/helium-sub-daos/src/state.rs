@@ -93,6 +93,9 @@ impl GetEmissions for Vec<EmissionScheduleItem> {
 /// reads it from here.
 pub const PERCENT_SCALE: u64 = 100 * 10_0000000;
 
+/// The first epoch claimed through claim_rewards_v1.
+pub const HNT_EPOCH: u64 = 20117;
+
 #[account]
 #[derive(Default)]
 pub struct DaoV0 {
