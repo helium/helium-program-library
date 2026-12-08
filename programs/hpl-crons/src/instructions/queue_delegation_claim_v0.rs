@@ -16,7 +16,8 @@ use tuktuk_program::{
 use voter_stake_registry::state::PositionV0;
 
 use crate::{
-  current_epoch, hpl_crons::CIRCUIT_BREAKER_PROGRAM, DelegationClaimBotV0, EPOCH_LENGTH,
+  current_epoch, error::ErrorCode, hpl_crons::CIRCUIT_BREAKER_PROGRAM, DelegationClaimBotV0,
+  EPOCH_LENGTH, HELIUM_TASK_QUEUE,
 };
 
 pub const FIFTEEN_MINUTES: i64 = 60 * 15;
@@ -48,7 +49,7 @@ pub struct QueueDelegationClaimV0<'info> {
     bump,
   )]
   pub position_claim_payer: Signer<'info>,
-  #[account(mut)]
+  #[account(mut, constraint = task_queue.key() == HELIUM_TASK_QUEUE @ ErrorCode::InvalidTaskQueue)]
   pub task_queue: Box<Account<'info, TaskQueueV0>>,
   #[account(
     has_one = position,
