@@ -33,8 +33,7 @@ export const delegationSubmitsInParallel = ({
  *
  * `changeDelegationV0` and `closeDelegationV0` both require every required
  * epoch claimed, so a change or close built while one is unclaimable fails
- * on-chain. The epoch is either not issued yet, or issued with no delegation
- * rewards and so never claimable.
+ * on-chain. The epoch is not issued yet.
  */
 export const epochBlockingDelegation = <
   T extends { positionMint: PublicKey; epoch: number },
@@ -79,10 +78,6 @@ export const blockingEpochMessage = ({
       return `Rewards for epoch ${epoch} have not been issued yet. Try ${
         action === "undelegate" ? "undelegating" : "delegating"
       } again after they are issued.`;
-    case "no delegation rewards":
-      return action === "undelegate"
-        ? `Epoch ${epoch} has no delegation rewards to claim, so the position cannot be undelegated.`
-        : `Epoch ${epoch} has no delegation rewards to claim, so the delegation cannot change or close.`;
     default: {
       const unknownReason: never = reason;
       throw new Error(`Unknown unclaimable reason ${unknownReason}`);

@@ -39,6 +39,16 @@ describe("formPositionClaims", () => {
     expect(claims.flat()).to.have.length(claimableEpochs.length);
   });
 
+  it("forms claims for epochs with no delegation rewards", async () => {
+    const { position } = setUpDelegation({ delegationRewardsIssued: 0 });
+    const claims = await formPositionClaims({
+      provider: testProvider(),
+      positions: [position],
+      hsdProgramId: undefined as any,
+    });
+    expect(claims.flat()).to.have.length(claimableEpochs.length);
+  });
+
   it("stops claims at the last epoch before the delegation expires", async () => {
     // Expires at the start of epoch lastClaimedEpoch + 3, so epoch(expiration - 1)
     // is lastClaimedEpoch + 2: only lastClaimedEpoch + 1 and + 2 pay rewards.

@@ -104,29 +104,9 @@ describe("epochBlockingDelegation", () => {
 });
 
 describe("blockingEpochMessage", () => {
-  it("says an epoch with no delegation rewards can never be claimed", () => {
-    expect(
-      blockingEpochMessage({ epoch: 23, reason: "no delegation rewards" }),
-    ).to.eq(
-      "Epoch 23 has no delegation rewards to claim, so the delegation cannot change or close.",
-    );
-  });
-
   it("says an unissued epoch can be claimed after it is issued", () => {
     expect(blockingEpochMessage({ epoch: 24, reason: "unissued" })).to.eq(
       "Rewards for epoch 24 have not been issued yet. Try delegating again after they are issued.",
-    );
-  });
-
-  it("says an undelegate is blocked for good by an epoch with no delegation rewards", () => {
-    expect(
-      blockingEpochMessage({
-        epoch: 25,
-        reason: "no delegation rewards",
-        action: "undelegate",
-      }),
-    ).to.eq(
-      "Epoch 25 has no delegation rewards to claim, so the position cannot be undelegated.",
     );
   });
 

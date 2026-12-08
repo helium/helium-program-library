@@ -213,8 +213,6 @@ export const formPositionClaims = async ({
                     },
                     daoEpochInfo: daoEpochInfoData && {
                       doneIssuingRewards: !!daoEpochInfoData.doneIssuingRewards,
-                      delegationRewardsIssued:
-                        !daoEpochInfoData.delegationRewardsIssued.isZero(),
                     },
                   };
                 });

@@ -133,27 +133,22 @@ export interface EpochIssuanceAccounts {
     | { rewardsIssuedAt: BN | null; hntRewardsIssued: BN }
     | null
     | undefined;
-  daoEpochInfo:
-    | { doneIssuingRewards: boolean; delegationRewardsIssued: BN }
-    | null
-    | undefined;
+  daoEpochInfo: { doneIssuingRewards: boolean } | null | undefined;
 }
 
 /**
  * Why a claim for an epoch cannot pass the on-chain issuance gate.
  * "unissued": the rewards are not issued yet, and a later claim can pass.
- * "no delegation rewards": the DAO is done issuing for the epoch with no
- * delegation rewards, and no claim can ever pass.
  */
-export type UnclaimableReason = "unissued" | "no delegation rewards";
+export type UnclaimableReason = "unissued";
 
 /**
  * Why a claim for this epoch would fail the on-chain issuance gate, or null
  * when it would pass. HNT-era epochs (`hntRewardsIssued > 0`) go through
  * claim_rewards_v1, which requires `DaoEpochInfoV0.doneIssuingRewards`: that
  * flips only after the last sub-DAO issues, so the per-sub-DAO
- * `rewardsIssuedAt` is set too early. claim_rewards_v1 also rejects an epoch
- * with no delegation rewards issued. Legacy epochs go through
+ * `rewardsIssuedAt` is set too early. An epoch with no delegation rewards
+ * issued is claimed for zero. Legacy epochs go through
  * claim_rewards_v0, which checks `rewardsIssuedAt`.
  */
 export const epochUnclaimableReason = ({
@@ -162,11 +157,7 @@ export const epochUnclaimableReason = ({
 }: EpochIssuanceAccounts): UnclaimableReason | null => {
   if (!subDaoEpochInfo) return "unissued";
   if (subDaoEpochInfo.hntRewardsIssued.gt(new BN(0))) {
-    if (!daoEpochInfo?.doneIssuingRewards) return "unissued";
-    if (!daoEpochInfo.delegationRewardsIssued.gt(new BN(0))) {
-      return "no delegation rewards";
-    }
-    return null;
+    return daoEpochInfo?.doneIssuingRewards ? null : "unissued";
   }
   return subDaoEpochInfo.rewardsIssuedAt ? null : "unissued";
 };

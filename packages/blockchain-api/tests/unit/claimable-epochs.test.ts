@@ -236,10 +236,7 @@ describe("isEpochInfoIssued", () => {
 
   it("waits for the DAO to finish issuing on HNT-era epochs", () => {
     // #given this sub-DAO issued but the other has not, so the DAO is not done
-    const halfway = {
-      doneIssuingRewards: false,
-      delegationRewardsIssued: new BN(1),
-    };
+    const halfway = { doneIssuingRewards: false };
     // #then claim_rewards_v1 would fail with EpochNotClosed, so not issued
     expect(
       isEpochInfoIssued({ subDaoEpochInfo: issuedSubDao, daoEpochInfo: halfway })
@@ -281,35 +278,32 @@ describe("epochUnclaimableReason", () => {
     hntRewardsIssued: new BN(1),
   };
 
-  it("names an HNT-era epoch done issuing with no delegation rewards", () => {
+  it("gives no reason for an HNT-era epoch done issuing with no delegation rewards", () => {
     // #given the DAO is done issuing the epoch with no delegation rewards
     const noDelegationRewards = {
       doneIssuingRewards: true,
       delegationRewardsIssued: new BN(0),
     };
-    // #then claim_rewards_v1 can never pass it
+    // #then claim_rewards_v1 marks it claimed and pays nothing
     expect(
       epochUnclaimableReason({
         subDaoEpochInfo: issuedSubDao,
         daoEpochInfo: noDelegationRewards,
       })
-    ).to.eq("no delegation rewards");
+    ).to.eq(null);
     expect(
       isEpochInfoIssued({
         subDaoEpochInfo: issuedSubDao,
         daoEpochInfo: noDelegationRewards,
       })
-    ).to.eq(false);
+    ).to.eq(true);
   });
 
   it("names an epoch the DAO is not done issuing as unissued", () => {
     expect(
       epochUnclaimableReason({
         subDaoEpochInfo: issuedSubDao,
-        daoEpochInfo: {
-          doneIssuingRewards: false,
-          delegationRewardsIssued: new BN(0),
-        },
+        daoEpochInfo: { doneIssuingRewards: false },
       })
     ).to.eq("unissued");
     expect(
@@ -321,10 +315,7 @@ describe("epochUnclaimableReason", () => {
     expect(
       epochUnclaimableReason({
         subDaoEpochInfo: issuedSubDao,
-        daoEpochInfo: {
-          doneIssuingRewards: true,
-          delegationRewardsIssued: new BN(1),
-        },
+        daoEpochInfo: { doneIssuingRewards: true },
       })
     ).to.eq(null);
   });

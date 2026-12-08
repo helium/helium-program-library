@@ -1,6 +1,6 @@
 import { EPOCH_LENGTH } from "@helium/helium-sub-daos-sdk";
 
-export type SkipReason = "unissued" | "no delegation rewards";
+export type SkipReason = "unissued";
 
 export type SkippedEpoch = { epoch: number; reason: SkipReason };
 
@@ -11,7 +11,6 @@ export type EpochRewardsState = {
   } | null;
   daoEpochInfo: {
     doneIssuingRewards: boolean;
-    delegationRewardsIssued: boolean;
   } | null;
 };
 
@@ -48,10 +47,6 @@ export const createClaimWindow = () => {
     // epoch is done issuing rewards.
     if (!daoEpochInfo) return skip(epoch, "unissued");
     if (!daoEpochInfo.doneIssuingRewards) return skip(epoch, "unissued");
-    // claim_rewards_v1 also rejects an epoch with no delegation
-    // rewards issued.
-    if (!daoEpochInfo.delegationRewardsIssued)
-      return skip(epoch, "no delegation rewards");
     return "claim";
   };
 
@@ -93,10 +88,6 @@ export const throwForSkippedEpoch = ({ epoch, reason }: SkippedEpoch): never => 
     case "unissued":
       throw new Error(
         `Rewards for epoch ${epoch} have not been issued yet, so the delegation cannot change or close yet.`,
-      );
-    case "no delegation rewards":
-      throw new Error(
-        `Epoch ${epoch} has no delegation rewards to claim, so the delegation cannot change or close.`,
       );
     default: {
       const unknownReason: never = reason;

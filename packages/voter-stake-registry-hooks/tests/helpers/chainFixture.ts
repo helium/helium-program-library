@@ -37,11 +37,13 @@ const accountInfo = (key: PublicKey) => {
 // except `unissuedEpoch`.
 export const setUpDelegation = ({
   unissuedEpoch,
+  delegationRewardsIssued = 1,
   hasRewards = false,
   expirationTs = 0,
   timeOffset = registrarOffset,
 }: {
   unissuedEpoch?: number;
+  delegationRewardsIssued?: number;
   hasRewards?: boolean;
   expirationTs?: number;
   timeOffset?: number;
@@ -78,7 +80,7 @@ export const setUpDelegation = ({
     },
     daoEpochInfo: {
       doneIssuingRewards: true,
-      delegationRewardsIssued: new BN(1),
+      delegationRewardsIssued: new BN(delegationRewardsIssued),
     },
   };
   accounts = new Map([

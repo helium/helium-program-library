@@ -65,7 +65,7 @@ export interface ClaimInstructionsResult {
   rewardMints: PublicKey[];
   /**
    * Epochs that closeDelegationV0 and changeDelegationV0 require claimed but
-   * that a claim cannot pass yet, or ever, with the reason. Both assert
+   * that a claim cannot pass yet, with the reason. Both assert
    * last_claimed_epoch >= curr_epoch - 1 (capped by lockup end / expiration)
    * and fail otherwise, so a close or change built while this is non-empty will
    * fail on-chain.
