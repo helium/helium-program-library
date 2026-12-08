@@ -248,12 +248,21 @@ export const vote = publicProcedure.governance.vote.handler(
     }
 
     const totalTaskIds = (hasProxies ? 2 : 0) + ownedTaskIdsNeeded;
-    const nextAvailable = nextAvailableTaskIds(
-      taskQueueAcc.taskBitmap,
-      totalTaskIds,
-      false,
-      taskQueueAcc.capacity,
-    );
+    // nextAvailableTaskIds throws when the queue holds fewer free ids than asked.
+    let nextAvailable: number[];
+    try {
+      nextAvailable = nextAvailableTaskIds(
+        taskQueueAcc.taskBitmap,
+        totalTaskIds,
+        false,
+        taskQueueAcc.capacity,
+      );
+    } catch {
+      throw errors.BAD_REQUEST({
+        message:
+          "The automation task queue does not have enough free slots. Try again later.",
+      });
+    }
 
     const allInstructions: TransactionInstruction[][] = [];
 

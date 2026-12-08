@@ -192,12 +192,21 @@ export const relinquishVote = publicProcedure.governance.relinquishVote.handler(
         const taskQueueAcc =
           await tuktukProgram.account.taskQueueV0.fetch(TASK_QUEUE);
 
-        const task1 = nextAvailableTaskIds(
-          taskQueueAcc.taskBitmap,
-          1,
-          false,
-          taskQueueAcc.capacity,
-        )[0];
+        // nextAvailableTaskIds throws when the queue holds fewer free ids than asked.
+        let task1: number;
+        try {
+          task1 = nextAvailableTaskIds(
+            taskQueueAcc.taskBitmap,
+            1,
+            false,
+            taskQueueAcc.capacity,
+          )[0];
+        } catch {
+          throw errors.BAD_REQUEST({
+            message:
+              "The automation task queue does not have enough free slots. Try again later.",
+          });
+        }
         const queueAuthority = PublicKey.findProgramAddressSync(
           [Buffer.from("queue_authority")],
           hplCronsProgram.programId,

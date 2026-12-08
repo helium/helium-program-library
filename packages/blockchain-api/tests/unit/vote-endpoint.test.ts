@@ -872,6 +872,53 @@ describe("POST /governance voting endpoints", () => {
     });
   });
 
+  describe("when the task queue has no free slot", () => {
+    beforeEach(async () =>
+      set(
+        TASK_QUEUE,
+        TUKTUK_PROGRAM_ID,
+        await encodeAccount(tuktuk, "taskQueueV0", {
+          capacity: 16,
+          taskBitmap: Buffer.alloc(2, 0xff),
+        })
+      )
+    );
+
+    it("refuses a vote", async () => {
+      await setUpOwnedPosition();
+      await setUpRegistrar();
+
+      const error = await voteYes().catch((e) => e);
+
+      expect(error).to.be.instanceOf(ORPCError);
+      expect((error as ORPCError<string, unknown>).code).to.eq("BAD_REQUEST");
+      expect((error as Error).message).to.eq(
+        "The automation task queue does not have enough free slots. Try again later."
+      );
+    });
+
+    it("refuses to relinquish the wallet's proxy vote", async () => {
+      await setUpProxiedPosition();
+      set(
+        proxyVoteMarkerKey(WALLET, PROPOSAL)[0],
+        VSR_PROGRAM_ID,
+        await encodeAccount(vsr, "proxyMarkerV0", {
+          voter: WALLET,
+          proposal: PROPOSAL,
+          choices: [0],
+        })
+      );
+
+      const error = await relinquishYes().catch((e) => e);
+
+      expect(error).to.be.instanceOf(ORPCError);
+      expect((error as ORPCError<string, unknown>).code).to.eq("BAD_REQUEST");
+      expect((error as Error).message).to.eq(
+        "The automation task queue does not have enough free slots. Try again later."
+      );
+    });
+  });
+
   describe("when the wallet assigns a delegated position to a proxy", () => {
     const sameNamespaceProposal = organizationProposalKey(
       HELIUM_ORGANIZATION,
