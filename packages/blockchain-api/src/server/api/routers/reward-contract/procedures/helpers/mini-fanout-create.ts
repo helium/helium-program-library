@@ -1,6 +1,7 @@
 import { BASE_TX_FEE_LAMPORTS } from "@/lib/utils/balance-validation";
 import { shouldUseJitoBundle } from "@/lib/utils/jito-bundle";
 import { PublicKey, TransactionInstruction } from "@solana/web3.js";
+import BN from "bn.js";
 
 /**
  * What a create request for a mini-fanout contract has left to do:
@@ -25,6 +26,40 @@ export const miniFanoutCreatePath = ({
   if (!fanoutExists) return "create";
   return destination?.equals(miniFanout) ? "exists" : "resume";
 };
+
+type MiniFanoutShare =
+  | { share: { amount: number } }
+  | { fixed: { amount: BN } };
+
+/** The fanout fields a create request sets. */
+export type MiniFanoutConfig = {
+  owner: PublicKey;
+  schedule: string;
+  shares: { wallet: PublicKey; share: MiniFanoutShare }[];
+};
+
+const sharesEqual = (a: MiniFanoutShare, b: MiniFanoutShare): boolean =>
+  "fixed" in a
+    ? "fixed" in b && a.fixed.amount.eq(b.fixed.amount)
+    : "share" in b && a.share.amount === b.share.amount;
+
+/**
+ * Whether the fanout on chain is the one the request would create. A resume
+ * may only send rewards to a fanout the request describes. The create path
+ * stores the shares in request order, so they compare in order.
+ */
+export const miniFanoutMatchesRequest = (
+  onChain: MiniFanoutConfig,
+  request: MiniFanoutConfig
+): boolean =>
+  onChain.owner.equals(request.owner) &&
+  onChain.schedule === request.schedule &&
+  onChain.shares.length === request.shares.length &&
+  onChain.shares.every(
+    (s, i) =>
+      s.wallet.equals(request.shares[i].wallet) &&
+      sharesEqual(s.share, request.shares[i].share)
+  );
 
 type DestinationSetup = {
   /** Absent when the hotspot already has a recipient. */

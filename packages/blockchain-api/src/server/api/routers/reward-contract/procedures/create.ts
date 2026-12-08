@@ -3,6 +3,7 @@ import {
   miniFanoutCreateFeeBudgetLamports,
   miniFanoutCreatePath,
   miniFanoutCreateTransactions,
+  miniFanoutMatchesRequest,
 } from "./helpers/mini-fanout-create";
 import { env } from "@/lib/env";
 import { HNT_LAZY_DISTRIBUTOR_ADDRESS } from "@/lib/constants/lazy-distributor";
@@ -24,7 +25,10 @@ import {
   RECIPIENT_SPACE,
   getRentLamports,
 } from "@/lib/utils/balance-validation";
-import { buildVersionedTransaction } from "@/lib/utils/build-transaction";
+import {
+  buildVersionedTransaction,
+  transactionOverPacketLimit,
+} from "@/lib/utils/build-transaction";
 import { getAssetIdFromPubkey } from "@/lib/utils/hotspot-helpers";
 import {
   getJitoTipAmountLamports,
@@ -62,6 +66,7 @@ import {
   welcomePackKey,
 } from "@helium/welcome-pack-sdk";
 import {
+  PACKET_DATA_SIZE,
   PublicKey,
   SystemProgram,
   TransactionInstruction,
@@ -151,19 +156,61 @@ export const create = publicProcedure.rewardContract.create.handler(
       new PublicKey(signerWalletAddress),
       assetPubkey.toBuffer(),
     );
+    const miniFanoutAcc =
+      miniFanoutProgram &&
+      (await miniFanoutProgram.account.miniFanoutV0.fetchNullable(miniFanoutK));
     const miniFanoutPath =
       miniFanoutProgram &&
       miniFanoutCreatePath({
         miniFanout: miniFanoutK,
-        fanoutExists:
-          !!(await miniFanoutProgram.account.miniFanoutV0.fetchNullable(
-            miniFanoutK,
-          )),
+        fanoutExists: !!miniFanoutAcc,
         destination: recipientAcc?.destination,
       });
     if (miniFanoutPath === "exists") {
       throw errors.CONFLICT({
         message: "A reward contract already exists for this hotspot",
+      });
+    }
+
+    const miniFanoutShares =
+      miniFanoutProgram &&
+      (await Promise.all(
+        recipients.map(async (r) => {
+          const wallet =
+            r.type === "PRESET"
+              ? new PublicKey(r.walletAddress)
+              : PublicKey.default;
+
+          if (r.receives.type === "FIXED") {
+            return {
+              wallet,
+              share: {
+                fixed: {
+                  amount: await resolveTokenAmountInput(
+                    r.receives.tokenAmount,
+                    HNT_MINT.toBase58(),
+                  ),
+                },
+              },
+            };
+          }
+          return {
+            wallet,
+            share: { share: { amount: r.receives.shares } },
+          };
+        }),
+      ));
+    if (
+      miniFanoutPath === "resume" &&
+      !miniFanoutMatchesRequest(miniFanoutAcc!, {
+        owner: new PublicKey(delegateWalletAddress),
+        schedule: toSixColumnCron(rewardSchedule),
+        shares: miniFanoutShares!,
+      })
+    ) {
+      throw errors.CONFLICT({
+        message:
+          "A reward contract already exists for this hotspot with a different configuration",
       });
     }
 
@@ -329,38 +376,11 @@ export const create = publicProcedure.rewardContract.create.handler(
         case "create": {
           const oracleSigner = new PublicKey(env.ORACLE_SIGNER);
 
-          const shares = await Promise.all(
-            recipients.map(async (r) => {
-              const wallet =
-                r.type === "PRESET"
-                  ? new PublicKey(r.walletAddress)
-                  : PublicKey.default;
-
-              if (r.receives.type === "FIXED") {
-                return {
-                  wallet,
-                  share: {
-                    fixed: {
-                      amount: await resolveTokenAmountInput(
-                        r.receives.tokenAmount,
-                        HNT_MINT.toBase58(),
-                      ),
-                    },
-                  },
-                };
-              }
-              return {
-                wallet,
-                share: { share: { amount: r.receives.shares } },
-              };
-            }),
-          );
-
           const { instruction: initIx, pubkeys } =
             await miniFanoutProgram!.methods
               .initializeMiniFanoutV0({
                 seed: assetPubkey.toBuffer(),
-                shares,
+                shares: miniFanoutShares!,
                 schedule: toSixColumnCron(rewardSchedule),
                 preTask: {
                   remoteV0: {
@@ -440,6 +460,14 @@ export const create = publicProcedure.rewardContract.create.handler(
         }),
       ),
     );
+
+    // The Jito tip transaction added below is small and built elsewhere.
+    const oversize = transactionOverPacketLimit(txs);
+    if (oversize) {
+      throw errors.TRANSACTION_TOO_LARGE({
+        message: `Transaction ${oversize.index + 1} is ${oversize.size} bytes, over the ${PACKET_DATA_SIZE} byte packet limit; use fewer recipients or a shorter schedule`,
+      });
+    }
 
     // On a Jito cluster more than one transaction goes out as a bundle, which
     // must carry a tip.

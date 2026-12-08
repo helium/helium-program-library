@@ -89,6 +89,17 @@ export const wireSize = (tx: VersionedTransaction): number => {
   return tx.serialize().length;
 };
 
+/** The first transaction over the packet limit, and its size. */
+export const transactionOverPacketLimit = (
+  txs: VersionedTransaction[],
+): { index: number; size: number } | undefined => {
+  for (const [index, tx] of txs.entries()) {
+    const size = wireSize(tx);
+    if (size > PACKET_DATA_SIZE) return { index, size };
+  }
+  return undefined;
+};
+
 export function getHeliumLookupTable(): PublicKey {
   return getCluster() === "devnet"
     ? HELIUM_COMMON_LUT_DEVNET

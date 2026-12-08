@@ -90,6 +90,11 @@ export const rewardContract = oc
         UNAUTHORIZED,
         // Does this belong here to guard gifted currency check?
         INSUFFICIENT_FUNDS,
+        TRANSACTION_TOO_LARGE: {
+          message:
+            "A create transaction does not fit in one packet; use fewer recipients or a shorter schedule",
+          status: 422,
+        },
       })
       .output(CreateRewardContractTransactionResponseSchema),
     delete: oc

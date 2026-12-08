@@ -23,6 +23,7 @@ import {
   miniFanoutCreateFeeBudgetLamports,
   miniFanoutCreatePath,
   miniFanoutCreateTransactions,
+  miniFanoutMatchesRequest,
 } from "../../src/server/api/routers/reward-contract/procedures/helpers/mini-fanout-create";
 
 /**
@@ -97,6 +98,76 @@ describe("miniFanoutCreatePath", () => {
   });
 });
 
+describe("miniFanoutMatchesRequest", () => {
+  const key = () => Keypair.generate().publicKey;
+  const owner = key();
+  const walletA = key();
+  const walletB = key();
+  const request = {
+    owner,
+    schedule: "0 30 9 * * *",
+    shares: [
+      { wallet: walletA, share: { fixed: { amount: new BN(5) } } },
+      { wallet: walletB, share: { share: { amount: 100 } } },
+    ],
+  };
+  // The decoded account holds equal values in new objects.
+  const onChain = () => ({
+    owner: new PublicKey(owner.toBytes()),
+    schedule: "0 30 9 * * *",
+    shares: [
+      {
+        wallet: new PublicKey(walletA.toBytes()),
+        share: { fixed: { amount: new BN(5) } },
+      },
+      {
+        wallet: new PublicKey(walletB.toBytes()),
+        share: { share: { amount: 100 } },
+      },
+    ],
+  });
+
+  it("matches the fanout the request would create", () => {
+    expect(miniFanoutMatchesRequest(onChain(), request)).to.be.true;
+  });
+
+  it("does not match a different share", () => {
+    for (const shares of [
+      [request.shares[0]],
+      [
+        { wallet: key(), share: request.shares[0].share },
+        request.shares[1],
+      ],
+      [
+        { wallet: walletA, share: { fixed: { amount: new BN(6) } } },
+        request.shares[1],
+      ],
+      [
+        { wallet: walletA, share: { share: { amount: 5 } } },
+        request.shares[1],
+      ],
+      [...request.shares].reverse(),
+    ]) {
+      expect(miniFanoutMatchesRequest(onChain(), { ...request, shares })).to.be
+        .false;
+    }
+  });
+
+  it("does not match a different schedule", () => {
+    expect(
+      miniFanoutMatchesRequest(onChain(), {
+        ...request,
+        schedule: "0 30 10 * * *",
+      })
+    ).to.be.false;
+  });
+
+  it("does not match a different owner", () => {
+    expect(miniFanoutMatchesRequest(onChain(), { ...request, owner: key() }))
+      .to.be.false;
+  });
+});
+
 describe("miniFanoutCreateFeeBudgetLamports", () => {
   const jitoTipLamports = 10_000;
 
@@ -138,6 +209,7 @@ describe("miniFanoutCreateTransactions", () => {
   const signer = key();
 
   let wireSize: BuildTransactionModule["wireSize"];
+  let transactionOverPacketLimit: BuildTransactionModule["transactionOverPacketLimit"];
   let initFanout: TransactionInstruction;
   let fundFanout: TransactionInstruction;
   let scheduleTask: TransactionInstruction;
@@ -152,7 +224,8 @@ describe("miniFanoutCreateTransactions", () => {
     process.env.PG_PORT = "5432";
     process.env.JUPITER_API_KEY = "test";
     process.env.NO_PG = "true";
-    ({ wireSize } = await import("../../src/lib/utils/build-transaction"));
+    ({ wireSize, transactionOverPacketLimit } =
+      await import("../../src/lib/utils/build-transaction"));
 
     // No instruction below resolves an account, so nothing reaches the RPC.
     const provider = new AnchorProvider(
@@ -324,5 +397,38 @@ describe("miniFanoutCreateTransactions", () => {
 
     expect(sizes).to.have.length(2);
     for (const size of sizes) expect(size).to.be.at.most(PACKET_DATA_SIZE);
+  });
+
+  describe("transactionOverPacketLimit", () => {
+    const transactionOf = (accounts: number) =>
+      new VersionedTransaction(
+        new TransactionMessage({
+          payerKey: signer,
+          recentBlockhash: PublicKey.default.toBase58(),
+          instructions: [
+            new TransactionInstruction({
+              programId: key(),
+              keys: Array.from({ length: accounts }, () => ({
+                pubkey: key(),
+                isSigner: false,
+                isWritable: false,
+              })),
+              data: Buffer.alloc(0),
+            }),
+          ],
+        }).compileToV0Message()
+      );
+
+    it("finds none when every transaction fits", () => {
+      expect(transactionOverPacketLimit([transactionOf(1), transactionOf(30)]))
+        .to.be.undefined;
+    });
+
+    it("names the transaction that does not fit, and its size", () => {
+      // 170 + 33 * 40 + 1 = 1491 bytes
+      expect(
+        transactionOverPacketLimit([transactionOf(1), transactionOf(40)])
+      ).to.deep.eq({ index: 1, size: 1491 });
+    });
   });
 });

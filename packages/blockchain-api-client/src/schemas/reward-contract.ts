@@ -166,6 +166,13 @@ export const CreateRewardContractTransactionInputSchema = z.object({
       message: "At most one recipient can be of type CLAIMABLE.",
     })
     .refine(
+      (arr) => !arr.some((s) => s.type === "CLAIMABLE") || arr.length <= 5,
+      {
+        message:
+          "A contract with a CLAIMABLE recipient can have at most 5 recipients.",
+      }
+    )
+    .refine(
       (arr) => {
         const shareEntries = arr.filter((s) => s.receives.type === "SHARES");
         if (shareEntries.length === 0) {
@@ -187,7 +194,10 @@ export const CreateRewardContractTransactionInputSchema = z.object({
     .describe(
       "An exhaustive list of recipients and their respective shares in the reward contract"
     ),
-  rewardSchedule: RewardSchedule.describe(
+  rewardSchedule: RewardSchedule.max(
+    64,
+    "Schedule must be at most 64 characters."
+  ).describe(
     "The schedule on which rewards would be distributed to recipients"
   ),
 });
