@@ -1,12 +1,21 @@
 import { publicProcedure } from "../../../procedures";
+import {
+  miniFanoutCreateFeeBudgetLamports,
+  miniFanoutCreatePath,
+  miniFanoutCreateTransactions,
+} from "./helpers/mini-fanout-create";
 import { env } from "@/lib/env";
 import { HNT_LAZY_DISTRIBUTOR_ADDRESS } from "@/lib/constants/lazy-distributor";
 import { preTaskUrl, TASK_QUEUE_ID } from "@/lib/constants/tuktuk";
-import { createSolanaConnection, getAssetEndpoint } from "@/lib/solana";
+import {
+  createSolanaConnection,
+  getAssetEndpoint,
+  getCluster,
+} from "@/lib/solana";
 import { fetchOwnedAsset } from "@/lib/utils/asset-ownership";
 import {
   calculateRequiredBalance,
-  getTransactionFee,
+  getTotalTransactionFees,
   BASE_TX_FEE_LAMPORTS,
   FANOUT_FUNDING_AMOUNT,
   getMiniFanoutRentParts,
@@ -15,11 +24,14 @@ import {
   RECIPIENT_SPACE,
   getRentLamports,
 } from "@/lib/utils/balance-validation";
-import {
-  buildVersionedTransaction,
-  serializeTransaction,
-} from "@/lib/utils/build-transaction";
+import { buildVersionedTransaction } from "@/lib/utils/build-transaction";
 import { getAssetIdFromPubkey } from "@/lib/utils/hotspot-helpers";
+import {
+  getJitoTipAmountLamports,
+  getJitoTipTransaction,
+  serializeWithTipMetadata,
+  shouldUseJitoBundle,
+} from "@/lib/utils/jito";
 import { toSixColumnCron } from "@/lib/utils/misc";
 import {
   resolveTokenAmountInput,
@@ -85,7 +97,6 @@ export const create = publicProcedure.rewardContract.create.handler(
     });
 
     const ldProgram = await initLd(provider);
-    const instructions: TransactionInstruction[] = [];
 
     const recipientK = recipientKey(
       new PublicKey(HNT_LAZY_DISTRIBUTOR_ADDRESS),
@@ -94,9 +105,9 @@ export const create = publicProcedure.rewardContract.create.handler(
     const recipientAcc =
       await ldProgram.account.recipientV0.fetchNullable(recipientK);
 
-    if (!recipientAcc) {
-      instructions.push(
-        await (
+    const recipientInitIx = recipientAcc
+      ? undefined
+      : await (
           await initializeCompressionRecipient({
             program: ldProgram,
             assetId: assetPubkey,
@@ -104,9 +115,7 @@ export const create = publicProcedure.rewardContract.create.handler(
             assetEndpoint,
             lazyDistributor: new PublicKey(HNT_LAZY_DISTRIBUTOR_ADDRESS),
           })
-        ).instruction(),
-      );
-    }
+        ).instruction();
 
     const hasClaimable = recipients.some((r) => r.type === "CLAIMABLE");
 
@@ -134,6 +143,29 @@ export const create = publicProcedure.rewardContract.create.handler(
       tuktukProgram &&
       (await tuktukProgram.account.taskQueueV0.fetch(taskQueueId))
         .minCrankReward;
+
+    const miniFanoutProgram = hasClaimable
+      ? undefined
+      : await initMiniFanout(provider);
+    const [miniFanoutK] = miniFanoutKey(
+      new PublicKey(signerWalletAddress),
+      assetPubkey.toBuffer(),
+    );
+    const miniFanoutPath =
+      miniFanoutProgram &&
+      miniFanoutCreatePath({
+        miniFanout: miniFanoutK,
+        fanoutExists:
+          !!(await miniFanoutProgram.account.miniFanoutV0.fetchNullable(
+            miniFanoutK,
+          )),
+        destination: recipientAcc?.destination,
+      });
+    if (miniFanoutPath === "exists") {
+      throw errors.CONFLICT({
+        message: "A reward contract already exists for this hotspot",
+      });
+    }
 
     if (hasClaimable) {
       // Welcome pack path - add pack rent + gifted SOL
@@ -170,10 +202,11 @@ export const create = publicProcedure.rewardContract.create.handler(
         hasFanout,
       });
       rentCost += packCost + userWelcomePacksRent;
-    } else {
+    } else if (miniFanoutPath === "create") {
       // Mini-fanout path: the fanout, its HNT ATA, the two tuktuk tasks
       // initialize_mini_fanout_v0 queues (each paid the queue's min crank
-      // reward) and FANOUT_FUNDING_AMOUNT.
+      // reward) and FANOUT_FUNDING_AMOUNT. A resume pays for none of these:
+      // the transaction that did is already on chain.
       const scheduleLen = toSixColumnCron(rewardSchedule).length;
       const { fanoutRent, ataRent, distTaskRent, preTaskRent } =
         await getMiniFanoutRentParts(connection, {
@@ -192,7 +225,13 @@ export const create = publicProcedure.rewardContract.create.handler(
 
     const required = await calculateRequiredBalance(
       connection,
-      BASE_TX_FEE_LAMPORTS,
+      miniFanoutPath
+        ? miniFanoutCreateFeeBudgetLamports({
+            path: miniFanoutPath,
+            cluster: getCluster(),
+            jitoTipLamports: getJitoTipAmountLamports(),
+          })
+        : BASE_TX_FEE_LAMPORTS,
       rentCost,
     );
     if (walletBalance < required) {
@@ -202,6 +241,7 @@ export const create = publicProcedure.rewardContract.create.handler(
       });
     }
 
+    let transactionInstructions: TransactionInstruction[][];
     if (hasClaimable) {
       const program = welcomePackProgram!;
 
@@ -271,131 +311,142 @@ export const create = publicProcedure.rewardContract.create.handler(
           lazyDistributor: new PublicKey(HNT_LAZY_DISTRIBUTOR_ADDRESS),
         })
       ).prepare();
-      instructions.push(ix);
+      transactionInstructions = [
+        recipientInitIx ? [recipientInitIx, ix] : [ix],
+      ];
     } else {
-      const miniFanoutProgram = await initMiniFanout(provider);
-      const [miniFanoutK] = miniFanoutKey(
-        new PublicKey(signerWalletAddress),
-        assetPubkey.toBuffer(),
-      );
-
-      const existingMiniFanout =
-        await miniFanoutProgram.account.miniFanoutV0.fetchNullable(miniFanoutK);
-
-      if (existingMiniFanout) {
-        throw errors.CONFLICT({
-          message: "A reward contract already exists for this hotspot",
-        });
-      }
-
-      const oracleSigner = new PublicKey(env.ORACLE_SIGNER);
-
-      const shares = await Promise.all(
-        recipients.map(async (r) => {
-          const wallet =
-            r.type === "PRESET"
-              ? new PublicKey(r.walletAddress)
-              : PublicKey.default;
-
-          if (r.receives.type === "FIXED") {
-            return {
-              wallet,
-              share: {
-                fixed: {
-                  amount: await resolveTokenAmountInput(
-                    r.receives.tokenAmount,
-                    HNT_MINT.toBase58(),
-                  ),
-                },
-              },
-            };
-          }
-          return {
-            wallet,
-            share: { share: { amount: r.receives.shares } },
-          };
-        }),
-      );
-
-      const { instruction: initIx, pubkeys } = await miniFanoutProgram.methods
-        .initializeMiniFanoutV0({
-          seed: assetPubkey.toBuffer(),
-          shares,
-          schedule: toSixColumnCron(rewardSchedule),
-          preTask: {
-            remoteV0: {
-              url: preTaskUrl(assetId),
-              signer: oracleSigner,
-            },
-          },
-        })
-        .accounts({
-          payer: new PublicKey(signerWalletAddress),
-          owner: new PublicKey(delegateWalletAddress),
-          taskQueue: taskQueueId,
-          rentRefund: new PublicKey(signerWalletAddress),
-          mint: HNT_MINT,
-        })
-        .prepare();
-
-      instructions.push(initIx);
-      instructions.push(
-        SystemProgram.transfer({
-          fromPubkey: new PublicKey(signerWalletAddress),
-          toPubkey: pubkeys.miniFanout!,
-          lamports: FANOUT_FUNDING_AMOUNT,
-        }),
-      );
-
-      const taskQueueAcc =
-        await tuktukProgram!.account.taskQueueV0.fetch(taskQueueId);
-      const [taskId, preTaskId] = nextAvailableTaskIds(
-        taskQueueAcc.taskBitmap,
-        2,
-        false,
-        taskQueueAcc.capacity,
-      );
-
-      const scheduleIx = await miniFanoutProgram.methods
-        .scheduleTaskV0({
-          program: miniFanoutProgram,
-          miniFanout: pubkeys.miniFanout!,
-          taskId,
-          preTaskId,
-        })
-        .accounts({
-          taskQueue: taskQueueId,
-          payer: new PublicKey(signerWalletAddress),
-          miniFanout: pubkeys.miniFanout!,
-          task: taskKey(taskQueueId, taskId)[0],
-          preTask: taskKey(taskQueueId, preTaskId)[0],
-          nextTask: pubkeys.miniFanout!,
-          nextPreTask: pubkeys.miniFanout!,
-        })
-        .instruction();
-
-      instructions.push(scheduleIx);
-
       const setRecipientIx = await (
         await updateCompressionDestination({
           program: ldProgram,
           assetId: assetPubkey,
           lazyDistributor: new PublicKey(HNT_LAZY_DISTRIBUTOR_ADDRESS),
-          destination: pubkeys.miniFanout!,
+          destination: miniFanoutK,
           assetEndpoint,
         })
       ).instruction();
 
-      instructions.push(setRecipientIx);
+      switch (miniFanoutPath!) {
+        case "create": {
+          const oracleSigner = new PublicKey(env.ORACLE_SIGNER);
+
+          const shares = await Promise.all(
+            recipients.map(async (r) => {
+              const wallet =
+                r.type === "PRESET"
+                  ? new PublicKey(r.walletAddress)
+                  : PublicKey.default;
+
+              if (r.receives.type === "FIXED") {
+                return {
+                  wallet,
+                  share: {
+                    fixed: {
+                      amount: await resolveTokenAmountInput(
+                        r.receives.tokenAmount,
+                        HNT_MINT.toBase58(),
+                      ),
+                    },
+                  },
+                };
+              }
+              return {
+                wallet,
+                share: { share: { amount: r.receives.shares } },
+              };
+            }),
+          );
+
+          const { instruction: initIx, pubkeys } =
+            await miniFanoutProgram!.methods
+              .initializeMiniFanoutV0({
+                seed: assetPubkey.toBuffer(),
+                shares,
+                schedule: toSixColumnCron(rewardSchedule),
+                preTask: {
+                  remoteV0: {
+                    url: preTaskUrl(assetId),
+                    signer: oracleSigner,
+                  },
+                },
+              })
+              .accounts({
+                payer: new PublicKey(signerWalletAddress),
+                owner: new PublicKey(delegateWalletAddress),
+                taskQueue: taskQueueId,
+                rentRefund: new PublicKey(signerWalletAddress),
+                mint: HNT_MINT,
+              })
+              .prepare();
+
+          const taskQueueAcc =
+            await tuktukProgram!.account.taskQueueV0.fetch(taskQueueId);
+          const [taskId, preTaskId] = nextAvailableTaskIds(
+            taskQueueAcc.taskBitmap,
+            2,
+            false,
+            taskQueueAcc.capacity,
+          );
+
+          const scheduleIx = await miniFanoutProgram!.methods
+            .scheduleTaskV0({
+              program: miniFanoutProgram,
+              miniFanout: pubkeys.miniFanout!,
+              taskId,
+              preTaskId,
+            })
+            .accounts({
+              taskQueue: taskQueueId,
+              payer: new PublicKey(signerWalletAddress),
+              miniFanout: pubkeys.miniFanout!,
+              task: taskKey(taskQueueId, taskId)[0],
+              preTask: taskKey(taskQueueId, preTaskId)[0],
+              nextTask: pubkeys.miniFanout!,
+              nextPreTask: pubkeys.miniFanout!,
+            })
+            .instruction();
+
+          transactionInstructions = miniFanoutCreateTransactions({
+            path: "create",
+            initFanout: initIx,
+            fundFanout: SystemProgram.transfer({
+              fromPubkey: new PublicKey(signerWalletAddress),
+              toPubkey: pubkeys.miniFanout!,
+              lamports: FANOUT_FUNDING_AMOUNT,
+            }),
+            scheduleTask: scheduleIx,
+            recipientInit: recipientInitIx,
+            setDestination: setRecipientIx,
+          });
+          break;
+        }
+        case "resume":
+          transactionInstructions = miniFanoutCreateTransactions({
+            path: "resume",
+            recipientInit: recipientInitIx,
+            setDestination: setRecipientIx,
+          });
+          break;
+      }
     }
 
-    const tx = await buildVersionedTransaction({
-      connection,
-      draft: {
-        instructions,
-        feePayer: new PublicKey(signerWalletAddress),
-      },
-    });
+    const txs = await Promise.all(
+      transactionInstructions.map((instructions) =>
+        buildVersionedTransaction({
+          connection,
+          draft: {
+            instructions,
+            feePayer: new PublicKey(signerWalletAddress),
+          },
+        }),
+      ),
+    );
+
+    // On a Jito cluster more than one transaction goes out as a bundle, which
+    // must carry a tip.
+    const useJito = shouldUseJitoBundle(txs.length, getCluster());
+    if (useJito) {
+      txs.push(await getJitoTipTransaction(new PublicKey(signerWalletAddress)));
+    }
 
     const tag = generateTransactionTag({
       type: TRANSACTION_TYPES.REWARD_CONTRACT_CREATE,
@@ -403,20 +454,20 @@ export const create = publicProcedure.rewardContract.create.handler(
       entityPubKey,
     });
 
-    const txFee = await getTransactionFee(connection, tx);
-    const estimatedSolFeeLamports = txFee + rentCost;
+    const txFees = await getTotalTransactionFees(connection, txs);
+    const jitoTipCost = useJito ? getJitoTipAmountLamports() : 0;
+    const estimatedSolFeeLamports = txFees + jitoTipCost + rentCost;
 
     return {
       unsignedTransactionData: {
-        transactions: [
+        transactions: serializeWithTipMetadata(
+          txs,
           {
-            serializedTransaction: serializeTransaction(tx),
-            metadata: {
-              type: "reward_contract_create",
-              description: "Create reward contract",
-            },
+            type: "reward_contract_create",
+            description: "Create reward contract",
           },
-        ],
+          useJito,
+        ),
         parallel: false,
         tag,
       },

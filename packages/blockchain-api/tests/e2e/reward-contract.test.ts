@@ -750,5 +750,141 @@ describe("reward-contract", () => {
         expect(findResult.contract?.recipients).to.have.length(2);
       }
     });
+
+    it("creates an active reward contract with six recipients", async () => {
+      // #given clean hotspot and the most recipients a contract can have
+      const entityPubKey = TEST_HOTSPOT_ENTITY_KEY;
+      const walletAddress = ctx.payer.publicKey.toBase58();
+      const recipientShares = [20, 16, 16, 16, 16, 16];
+
+      await ensureNoContract(ctx, entityPubKey);
+
+      // #when creating contract with six PRESET recipients
+      const { data, error } = await ctx.safeClient.rewardContract.create({
+        entityPubKey,
+        signerWalletAddress: walletAddress,
+        delegateWalletAddress: walletAddress,
+        recipients: recipientShares.map((shares, i) => ({
+          type: "PRESET" as const,
+          walletAddress:
+            i === 0 ? walletAddress : Keypair.generate().publicKey.toBase58(),
+          receives: { type: "SHARES" as const, shares },
+        })),
+        rewardSchedule: "30 9 * * *",
+      });
+
+      // #then returns the fanout setup and the destination change, in order
+      if (error) {
+        expect.fail(`Unexpected error: ${JSON.stringify(error)}`);
+      }
+      expect(data.unsignedTransactionData.parallel).to.be.false;
+      expect(
+        data.unsignedTransactionData.transactions.filter(
+          (t) => t.metadata?.type === "reward_contract_create"
+        )
+      ).to.have.length(2);
+
+      // #then the estimate covers every transaction
+      await verifyEstimatedSolFee(
+        ctx,
+        data.unsignedTransactionData,
+        data.estimatedSolFee
+      );
+
+      // #then every tx submits successfully
+      await signAndSubmitTransactionData(
+        ctx.connection,
+        data.unsignedTransactionData,
+        ctx.payer
+      );
+
+      // #then find returns ACTIVE with all six recipients
+      const { data: findResult } = await ctx.safeClient.rewardContract.find({
+        entityPubKey,
+      });
+      expect(findResult?.status).to.equal("ACTIVE");
+      if (findResult?.status === "ACTIVE") {
+        expect(findResult.contract?.recipients).to.have.length(6);
+      }
+    });
+
+    it("returns only the second transaction after the first one lands", async () => {
+      // #given clean hotspot and a create whose first transaction landed alone
+      const entityPubKey = TEST_HOTSPOT_ENTITY_KEY;
+      const walletAddress = ctx.payer.publicKey.toBase58();
+      const input = {
+        entityPubKey,
+        signerWalletAddress: walletAddress,
+        delegateWalletAddress: walletAddress,
+        recipients: [
+          {
+            type: "PRESET" as const,
+            walletAddress,
+            receives: { type: "SHARES" as const, shares: 50 },
+          },
+          {
+            type: "PRESET" as const,
+            walletAddress: Keypair.generate().publicKey.toBase58(),
+            receives: { type: "SHARES" as const, shares: 50 },
+          },
+        ],
+        rewardSchedule: "30 9 * * *",
+      };
+
+      await ensureNoContract(ctx, entityPubKey);
+
+      const first = await ctx.client.rewardContract.create(input);
+      await signAndSubmitTransactionData(
+        ctx.connection,
+        {
+          ...first.unsignedTransactionData,
+          transactions: first.unsignedTransactionData.transactions.slice(0, 1),
+        },
+        ctx.payer
+      );
+
+      // #when creating the same contract again
+      const { data, error } = await ctx.safeClient.rewardContract.create(input);
+
+      // #then returns one transaction, which is not a tip
+      if (error) {
+        expect.fail(`Unexpected error: ${JSON.stringify(error)}`);
+      }
+      expect(
+        data.unsignedTransactionData.transactions.map((t) => t.metadata?.type)
+      ).to.deep.equal(["reward_contract_create"]);
+
+      // #then the estimate covers that transaction
+      await verifyEstimatedSolFee(
+        ctx,
+        data.unsignedTransactionData,
+        data.estimatedSolFee
+      );
+
+      // #then it submits and the contract becomes ACTIVE
+      await signAndSubmitTransactionData(
+        ctx.connection,
+        data.unsignedTransactionData,
+        ctx.payer
+      );
+      const { data: findResult } = await ctx.safeClient.rewardContract.find({
+        entityPubKey,
+      });
+      expect(findResult?.status).to.equal("ACTIVE");
+      if (findResult?.status === "ACTIVE") {
+        expect(findResult.contract?.recipients).to.have.length(2);
+      }
+
+      // #then another create returns CONFLICT
+      const { error: conflict } = await ctx.safeClient.rewardContract.create(
+        input
+      );
+      if (!isDefinedError(conflict)) {
+        expect.fail(
+          `Expected defined ORPCError - but got: ${JSON.stringify(conflict)}`
+        );
+      }
+      expect(conflict.code).to.equal("CONFLICT");
+    });
   });
 });
