@@ -105,7 +105,7 @@ export const create = publicProcedure.rewardContract.create.handler(
 
     const recipientK = recipientKey(
       new PublicKey(HNT_LAZY_DISTRIBUTOR_ADDRESS),
-      assetPubkey,
+      assetPubkey
     )[0];
     const recipientAcc =
       await ldProgram.account.recipientV0.fetchNullable(recipientK);
@@ -126,7 +126,7 @@ export const create = publicProcedure.rewardContract.create.handler(
 
     // Check wallet has sufficient balance
     const walletBalance = await connection.getBalance(
-      new PublicKey(signerWalletAddress),
+      new PublicKey(signerWalletAddress)
     );
     let rentCost = 0;
     if (!recipientAcc) {
@@ -136,7 +136,7 @@ export const create = publicProcedure.rewardContract.create.handler(
     const welcomePackProgram = hasClaimable ? await init(provider) : undefined;
     const uwpAcc = welcomePackProgram
       ? await welcomePackProgram.account.userWelcomePacksV0.fetchNullable(
-          userWelcomePacksKey(new PublicKey(delegateWalletAddress))[0],
+          userWelcomePacksKey(new PublicKey(delegateWalletAddress))[0]
         )
       : null;
     const taskQueueId = TASK_QUEUE_ID;
@@ -149,28 +149,33 @@ export const create = publicProcedure.rewardContract.create.handler(
       (await tuktukProgram.account.taskQueueV0.fetch(taskQueueId))
         .minCrankReward;
 
-    const miniFanoutProgram = hasClaimable
-      ? undefined
-      : await initMiniFanout(provider);
+    // A welcome pack create checks for this wallet's fanout too: it must not
+    // build a second contract beside a finished or half-created one.
+    const fanoutProgram = await initMiniFanout(provider);
     const [miniFanoutK] = miniFanoutKey(
       new PublicKey(signerWalletAddress),
-      assetPubkey.toBuffer(),
+      assetPubkey.toBuffer()
     );
     const miniFanoutAcc =
-      miniFanoutProgram &&
-      (await miniFanoutProgram.account.miniFanoutV0.fetchNullable(miniFanoutK));
-    const miniFanoutPath =
-      miniFanoutProgram &&
-      miniFanoutCreatePath({
-        miniFanout: miniFanoutK,
-        fanoutExists: !!miniFanoutAcc,
-        destination: recipientAcc?.destination,
-      });
-    if (miniFanoutPath === "exists") {
+      await fanoutProgram.account.miniFanoutV0.fetchNullable(miniFanoutK);
+    const existingFanoutPath = miniFanoutCreatePath({
+      miniFanout: miniFanoutK,
+      fanoutExists: !!miniFanoutAcc,
+      destination: recipientAcc?.destination,
+    });
+    if (existingFanoutPath === "exists") {
       throw errors.CONFLICT({
         message: "A reward contract already exists for this hotspot",
       });
     }
+    if (hasClaimable && existingFanoutPath === "resume") {
+      throw errors.CONFLICT({
+        message:
+          "A reward contract for this hotspot is half created. Finish it with the same settings, or delete it first",
+      });
+    }
+    const miniFanoutProgram = hasClaimable ? undefined : fanoutProgram;
+    const miniFanoutPath = hasClaimable ? undefined : existingFanoutPath;
 
     const miniFanoutShares =
       miniFanoutProgram &&
@@ -188,7 +193,7 @@ export const create = publicProcedure.rewardContract.create.handler(
                 fixed: {
                   amount: await resolveTokenAmountInput(
                     r.receives.tokenAmount,
-                    HNT_MINT.toBase58(),
+                    HNT_MINT.toBase58()
                   ),
                 },
               },
@@ -198,7 +203,7 @@ export const create = publicProcedure.rewardContract.create.handler(
             wallet,
             share: { share: { amount: r.receives.shares } },
           };
-        }),
+        })
       ));
     if (
       miniFanoutPath === "resume" &&
@@ -219,7 +224,7 @@ export const create = publicProcedure.rewardContract.create.handler(
       // With more than one recipient, initialize_welcome_pack_v0 also escrows
       // the future mini fanout's rent, its HNT ATA rent and FANOUT_FUNDING_AMOUNT.
       const numFixedShares = recipients.filter(
-        (r) => r.receives.type === "FIXED",
+        (r) => r.receives.type === "FIXED"
       ).length;
       const scheduleLen = toSixColumnCron(rewardSchedule).length;
       const hasFanout = recipients.length > 1;
@@ -237,7 +242,7 @@ export const create = publicProcedure.rewardContract.create.handler(
           ? (
               await resolveTokenAmountInput(
                 claimableRecipient.giftedCurrency,
-                NATIVE_MINT.toBase58(),
+                NATIVE_MINT.toBase58()
               )
             ).toNumber()
           : 0;
@@ -279,7 +284,7 @@ export const create = publicProcedure.rewardContract.create.handler(
             jitoTipLamports: getJitoTipAmountLamports(),
           })
         : BASE_TX_FEE_LAMPORTS,
-      rentCost,
+      rentCost
     );
     if (walletBalance < required) {
       throw errors.INSUFFICIENT_FUNDS({
@@ -295,7 +300,7 @@ export const create = publicProcedure.rewardContract.create.handler(
       if (uwpAcc && uwpAcc.nextId > 0) {
         const packKeys = Array.from(
           { length: uwpAcc.nextId },
-          (_, i) => welcomePackKey(new PublicKey(delegateWalletAddress), i)[0],
+          (_, i) => welcomePackKey(new PublicKey(delegateWalletAddress), i)[0]
         );
         const packs =
           await program.account.welcomePackV0.fetchMultiple(packKeys);
@@ -311,7 +316,7 @@ export const create = publicProcedure.rewardContract.create.handler(
         claimableRecipient?.type === "CLAIMABLE"
           ? await resolveTokenAmountInput(
               claimableRecipient.giftedCurrency,
-              NATIVE_MINT.toBase58(),
+              NATIVE_MINT.toBase58()
             )
           : new BN(0);
 
@@ -328,7 +333,7 @@ export const create = publicProcedure.rewardContract.create.handler(
                 fixed: {
                   amount: await resolveTokenAmountInput(
                     r.receives.tokenAmount,
-                    HNT_MINT.toBase58(),
+                    HNT_MINT.toBase58()
                   ),
                 },
               },
@@ -339,7 +344,7 @@ export const create = publicProcedure.rewardContract.create.handler(
             share: { share: { amount: r.receives.shares } },
             wallet,
           };
-        }),
+        })
       );
 
       const { instruction: ix } = await (
@@ -404,7 +409,7 @@ export const create = publicProcedure.rewardContract.create.handler(
             taskQueueAcc.taskBitmap,
             2,
             false,
-            taskQueueAcc.capacity,
+            taskQueueAcc.capacity
           );
 
           const scheduleIx = await miniFanoutProgram!.methods
@@ -457,8 +462,8 @@ export const create = publicProcedure.rewardContract.create.handler(
             instructions,
             feePayer: new PublicKey(signerWalletAddress),
           },
-        }),
-      ),
+        })
+      )
     );
 
     // The Jito tip transaction added below is small and built elsewhere.
@@ -494,15 +499,15 @@ export const create = publicProcedure.rewardContract.create.handler(
             type: "reward_contract_create",
             description: "Create reward contract",
           },
-          useJito,
+          useJito
         ),
         parallel: false,
         tag,
       },
       estimatedSolFee: await toTokenAmountOutput(
         new BN(estimatedSolFeeLamports),
-        NATIVE_MINT.toBase58(),
+        NATIVE_MINT.toBase58()
       ),
     };
-  },
+  }
 );

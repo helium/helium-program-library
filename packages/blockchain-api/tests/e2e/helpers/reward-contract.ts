@@ -4,15 +4,13 @@ import { signAndSubmitTransactionData } from "./tx";
 
 /**
  * Ensures no reward contract exists for the given entity.
- * If a contract exists, it will be deleted.
+ * If a contract exists, it will be deleted. find returns NONE for a
+ * half-created contract, so this always asks delete.
  */
 export async function ensureNoContract(
   ctx: TestCtx,
   entityPubKey: string
 ): Promise<void> {
-  const { data } = await ctx.safeClient.rewardContract.find({ entityPubKey });
-  if (data?.status === "NONE") return;
-
   const walletAddress = ctx.payer.publicKey.toBase58();
   const { data: deleteData } = await ctx.safeClient.rewardContract.delete({
     entityPubKey,

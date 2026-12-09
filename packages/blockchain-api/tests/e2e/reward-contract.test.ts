@@ -886,5 +886,167 @@ describe("reward-contract", () => {
       }
       expect(conflict.code).to.equal("CONFLICT");
     });
+
+    it("deletes a contract whose second transaction never landed", async () => {
+      // #given a create whose first transaction landed alone
+      const entityPubKey = TEST_HOTSPOT_ENTITY_KEY;
+      const walletAddress = ctx.payer.publicKey.toBase58();
+      await ensureNoContract(ctx, entityPubKey);
+      await landFirstCreateTransaction(ctx, entityPubKey, walletAddress);
+      const { data: before } = await ctx.safeClient.rewardContract.find({
+        entityPubKey,
+      });
+      expect(before?.status).to.equal("NONE");
+
+      // #when deleting it
+      const { data, error } = await ctx.safeClient.rewardContract.delete({
+        entityPubKey,
+        signerWalletAddress: walletAddress,
+      });
+
+      // #then it submits and the next create starts from scratch
+      if (error) {
+        expect.fail(`Unexpected error: ${JSON.stringify(error)}`);
+      }
+      await signAndSubmitTransactionData(
+        ctx.connection,
+        data.unsignedTransactionData,
+        ctx.payer
+      );
+      const { data: again, error: againError } =
+        await ctx.safeClient.rewardContract.create(
+          presetInput(entityPubKey, walletAddress, Keypair.generate())
+        );
+      if (againError) {
+        expect.fail(`Unexpected error: ${JSON.stringify(againError)}`);
+      }
+      expect(
+        again.unsignedTransactionData.transactions.filter(
+          (t) => t.metadata?.type === "reward_contract_create"
+        )
+      ).to.have.length(2);
+    });
+
+    it("refuses a welcome pack create beside a half-created contract", async () => {
+      // #given a create whose first transaction landed alone
+      const entityPubKey = TEST_HOTSPOT_ENTITY_KEY;
+      const walletAddress = ctx.payer.publicKey.toBase58();
+      await ensureNoContract(ctx, entityPubKey);
+      await landFirstCreateTransaction(ctx, entityPubKey, walletAddress);
+
+      // #when creating a contract with a CLAIMABLE recipient
+      const { error } = await ctx.safeClient.rewardContract.create({
+        entityPubKey,
+        signerWalletAddress: walletAddress,
+        delegateWalletAddress: walletAddress,
+        recipients: [
+          {
+            type: "CLAIMABLE",
+            giftedCurrency: { amount: "1000000", mint: NATIVE_MINT.toBase58() },
+            receives: { type: "SHARES", shares: 50 },
+          },
+          {
+            type: "PRESET",
+            walletAddress,
+            receives: { type: "SHARES", shares: 50 },
+          },
+        ],
+        rewardSchedule: "0 0 1,15 * *",
+      });
+
+      // #then returns CONFLICT
+      if (!isDefinedError(error)) {
+        expect.fail(
+          `Expected defined ORPCError - but got: ${JSON.stringify(error)}`
+        );
+      }
+      expect(error.code).to.equal("CONFLICT");
+      expect(error.message).to.include("half created");
+
+      await ensureNoContract(ctx, entityPubKey);
+    });
+
+    it("refuses a welcome pack create beside an active contract", async () => {
+      // #given an ACTIVE contract
+      const entityPubKey = TEST_HOTSPOT_ENTITY_KEY;
+      const walletAddress = ctx.payer.publicKey.toBase58();
+      await ensureNoContract(ctx, entityPubKey);
+      const created = await ctx.client.rewardContract.create(
+        presetInput(entityPubKey, walletAddress, Keypair.generate())
+      );
+      await signAndSubmitTransactionData(
+        ctx.connection,
+        created.unsignedTransactionData,
+        ctx.payer
+      );
+
+      // #when creating a contract with a CLAIMABLE recipient
+      const { error } = await ctx.safeClient.rewardContract.create({
+        entityPubKey,
+        signerWalletAddress: walletAddress,
+        delegateWalletAddress: walletAddress,
+        recipients: [
+          {
+            type: "CLAIMABLE",
+            giftedCurrency: { amount: "1000000", mint: NATIVE_MINT.toBase58() },
+            receives: { type: "SHARES", shares: 100 },
+          },
+        ],
+        rewardSchedule: "0 0 1,15 * *",
+      });
+
+      // #then returns CONFLICT
+      if (!isDefinedError(error)) {
+        expect.fail(
+          `Expected defined ORPCError - but got: ${JSON.stringify(error)}`
+        );
+      }
+      expect(error.code).to.equal("CONFLICT");
+      expect(error.message).to.include("already exists");
+
+      await ensureNoContract(ctx, entityPubKey);
+    });
   });
 });
+
+const presetInput = (
+  entityPubKey: string,
+  walletAddress: string,
+  partner: Keypair
+) => ({
+  entityPubKey,
+  signerWalletAddress: walletAddress,
+  delegateWalletAddress: walletAddress,
+  recipients: [
+    {
+      type: "PRESET" as const,
+      walletAddress,
+      receives: { type: "SHARES" as const, shares: 50 },
+    },
+    {
+      type: "PRESET" as const,
+      walletAddress: partner.publicKey.toBase58(),
+      receives: { type: "SHARES" as const, shares: 50 },
+    },
+  ],
+  rewardSchedule: "30 9 * * *",
+});
+
+/** Lands only the first transaction of a PRESET-only create. */
+const landFirstCreateTransaction = async (
+  ctx: TestCtx,
+  entityPubKey: string,
+  walletAddress: string
+) => {
+  const first = await ctx.client.rewardContract.create(
+    presetInput(entityPubKey, walletAddress, Keypair.generate())
+  );
+  await signAndSubmitTransactionData(
+    ctx.connection,
+    {
+      ...first.unsignedTransactionData,
+      transactions: first.unsignedTransactionData.transactions.slice(0, 1),
+    },
+    ctx.payer
+  );
+};
