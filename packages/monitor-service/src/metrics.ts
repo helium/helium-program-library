@@ -109,3 +109,22 @@ export const autoTopOffTaskTrigger = new client.Gauge({
   labelNames: ["name", "leg", "address"],
 });
 register.registerMetric(autoTopOffTaskTrigger);
+
+export const fallRateHeadroomGauge = new client.Gauge({
+  name: "helium_subdao_fall_rate_headroom",
+  help:
+    "Sub DAO vehnt_fall_rate minus the fall rate corrections still queued in its " +
+    "epoch infos, in raw on-chain units. Near zero is healthy; below zero the end " +
+    "epoch that applies the last corrections fails",
+  labelNames: ["dnt_mint"],
+});
+register.registerMetric(fallRateHeadroomGauge);
+
+export const vehntLastCalculatedGauge = new client.Gauge({
+  name: "helium_subdao_vehnt_last_calculated_ts",
+  help:
+    "Unix time the sub DAO veHNT was last recalculated; end epoch has stalled " +
+    "once time() - this exceeds two days",
+  labelNames: ["dnt_mint"],
+});
+register.registerMetric(vehntLastCalculatedGauge);

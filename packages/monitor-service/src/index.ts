@@ -34,6 +34,7 @@ import {
   monitorAccountCircuitBreaker,
   monitorMintCircuitBreaker,
 } from "./monitors/circuitBreaker";
+import { monitorFallRateHeadroom } from "./monitors/fallRate";
 import { monitorPythFreshness } from "./monitors/pythFreshness";
 import { monitorSupply } from "./monitors/supply";
 import { monitorVehnt } from "./monitors/vehnt";
@@ -119,6 +120,8 @@ async function run() {
   const mobileRewardsEscrow = mobile.rewardsEscrow;
   await Recipient.sync();
   await monitorVehnt();
+  await monitorFallRateHeadroom(hsdProgram, iotKey);
+  await monitorFallRateHeadroom(hsdProgram, mobileKey);
 
   await monitorSupply(hntMint, "hnt");
   await monitorSupply(dcMint, "dc");
