@@ -1,5 +1,25 @@
 # Change Log
 
+## 0.14.4
+
+### Patch Changes
+
+- e74a4fe: Claim an epoch that issued no delegation rewards instead of skipping it. The claim pays zero and marks the epoch claimed, so it no longer blocks a delegation change or close.
+- 982493b: Breaking: callers move to the new V1 instructions: hpl-crons requeue_entity_claim_cron_v1, queue_relinquish_expired_vote_marker_v1, queue_relinquish_expired_proxy_vote_marker_v1 and return_pyth_task_v1; dc-auto-top close_auto_top_off_v1 and close_legacy_auto_top_off_v1; tuktuk-dca check_repay_v1. The V0 instructions, and welcome-pack claim_welcome_pack_v0, stay in the IDL and fail with the new Deprecated error. close_auto_top_off_v1 also takes the top off's dca account, and fails with DcaStillOpen until close_dca_v0 closes it. start_delegation_claim_bot_v1 now accepts only the position owner; admin tools that restart a bot move to start_delegation_claim_bot_v2, which also takes the epoch tracker. Ship these packages only after the program upgrades.
+- 5383b18: Pass the recorded relinquish task when a vote queues one, and allow a delegation change or close only when no epoch is left to claim.
+- Updated dependencies [5383b18]
+- Updated dependencies [5383b18]
+- Updated dependencies [5848f74]
+- Updated dependencies [982493b]
+- Updated dependencies [5383b18]
+  - @helium/automation-hooks@0.14.4
+  - @helium/hpl-crons-sdk@0.16.0
+  - @helium/idls@0.13.0
+  - @helium/helium-sub-daos-sdk@0.13.3
+  - @helium/voter-stake-registry-sdk@0.13.3
+  - @helium/spl-utils@0.16.1
+  - @helium/circuit-breaker-sdk@0.12.3
+
 ## 0.14.3
 
 ### Patch Changes

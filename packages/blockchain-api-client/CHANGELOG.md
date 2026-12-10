@@ -1,5 +1,18 @@
 # Change Log
 
+## 0.22.0
+
+### Minor Changes
+
+- 5383b18: Breaking: welcome pack and reward contract invites and claims now take a required ephemeralPubkey. The invite is good only for a claim that this claim key signs. Clients must make the key, send its public key with the invite and with the claim, and sign the claim transaction with it.
+- 5ab3a65: swap.getInstructions now answers an expired quote with the typed error QUOTE_EXPIRED (status 400) instead of BAD_REQUEST. The message is unchanged and still starts with "Quote expired:". Clients that match on the BAD_REQUEST code must match QUOTE_EXPIRED; clients that match on the message prefix need no change.
+
+### Patch Changes
+
+- 866429f: Reward contract create now returns up to two transactions so contracts with several recipients fit, and a retry after the first one lands returns only the second.
+
+  Create rejects a schedule over 64 characters, a welcome pack with more than 5 recipients, and returns TRANSACTION_TOO_LARGE when a transaction does not fit.
+
 ## 0.21.0
 
 ### Minor Changes

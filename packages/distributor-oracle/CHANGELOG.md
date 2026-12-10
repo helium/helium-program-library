@@ -1,5 +1,25 @@
 # Change Log
 
+## 0.15.0
+
+### Minor Changes
+
+- 5383b18: Breaking: the Database interface has a new required getKeyToAsset(address, dao) method, and getRewardableEntities and getRewardableEntitiesByDestination take an optional createIfMissing flag. The oracle now signs only for key to assets it finds in its database under the expected DAO, and verifies the on-chain remote task before it signs a tuktuk reward update.
+
+### Patch Changes
+
+- Updated dependencies [5383b18]
+- Updated dependencies [5848f74]
+- Updated dependencies [982493b]
+- Updated dependencies [5383b18]
+  - @helium/hpl-crons-sdk@0.16.0
+  - @helium/idls@0.13.0
+  - @helium/helium-sub-daos-sdk@0.13.3
+  - @helium/spl-utils@0.16.1
+  - @helium/helium-entity-manager-sdk@0.12.3
+  - @helium/lazy-distributor-sdk@0.13.3
+  - @helium/rewards-oracle-sdk@0.12.3
+
 ## 0.14.5
 
 ### Patch Changes

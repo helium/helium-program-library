@@ -1,5 +1,27 @@
 # Change Log
 
+## 0.11.26
+
+### Patch Changes
+
+- Updated dependencies [5383b18]
+- Updated dependencies [5848f74]
+- Updated dependencies [982493b]
+- Updated dependencies [5383b18]
+  - @helium/distributor-oracle@0.15.0
+  - @helium/idls@0.13.0
+  - @helium/helium-sub-daos-sdk@0.13.3
+  - @helium/voter-stake-registry-sdk@0.13.3
+  - @helium/spl-utils@0.16.1
+  - @helium/fanout-sdk@0.12.3
+  - @helium/helium-entity-manager-sdk@0.12.3
+  - @helium/lazy-distributor-sdk@0.13.3
+  - @helium/mobile-entity-manager-sdk@0.12.3
+  - @helium/no-emit-sdk@0.12.3
+  - @helium/price-oracle-sdk@0.12.3
+  - @helium/rewards-oracle-sdk@0.12.3
+  - @helium/treasury-management-sdk@0.12.3
+
 ## 0.11.25
 
 ### Patch Changes

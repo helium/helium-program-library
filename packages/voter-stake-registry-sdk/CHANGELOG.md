@@ -1,5 +1,16 @@
 # Change Log
 
+## 0.13.3
+
+### Patch Changes
+
+- 5848f74: Update the IDLs for the new instructions, accounts, fields and errors in voter-stake-registry, helium-sub-daos, hpl-crons, mini-fanout, tuktuk-dca and dc-auto-top.
+- Updated dependencies [5848f74]
+- Updated dependencies [982493b]
+- Updated dependencies [5383b18]
+  - @helium/idls@0.13.0
+  - @helium/spl-utils@0.16.1
+
 ## 0.13.2
 
 ### Patch Changes
