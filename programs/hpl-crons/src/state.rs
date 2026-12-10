@@ -22,4 +22,18 @@ pub struct DelegationClaimBotV0 {
   pub last_claimed_epoch: u64,
   pub queued: bool,
   pub next_task: Pubkey,
+  /// The epoch of the last claim task a run queued.
+  pub queued_claim_epoch: u64,
+}
+
+/// Records the relinquish task queued for `marker`, so a marker has one such task at a time.
+/// It can outlive a task that left the queue without a run; a new task then replaces `task`.
+#[account]
+#[derive(Default, InitSpace)]
+pub struct RelinquishTaskV0 {
+  pub marker: Pubkey,
+  pub rent_refund: Pubkey,
+  pub bump_seed: u8,
+  /// The tuktuk task queued for `marker`.
+  pub task: Pubkey,
 }

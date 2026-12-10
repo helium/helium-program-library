@@ -32,11 +32,12 @@ import * as vsr from "../packages/voter-stake-registry-sdk/src";
 import { DataCredits } from "../target/types/data_credits";
 import { NftProxy } from "@helium/modular-governance-idls/lib/types/nft_proxy";
 import { HeliumSubDaos } from "../target/types/helium_sub_daos";
-import { initTestSubdao } from "./utils/daos";
+import { initTestDao, initTestSubdao } from "./utils/daos";
 import { ensureHSDIdl, ensureIdl, ensureVSRIdl } from "./utils/fixtures";
 import { init as initNftProxy } from "@helium/nft-proxy-sdk";
 import { initVsr } from "./utils/vsr";
 import { burnDataCredits } from "./utils/data-credits";
+import { expectAnchorError } from "./utils/expectAnchorError";
 
 const EPOCH_REWARDS = 100000000;
 
@@ -413,6 +414,44 @@ describe("data-credits", () => {
         await hsdProgram.account.subDaoEpochInfoV0.fetch(subDaoEpochInfo);
       const numBurned = toNumber(epochInfo.dcBurned as BN, dcDecimals);
       expect(numBurned).to.eq(1);
+    });
+
+    it("refuses a delegated burn under a non-Helium DAO", async () => {
+      await provider.connection.requestAirdrop(
+        accountPayerKey()[0],
+        web3.LAMPORTS_PER_SOL,
+      );
+
+      // A second DAO that shares the DC mint but has its own HNT mint.
+      const otherHntMint = await createMint(provider, hntDecimals, me, me);
+      const { registrar } = await initVsr(
+        vsrProgram,
+        nftProxyProgram,
+        provider,
+        me,
+        otherHntMint,
+        daoKey(otherHntMint)[0],
+      );
+      const { dao: otherDao } = await initTestDao(
+        hsdProgram,
+        provider,
+        EPOCH_REWARDS,
+        me,
+        dcMint,
+        otherHntMint,
+        registrar,
+      );
+      const { subDao: otherSubDao } = await initTestSubdao({
+        hsdProgram,
+        provider,
+        authority: me,
+        dao: otherDao,
+      });
+
+      await expectAnchorError(
+        burnDataCredits({ program, subDao: otherSubDao, amount: 1 }),
+        "DAO is not the Helium DAO",
+      );
     });
 
     it("updates data credits", async () => {

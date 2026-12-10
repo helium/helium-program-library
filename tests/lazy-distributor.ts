@@ -2,9 +2,20 @@ import * as anchor from "@anchor-lang/core";
 import { Program } from "@anchor-lang/core";
 import { ThresholdType } from "@helium/circuit-breaker-sdk";
 import {
+  PROGRAM_ID as DC_PID,
+  init as initDataCredits,
+} from "@helium/data-credits-sdk";
+import {
+  daoKey,
+  PROGRAM_ID as HSD_PID,
+  init as initHeliumSubDaos,
+} from "@helium/helium-sub-daos-sdk";
+import { init as initNftProxy } from "@helium/nft-proxy-sdk";
+import {
   Asset,
   createAtaAndMint,
   createMint,
+  createMintInstructions,
   sendInstructions,
 } from "@helium/spl-utils";
 import { Tuktuk } from "@helium/tuktuk-idls/lib/types/tuktuk";
@@ -21,28 +32,49 @@ import {
 } from "@helium/tuktuk-sdk";
 import { getAssociatedTokenAddressSync } from "@solana/spl-token";
 import {
+  AddressLookupTableProgram,
   ComputeBudgetProgram,
   Ed25519Program,
   Keypair,
   PublicKey,
   SystemProgram,
   Transaction,
+  TransactionInstruction,
+  TransactionMessage,
+  VersionedTransaction,
 } from "@solana/web3.js";
 import { assert, expect } from "chai";
 import { sign } from "tweetnacl";
 import {
+  PROGRAM_ID as HEM_PID,
+  init as initHeliumEntityManager,
+  keyToAssetKey,
+} from "../packages/helium-entity-manager-sdk/src";
+import {
   distributeCompressionRewards,
   init,
   initializeCompressionRecipient,
+  recipientKey,
   updateCompressionDestination,
 } from "../packages/lazy-distributor-sdk/src";
 import { PROGRAM_ID } from "../packages/lazy-distributor-sdk/src/constants";
+import {
+  init as initRewards,
+  PROGRAM_ID as REWARDS_PID,
+} from "../packages/rewards-oracle-sdk/src";
+import {
+  PROGRAM_ID as VSR_PID,
+  init as vsrInit,
+} from "../packages/voter-stake-registry-sdk/src";
 import { LazyDistributor } from "../target/types/lazy_distributor";
+import { RewardsOracle } from "../target/types/rewards_oracle";
 import { createCompressionNft } from "./utils/compression";
-import { ensureLDIdl } from "./utils/fixtures";
+import { initTestDao } from "./utils/daos";
+import { ensureLDIdl, initTestDataCredits } from "./utils/fixtures";
 import { createNft } from "./utils/nft";
 import { MerkleTree, MerkleTreeProof } from "@solana/spl-account-compression";
 import { loadKeypair } from "./utils/solana";
+import { initVsr } from "./utils/vsr";
 
 describe("lazy-distributor", () => {
   // Configure the client to use the local cluster.
@@ -640,11 +672,15 @@ describe("lazy-distributor", () => {
       const payerSeed = Buffer.from("ld_test", "utf-8");
 
       let tuktukProgram: Program<Tuktuk>;
+      let rewardsProgram: Program<RewardsOracle>;
       let taskQueue: PublicKey;
       let taskPayer: PublicKey;
       let taskPayerSeeds: Buffer[];
       let recipientA: PublicKey;
       let recipientB: PublicKey;
+      // The not-emitted entity of the DAO that the rewards oracle accepts, and its key to asset.
+      let notEmittedAsset: PublicKey;
+      let notEmittedKeyToAsset: PublicKey;
       let nextTaskId = 0;
 
       const taskMeta = (task: PublicKey) => ({
@@ -682,27 +718,16 @@ describe("lazy-distributor", () => {
         return { task, queuedAt };
       };
 
-      // What the oracle server does: compile the reward instruction into a transaction, then sign
-      // the hash tuktuk recomputes from the task it is running.
-      const signRewardTask = async (
+      // Signs the way the oracle server does: compile the instructions into a transaction, then
+      // sign the hash tuktuk recomputes from the task it is running.
+      const signTask = async (
         task: PublicKey,
         taskQueuedAt: anchor.BN,
-        recipient: PublicKey,
-        currentRewards: anchor.BN
+        ixs: TransactionInstruction[]
       ) => {
-        const ix = await program.methods
-          .setCurrentRewardsV1({ currentRewards, oracleIndex: 0 })
-          .accountsPartial({
-            lazyDistributor,
-            recipient,
-            payer: taskPayer,
-          })
-          .remainingAccounts([taskMeta(task)])
-          .instruction();
-        const { transaction, remainingAccounts } = compileTransaction(
-          [ix],
-          [taskPayerSeeds]
-        );
+        const { transaction, remainingAccounts } = compileTransaction(ixs, [
+          taskPayerSeeds,
+        ]);
         const remoteTaskTransaction = await RemoteTaskTransactionV0.serialize(
           tuktukProgram.coder.accounts,
           new RemoteTaskTransactionV0({
@@ -724,6 +749,85 @@ describe("lazy-distributor", () => {
             )
           ),
         };
+      };
+
+      // Signs set_current_rewards_v1 itself, not the rewards oracle wrapper the server signs.
+      const signRewardTask = async (
+        task: PublicKey,
+        taskQueuedAt: anchor.BN,
+        recipient: PublicKey,
+        currentRewards: anchor.BN
+      ) => {
+        const ix = await program.methods
+          .setCurrentRewardsV1({ currentRewards, oracleIndex: 0 })
+          .accountsPartial({
+            lazyDistributor,
+            recipient,
+            payer: taskPayer,
+          })
+          .remainingAccounts([taskMeta(task)])
+          .instruction();
+        return signTask(task, taskQueuedAt, [ix]);
+      };
+
+      // Runs `task` with the transaction in `signed`. The oracle's set and distribute instructions
+      // do not fit together in a transaction without a lookup table.
+      const runSignedTask = async (
+        task: PublicKey,
+        signed: Awaited<ReturnType<typeof signTask>>
+      ) => {
+        const ixs = [
+          ComputeBudgetProgram.setComputeUnitLimit({ units: 400000 }),
+          ...(await runTask({
+            program: tuktukProgram,
+            task,
+            crankTurner: me,
+            fetcher: async () => signed,
+          })),
+        ];
+        const addresses = [
+          ...new Map(
+            ixs
+              .flatMap((ix) => ix.keys)
+              .filter((key) => !key.isSigner)
+              .map((key) => [key.pubkey.toBase58(), key.pubkey])
+          ).values(),
+        ];
+        const [createIx, lookupTable] =
+          AddressLookupTableProgram.createLookupTable({
+            authority: me,
+            payer: me,
+            recentSlot: await provider.connection.getSlot("finalized"),
+          });
+        await sendInstructions(provider, [createIx]);
+        for (let i = 0; i < addresses.length; i += 20) {
+          await sendInstructions(provider, [
+            AddressLookupTableProgram.extendLookupTable({
+              lookupTable,
+              authority: me,
+              payer: me,
+              addresses: addresses.slice(i, i + 20),
+            }),
+          ]);
+        }
+        // A lookup table serves its addresses only in a slot after the one that extended it.
+        const extendSlot = await provider.connection.getSlot();
+        while ((await provider.connection.getSlot()) <= extendSlot) {
+          await new Promise((resolve) => setTimeout(resolve, 200));
+        }
+        const lookupTableAccount = (
+          await provider.connection.getAddressLookupTable(lookupTable)
+        ).value!;
+        await provider.sendAndConfirm(
+          new VersionedTransaction(
+            new TransactionMessage({
+              payerKey: me,
+              recentBlockhash: (await provider.connection.getLatestBlockhash())
+                .blockhash,
+              instructions: ixs,
+            }).compileToV0Message([lookupTableAccount])
+          )
+        );
       };
 
       // A compiled task queued by someone else. tuktuk runs whatever instruction it was queued
@@ -837,6 +941,86 @@ describe("lazy-distributor", () => {
             lamports: 1000000000,
           }),
         ]);
+
+        // The rewards oracle test build accepts only key to assets from the DAO of this fixed HNT
+        // mint. The DAO takes the mint authority, so a ledger gets the DAO once, in the shape that
+        // tests/distributor-oracle.ts gives it.
+        rewardsProgram = await initRewards(
+          provider,
+          REWARDS_PID,
+          anchor.workspace.RewardsOracle.idl
+        );
+        const hntMintKeypair = loadKeypair(
+          __dirname + "/keypairs/hnt-mint-test.json"
+        );
+        const hntMint = hntMintKeypair.publicKey;
+        const dao = daoKey(hntMint)[0];
+        if (!(await provider.connection.getAccountInfo(dao))) {
+          await createMint(provider, 8, me, me, hntMintKeypair);
+          const { registrar } = await initVsr(
+            await vsrInit(
+              provider,
+              VSR_PID,
+              anchor.workspace.VoterStakeRegistry.idl
+            ),
+            await initNftProxy(provider),
+            provider,
+            me,
+            hntMint,
+            dao,
+            1,
+            3
+          );
+          const { dcMint } = await initTestDataCredits(
+            await initDataCredits(
+              provider,
+              DC_PID,
+              anchor.workspace.DataCredits.idl
+            ),
+            provider,
+            undefined,
+            hntMint
+          );
+          await initTestDao(
+            await initHeliumSubDaos(
+              provider,
+              HSD_PID,
+              anchor.workspace.HeliumSubDaos.idl
+            ),
+            provider,
+            1,
+            me,
+            dcMint,
+            hntMint,
+            registrar
+          );
+        }
+
+        // The not-emitted entity is an NFT with a key to asset, which is all the wrapper needs. A
+        // DAO has only one.
+        const hemProgram = await initHeliumEntityManager(
+          provider,
+          HEM_PID,
+          anchor.workspace.HeliumEntityManager.idl
+        );
+        notEmittedKeyToAsset = keyToAssetKey(dao, "not_emitted", "utf-8")[0];
+        const issued = await hemProgram.account.keyToAssetV0.fetchNullable(
+          notEmittedKeyToAsset
+        );
+        if (issued) {
+          notEmittedAsset = issued.asset;
+        } else {
+          const notEmittedMint = Keypair.generate();
+          await hemProgram.methods
+            .issueNotEmittedEntityV0()
+            .preInstructions(
+              await createMintInstructions(provider, 0, me, me, notEmittedMint)
+            )
+            .accountsPartial({ dao, mint: notEmittedMint.publicKey })
+            .signers([notEmittedMint])
+            .rpc({ skipPreflight: true });
+          notEmittedAsset = notEmittedMint.publicKey;
+        }
       });
 
       beforeEach(async () => {
@@ -845,7 +1029,9 @@ describe("lazy-distributor", () => {
         recipientB = await initRecipient(mintKey);
       });
 
-      it("allows the oracle to set the rewards it signed for", async () => {
+      // The signed transaction must carry the rewards oracle's set_current_rewards_wrapper_v2
+      // instruction. tests/distributor-oracle.ts sets rewards through that wrapper.
+      it("rejects a signed task that sets rewards outside the rewards oracle wrapper", async () => {
         const { task, queuedAt } = await queueRemoteTask();
         const signed = await signRewardTask(
           task,
@@ -854,19 +1040,130 @@ describe("lazy-distributor", () => {
           new anchor.BN("5000000")
         );
 
-        await sendInstructions(provider, [
+        const tx = new Transaction();
+        tx.add(
           ComputeBudgetProgram.setComputeUnitLimit({ units: 400000 }),
           ...(await runTask({
             program: tuktukProgram,
             task,
             crankTurner: me,
             fetcher: async () => signed,
-          })),
-        ]);
+          }))
+        );
+        let logs: string | null = null;
+        try {
+          await provider.sendAndConfirm(tx);
+        } catch (e: any) {
+          logs = [e.message, ...(e.logs || [])].join("\n");
+        }
 
+        expectRejectedWith(logs, "RemoteRewardNotSigned");
         const recipientAcc =
           await program.account.recipientV0.fetch(recipientA);
-        expect(recipientAcc.currentRewards[0]!.toNumber()).to.eq(5000000);
+        expect(recipientAcc.currentRewards[0]).to.be.null;
+      });
+
+      it("sets rewards that the oracle signed through the rewards oracle wrapper", async () => {
+        const recipient = await initRecipient(notEmittedAsset);
+        const { task, queuedAt } = await queueRemoteTask();
+        const ix = await rewardsProgram.methods
+          .setCurrentRewardsWrapperV2({
+            currentRewards: new anchor.BN("5000000"),
+            oracleIndex: 0,
+          })
+          .accountsPartial({
+            lazyDistributor,
+            recipient,
+            keyToAsset: notEmittedKeyToAsset,
+            payer: taskPayer,
+            lazyDistributorProgram: PROGRAM_ID,
+          })
+          .remainingAccounts([taskMeta(task)])
+          .instruction();
+
+        await runSignedTask(task, await signTask(task, queuedAt, [ix]));
+
+        const recipientAcc = await program.account.recipientV0.fetch(recipient);
+        expect(recipientAcc.currentRewards[0]?.toString()).to.eq("5000000");
+      });
+
+      // The oracle's claim for a compressed hotspot holds distribute_compression_rewards_v0, whose
+      // data ends with the Merkle root and the leaf index. Those last ten bytes read as an oracle
+      // index and an amount. The oracle did not sign them as a reward, so they must not let
+      // set_current_rewards_v1 write that amount.
+      it("rejects a reward that only the end of a signed distribute instruction names", async () => {
+        // tuktuk hashes the signer flag of each account in the task, and the crank turner signs
+        // the transaction. So the hotspot owner is another wallet, as it is for the oracle.
+        const owner = Keypair.generate().publicKey;
+        const hotspot = await createCompressionNft({
+          provider,
+          recipient: owner,
+        });
+        const proof = hotspot.merkleTree.getProof(0);
+        const proofAccounts = proof.proof.map((node) => ({
+          pubkey: new PublicKey(node),
+          isSigner: false,
+          isWritable: false,
+        }));
+        const leaf = {
+          dataHash: [...hotspot.dataHash],
+          creatorHash: [...hotspot.creatorHash],
+          index: 0,
+        };
+        const recipient = recipientKey(lazyDistributor, hotspot.asset)[0];
+        await program.methods
+          .initializeCompressionRecipientV0({ ...leaf, root: [...proof.root] })
+          .accountsPartial({
+            lazyDistributor,
+            recipient,
+            merkleTree: hotspot.merkle.publicKey,
+            owner,
+            delegate: owner,
+          })
+          .remainingAccounts(proofAccounts)
+          .rpc({ skipPreflight: true });
+
+        // Bytes 26 and 27 of the root are where the oracle index would be. One root in 65536 has
+        // zeros there, which name oracle 0. The test writes the zeros and does not search for one.
+        const root = Buffer.from(proof.root);
+        root.fill(0, 26, 28);
+        const distributeIx = await program.methods
+          .distributeCompressionRewardsV0({ ...leaf, root: [...root] })
+          .accountsPartial({
+            merkleTree: hotspot.merkle.publicKey,
+            common: { payer: taskPayer, lazyDistributor, recipient, owner },
+          })
+          .remainingAccounts(proofAccounts)
+          .instruction();
+        const currentRewards = new anchor.BN(
+          distributeIx.data.subarray(-8),
+          "le"
+        );
+
+        const { task, queuedAt } = await queueRemoteTask();
+        const setIx = await program.methods
+          .setCurrentRewardsV1({ currentRewards, oracleIndex: 0 })
+          .accountsPartial({
+            lazyDistributor,
+            recipient,
+            payer: taskPayer,
+          })
+          .remainingAccounts([taskMeta(task)])
+          .instruction();
+        // One more byte, so that the end of this instruction does not name the reward also.
+        setIx.data = Buffer.concat([setIx.data, Buffer.from([0xff])]);
+        const signed = await signTask(task, queuedAt, [setIx, distributeIx]);
+
+        let logs: string | null = null;
+        try {
+          await runSignedTask(task, signed);
+        } catch (e: any) {
+          logs = [e.message, ...(e.logs || [])].join("\n");
+        }
+
+        expectRejectedWith(logs, "RemoteRewardNotSigned");
+        const recipientAcc = await program.account.recipientV0.fetch(recipient);
+        expect(recipientAcc.currentRewards[0]).to.be.null;
       });
 
       it("rejects a signed payload replayed with no task", async () => {

@@ -1,7 +1,7 @@
 {
   "name": "@helium/blockchain-api-service",
   "private": true,
-  "version": "0.14.0",
+  "version": "0.16.2",
   "description": "Helium Blockchain API - Web application for Helium blockchain",
   "license": "Apache-2.0",
   "repository": {
@@ -28,7 +28,7 @@
     "@helium/account-fetch-cache": "workspace:^",
     "@helium/blockchain-api": "workspace:^",
     "@helium/circuit-breaker-sdk": "workspace:^",
-    "@helium/cron-sdk": "^0.1.1",
+    "@helium/cron-sdk": "^0.1.2",
     "@helium/data-credits-sdk": "workspace:^",
     "@helium/distributor-oracle": "workspace:^",
     "@helium/helium-entity-manager-sdk": "workspace:^",
@@ -40,8 +40,8 @@
     "@helium/onboarding": "^5.0.4",
     "@helium/spl-utils": "workspace:^",
     "@helium/sus": "workspace:^",
-    "@helium/tuktuk-idls": "^0.1.1",
-    "@helium/tuktuk-sdk": "^0.1.1",
+    "@helium/tuktuk-idls": "^0.1.2",
+    "@helium/tuktuk-sdk": "^0.1.2",
     "@helium/voter-stake-registry-sdk": "workspace:^",
     "@helium/welcome-pack-sdk": "workspace:^",
     "@metaplex-foundation/mpl-bubblegum": "0.7.0",

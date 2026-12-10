@@ -1,5 +1,26 @@
 # Change Log
 
+## 0.11.28
+
+### Patch Changes
+
+- b2b2e13: Export the SOL balance of the hpl-crons DCA swap payer as `solana_account_balance{name="hpl_crons_dca_swap_payer"}`. It is derived from `HPL_CRONS_QUEUE_KEY`.
+- 9acc381: Export `helium_subdao_fall_rate_headroom` and `helium_subdao_vehnt_last_calculated_ts` per sub DAO mint. Headroom is the sub DAO veHNT fall rate minus the fall rate corrections still queued in its epoch infos; below zero, end epoch fails.
+- Updated dependencies [5848f74]
+- Updated dependencies [982493b]
+- Updated dependencies [5383b18]
+  - @helium/idls@0.13.0
+  - @helium/helium-sub-daos-sdk@0.13.3
+  - @helium/tuktuk-dca-sdk@0.13.0
+  - @helium/dc-auto-top-sdk@0.13.0
+  - @helium/spl-utils@0.16.1
+  - @helium/circuit-breaker-sdk@0.12.3
+  - @helium/data-credits-sdk@0.13.3
+  - @helium/helium-entity-manager-sdk@0.12.3
+  - @helium/lazy-distributor-sdk@0.13.3
+  - @helium/lazy-transactions-sdk@0.12.3
+  - @helium/price-oracle-sdk@0.12.3
+
 ## 0.11.27
 
 ### Patch Changes

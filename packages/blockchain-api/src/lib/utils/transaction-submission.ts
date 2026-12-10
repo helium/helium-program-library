@@ -4,6 +4,7 @@ import { v4 as uuidv4 } from "uuid";
 import bs58 from "bs58";
 import { getChewingGlassExplorerUrl, getExplorerUrl } from "./explorer";
 import { getCluster } from "../solana";
+import { callsWelcomePack } from "./claim-approval";
 import {
   shouldUseJitoBundle,
   simulateJitoBundle,
@@ -127,7 +128,8 @@ export interface BatchSubmissionResult {
   jitoBundleId?: string;
 }
 
-// Submit single transaction
+// Submit single transaction. A welcome-pack transaction is simulated first, so
+// one that would fail is never sent.
 export async function submitSingleTransaction(
   connection: Connection,
   serializedTransaction: string,
@@ -138,7 +140,7 @@ export async function submitSingleTransaction(
 
   try {
     return await connection.sendRawTransaction(transaction.serialize(), {
-      skipPreflight: true,
+      skipPreflight: !callsWelcomePack(transaction),
     });
   } catch (error) {
     let explorerLink: string | null = null;

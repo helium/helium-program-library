@@ -51,3 +51,12 @@ export function taskReturnAccountKey(
     programId
   );
 }
+
+export const relinquishTaskKey = (
+  marker: PublicKey,
+  programId = PROGRAM_ID
+): [PublicKey, number] =>
+  PublicKey.findProgramAddressSync(
+    [Buffer.from("relinquish_task"), marker.toBuffer()],
+    programId
+  );

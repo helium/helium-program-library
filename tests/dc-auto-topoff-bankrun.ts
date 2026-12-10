@@ -6,6 +6,7 @@ import {
   customSignerKey,
   init as initTuktuk,
   nextAvailableTaskIds,
+  RemoteTaskTransactionV0,
   runTask,
   taskKey,
   taskQueueAuthorityKey,
@@ -16,11 +17,13 @@ import {
 import { createMemoInstruction } from "@solana/spl-memo";
 import {
   AccountLayout,
+  AccountState,
   createAssociatedTokenAccountIdempotentInstruction,
   createInitializeMint2Instruction,
   createMintToInstruction,
   getAssociatedTokenAddressSync,
   MINT_SIZE,
+  MintLayout,
   TOKEN_PROGRAM_ID,
 } from "@solana/spl-token";
 import {
@@ -30,10 +33,14 @@ import {
   PublicKey,
   SystemProgram,
   Transaction,
+  TransactionInstruction,
+  TransactionMessage,
+  VersionedTransaction,
 } from "@solana/web3.js";
 import { BankrunProvider } from "anchor-bankrun";
 import { ProgramTestContext } from "solana-bankrun";
 import { expect } from "chai";
+import { sign } from "tweetnacl";
 import { autoTopOffKey, queueAuthorityKey } from "../packages/dc-auto-top-sdk/src";
 import {
   dcaKey,
@@ -47,10 +54,12 @@ import {
   overwriteAccountData,
   readAccount,
   startBankrun,
+  usePinnedProgram,
   warpTo,
 } from "./utils/bankrun";
 import { DCA_TEST_SIGNER, DCA_TEST_URL } from "./utils/dca-test-server";
 import { expectAnchorError } from "./utils/expectAnchorError";
+import { expectDeprecated } from "./utils/deprecated";
 
 const DC_AUTO_TOP = new PublicKey(
   "topqqzQZroCyRrgyM5zVq6xkFDVnfF13iixSjajydgU"
@@ -97,6 +106,10 @@ const SUB_DAO = new PublicKey("Gm9xDCJawDEKDrrQW6haw94gABaYzQwCq4ZQU8h8bd22");
 const CIRCUIT_BREAKER = new PublicKey(
   "sZgXQVqAv9atfSuwNJnHgSf4tqsos6kRajANmBaBmSx"
 );
+// The only authority close_legacy_auto_top_off_v1 accepts.
+const LEGACY_AUTHORITY = new PublicKey(
+  "89oNwxpAssUhCHcMYd5zNrqGcGtW5kdPTfazTnNnRqst"
+);
 
 const RENT_REFUND_MISSING =
   "Error Code: RentRefundAccountMissing. Error Number: 6013.";
@@ -107,6 +120,10 @@ const DCA_RENT_REFUND_MISSING =
   "Error Code: RentRefundAccountMissing. Error Number: 6010.";
 const DCA_RENT_REFUND_NOT_WRITABLE =
   "Error Code: RentRefundAccountNotWritable. Error Number: 6011.";
+const DCA_INVALID_CPI_CONTEXT =
+  "Error Code: InvalidCpiContext. Error Number: 6000.";
+const DCA_INVALID_SIGNER = "Error Code: InvalidDcaSigner. Error Number: 6006.";
+const DCA_INVALID_URL = "Error Code: InvalidDcaUrl. Error Number: 6007.";
 const LEGS = [
   { leg: "DC", field: "nextTask" },
   { leg: "HNT", field: "nextHntTask" },
@@ -179,7 +196,7 @@ describe("dc-auto-topoff under bankrun", () => {
   }
 
   before(async () => {
-    ensureDumped("tuktuk", TUKTUK);
+    usePinnedProgram("tuktuk");
     ensureDumped("data_credits", DATA_CREDITS_PROGRAM);
     ensureDumped("circuit_breaker", CIRCUIT_BREAKER_PROGRAM);
     ctx = await startBankrun(
@@ -199,6 +216,8 @@ describe("dc-auto-topoff under bankrun", () => {
         ensureCloned("hnt_mint", MAINNET_HNT_MINT),
         ensureCloned("delegated_data_credits", DELEGATED_DATA_CREDITS),
         ensureCloned("dc_escrow", ESCROW_ACCOUNT),
+        ensureCloned("data_credits", DATA_CREDITS),
+        ensureCloned("dc_mint", DC_MINT),
       ]
     );
     provider = new BankrunProvider(ctx);
@@ -348,7 +367,14 @@ describe("dc-auto-topoff under bankrun", () => {
       dcaSwapAmount: new anchor.BN(250_000000),
       dcaIntervalSeconds: new anchor.BN(300),
       dcaInputPriceOracle: USDC_PRICE_FEED,
-      dca: PublicKey.default,
+      // What initialize_auto_top_off_v0 records: the index 0 address seeded with the DC mint,
+      // where no DCA lives.
+      dca: dcaKey(
+        autoTopOff,
+        (fieldOverrides.dcMint as PublicKey) ?? PublicKey.default,
+        (fieldOverrides.hntMint as PublicKey) ?? hntMint,
+        0
+      )[0],
       // Nothing is scheduled yet; schedule_task_v0 below records both times.
       nextTaskTime: new anchor.BN(0),
       nextHntTaskTime: new anchor.BN(0),
@@ -635,10 +661,18 @@ describe("dc-auto-topoff under bankrun", () => {
   // processed. Counting the limit down keeps each one its own transaction, well above the
   // ~250k any run consumes.
   let crankBudget = 1400000;
-  const crank = async (task: PublicKey) =>
+  const crank = async (
+    task: PublicKey,
+    fetcher?: Parameters<typeof runTask>[0]["fetcher"]
+  ) =>
     send([
       ComputeBudgetProgram.setComputeUnitLimit({ units: crankBudget-- }),
-      ...(await runTask({ program: tuktukProgram, task, crankTurner: me })),
+      ...(await runTask({
+        program: tuktukProgram,
+        task,
+        crankTurner: me,
+        fetcher,
+      })),
     ]);
 
   const tokenBalance = async (account: PublicKey) =>
@@ -687,6 +721,10 @@ describe("dc-auto-topoff under bankrun", () => {
     // The DCA mint has 6 decimals against HNT's 8.
     return perOrder.muln(100);
   }
+
+  it("fails the deprecated legacy close instruction with Deprecated", async () => {
+    await expectDeprecated(provider, program.programId, "close_legacy_auto_top_off", 9);
+  });
 
   // The control for the test below. Identical fixture but funded, so it establishes that
   // everything other than the rent shortfall is satisfied -- without it, "no DCA was created"
@@ -786,6 +824,58 @@ describe("dc-auto-topoff under bankrun", () => {
       expect(await readAccount(ctx, dca)).to.equal(null);
     });
 
+    /**
+     * The closes parse the dao and its HNT mint and close the HNT and DC accounts, so point the
+     * top off at real ones. The DCA leg is done with the test HNT mint by then.
+     */
+    async function makeClosable() {
+      const state = await program.account.autoTopOffV0.fetch(autoTopOff);
+      const info = (await provider.connection.getAccountInfo(autoTopOff))!;
+      const data = await program.coder.accounts.encode("autoTopOffV0", {
+        ...state,
+        dataCredits: DATA_CREDITS,
+        subDao: SUB_DAO,
+        dao: DAO,
+        dcMint: DC_MINT,
+        hntMint: MAINNET_HNT_MINT,
+        hntAccount: await ataWith(MAINNET_HNT_MINT, autoTopOff, 0n),
+        escrowAccount: ESCROW_ACCOUNT,
+        circuitBreaker: CIRCUIT_BREAKER,
+        dcAccount: await ataWith(await createMint(0), autoTopOff, 0n),
+      });
+      ctx.setAccount(autoTopOff, { ...info, data });
+    }
+
+    const closeTheTopOff = () =>
+      program.methods
+        .closeAutoTopOffV1()
+        .accounts({ autoTopOff, rentRefund: me, hntMint: MAINNET_HNT_MINT, dca })
+        .rpc();
+
+    it("refuses to close the top off while its DCA is open", async () => {
+      await makeClosable();
+
+      await expectError("DcaStillOpen", closeTheTopOff());
+      await expectError(
+        "DcaRequiresV1",
+        program.methods
+          .closeAutoTopOffV0()
+          .accounts({ autoTopOff, rentRefund: me, hntMint: MAINNET_HNT_MINT })
+          .rpc()
+      );
+      expect(await readAccount(ctx, autoTopOff)).to.not.equal(null);
+    });
+
+    it("closes the top off once its DCA is closed", async () => {
+      emptyTheTask();
+      await program.methods.closeDcaV0().accountsPartial(closeAccounts).rpc();
+      await makeClosable();
+
+      await closeTheTopOff();
+
+      expect(await readAccount(ctx, autoTopOff)).to.equal(null);
+    });
+
     it("refunds the DCA's task to the task queue with no remaining account", async () => {
       expect((await refundFor(closeAccounts.nextTask)).toBase58()).to.equal(
         taskQueue.toBase58()
@@ -839,7 +929,7 @@ describe("dc-auto-topoff under bankrun", () => {
       });
     });
 
-    it("leaves a task at the recorded address that this DCA did not queue", async () => {
+    it("keeps a task that this DCA did not queue", async () => {
       // A task id is reusable once the task that held it is gone, so the address alone does
       // not say the task belongs to this DCA; `queued_at` does.
       const task = await tuktukProgram.account.taskV0.fetch(
@@ -860,6 +950,32 @@ describe("dc-auto-topoff under bankrun", () => {
         await readAccount(ctx, closeAccounts.nextTask),
         "the other DCA's task should still be queued"
       ).to.not.equal(null);
+      expect(await readAccount(ctx, dca), "the DCA should be closed").to.equal(
+        null
+      );
+    });
+
+    it("keeps a queued task that the DCA's signer does not sign", async () => {
+      const task = await tuktukProgram.account.taskV0.fetch(
+        closeAccounts.nextTask
+      );
+      const foreign = await tuktukProgram.coder.accounts.encode("taskV0", {
+        ...task,
+        transaction: {
+          remoteV0: {
+            ...task.transaction.remoteV0!,
+            signer: Keypair.generate().publicKey,
+          },
+        },
+      });
+      await overwriteAccountData(ctx, closeAccounts.nextTask, foreign);
+
+      await program.methods.closeDcaV0().accountsPartial(closeAccounts).rpc();
+
+      expect(
+        await readAccount(ctx, closeAccounts.nextTask),
+        "the other task should still be queued"
+      ).to.deep.equal(foreign);
       expect(await readAccount(ctx, dca), "the DCA should be closed").to.equal(
         null
       );
@@ -923,6 +1039,156 @@ describe("dc-auto-topoff under bankrun", () => {
           .accountsPartial({ ...closeAccounts, dcaMintAccount: strangerAccount })
           .rpc(),
         "ConstraintHasOne"
+      );
+    });
+  });
+
+  describe("refusing a lend from any task but the DCA service's", () => {
+    let dca: PublicKey;
+    let dcaTask: PublicKey;
+    let strangerAccount: PublicKey;
+
+    beforeEach(async () => {
+      const { autoTopOff, hntTask } = await autoTopOffWith(
+        50_000_000,
+        1_000_000_000
+      );
+      const leg = await tuktukProgram.account.taskV0.fetch(hntTask);
+      await warpTo(ctx, BigInt(leg.trigger.timestamp![0].toString()) + 1n);
+      await crank(hntTask);
+      dca = dcaKey(autoTopOff, dcaMint, hntMint, 0)[0];
+      dcaTask = (await tuktukDcaProgram.account.dcaV0.fetch(dca)).nextTask;
+      strangerAccount = await ataWith(
+        dcaMint,
+        Keypair.generate().publicKey,
+        0n
+      );
+    });
+
+    /**
+     * Frees the recorded address and lets the other authority queue `transaction` there. The
+     * clock does not move, so the new task carries the `queued_at` the DCA recorded.
+     */
+    const reoccupy = async (
+      transaction: anchor.IdlTypes<Tuktuk>["transactionSourceV0"],
+      remainingAccounts: AccountMeta[] = []
+    ) => {
+      const own = await tuktukProgram.account.taskV0.fetch(dcaTask);
+      const accounts = {
+        queueAuthority: otherAuthority.publicKey,
+        taskQueueAuthority: taskQueueAuthorityKey(
+          taskQueue,
+          otherAuthority.publicKey
+        )[0],
+        taskQueue,
+        task: dcaTask,
+      };
+      await tuktukProgram.methods
+        .dequeueTaskV0()
+        .accounts({ ...accounts, rentRefund: own.rentRefund })
+        .signers([otherAuthority])
+        .rpc();
+      await tuktukProgram.methods
+        .queueTaskV0({
+          id: own.id,
+          trigger: { now: {} },
+          transaction,
+          crankReward: null,
+          freeTasks: 0,
+          description: "second dca task",
+        })
+        .accounts({ payer: me, ...accounts })
+        .remainingAccounts(
+          remainingAccounts.map((account) => ({
+            ...account,
+            isSigner: false,
+            isWritable: false,
+          }))
+        )
+        .signers([otherAuthority])
+        .rpc();
+    };
+
+    const lendTo = (lendDestination: PublicKey) =>
+      tuktukDcaProgram.methods
+        .lendV0()
+        .accounts({ dca, lendDestination })
+        .instruction();
+
+    /** Answers a remote task's fetch with `instructions` signed by `signer`, in place of its url. */
+    const signedBy =
+      (
+        signer: Keypair,
+        instructions: TransactionInstruction[]
+      ): NonNullable<Parameters<typeof runTask>[0]["fetcher"]> =>
+      async ({ task, taskQueuedAt }) => {
+        const { transaction, remainingAccounts } = compileTransaction(
+          instructions,
+          []
+        );
+        const remoteTaskTransaction = await RemoteTaskTransactionV0.serialize(
+          tuktukProgram.coder.accounts,
+          new RemoteTaskTransactionV0({
+            task,
+            taskQueuedAt,
+            transaction: {
+              ...transaction,
+              accounts: remainingAccounts.map((account) => account.pubkey),
+            },
+          })
+        );
+        return {
+          remoteTaskTransaction,
+          remainingAccounts,
+          signature: Buffer.from(
+            sign.detached(
+              Uint8Array.from(remoteTaskTransaction),
+              signer.secretKey
+            )
+          ),
+        };
+      };
+
+    it("refuses a lend from a compiled task at the DCA's task slot", async () => {
+      const { transaction, remainingAccounts } = compileTransaction(
+        [await lendTo(strangerAccount)],
+        []
+      );
+      await reoccupy({ compiledV0: [transaction] }, remainingAccounts);
+
+      await expectError(DCA_INVALID_CPI_CONTEXT, crank(dcaTask));
+    });
+
+    it("refuses a remote task signed by another key", async () => {
+      const otherSigner = Keypair.generate();
+      await reoccupy({
+        remoteV0: {
+          url: `${DCA_TEST_URL}/${dca.toBase58()}`,
+          signer: otherSigner.publicKey,
+        },
+      });
+
+      await expectError(
+        DCA_INVALID_SIGNER,
+        crank(dcaTask, signedBy(otherSigner, [await lendTo(strangerAccount)]))
+      );
+    });
+
+    it("refuses a lend from a remote task at another DCA's url", async () => {
+      const otherDca = Keypair.generate().publicKey;
+      await reoccupy({
+        remoteV0: {
+          url: `${DCA_TEST_URL}/${otherDca.toBase58()}`,
+          signer: DCA_TEST_SIGNER.publicKey,
+        },
+      });
+
+      await expectError(
+        DCA_INVALID_URL,
+        crank(
+          dcaTask,
+          signedBy(DCA_TEST_SIGNER, [await lendTo(strangerAccount)])
+        )
       );
     });
   });
@@ -1089,9 +1355,10 @@ describe("dc-auto-topoff under bankrun", () => {
       orders: number,
       overrides: Record<string, unknown> = {},
       dcaMintFunding = 1_000_000_000n,
+      swapPayerLamports = 1_000_000_000,
     ) {
       const perOrder = await hntPerOrder(swapAmount);
-      return autoTopOffWith(50_000_000, 1_000_000_000, dcaMintFunding, {
+      return autoTopOffWith(50_000_000, swapPayerLamports, dcaMintFunding, {
         dcaSwapAmount: swapAmount,
         // The fixture funds the HNT account with 10 HNT.
         hntThreshold: new anchor.BN(10_00000000).add(perOrder.muln(orders)),
@@ -1173,6 +1440,182 @@ describe("dc-auto-topoff under bankrun", () => {
         1,
         "the first order fires now, so one order always fits the slot",
       );
+    });
+
+    it("buys no more orders than a DCA may hold", async () => {
+      // Daily, and a 60 second interval leaves room for 1440 orders, so neither the slot nor
+      // the balance caps a gap that is 1001 orders wide.
+      const { autoTopOff, hntTask } = await gapOf(
+        1001,
+        { dcaIntervalSeconds: new anchor.BN(60) },
+        BigInt(swapAmount.muln(1001).toString()),
+      );
+      const task = await tuktukProgram.account.taskV0.fetch(hntTask);
+      await warpTo(ctx, BigInt(task.trigger.timestamp![0].toString()) + 1n);
+      await crank(hntTask);
+
+      const dca = await dcaAt(autoTopOff, 0);
+      expect(dca.initialNumOrders).to.equal(
+        1000,
+        "a DCA holds at most 1000 orders",
+      );
+    });
+
+    it("pays a crank reward for each order after the first", async () => {
+      const setMinCrankReward = (lamports: number) =>
+        tuktukProgram.methods
+          .updateTaskQueueV0({
+            minCrankReward: new anchor.BN(lamports),
+            capacity: null,
+            lookupTables: null,
+            updateAuthority: null,
+            staleTaskAge: null,
+          })
+          .accountsPartial({ payer: me, updateAuthority: me, taskQueue })
+          .rpc();
+
+      /** What a run that opens a DCA of `orders` orders takes from the top off. */
+      const spentOn = async (orders: number) => {
+        // The swap payer holds less than the DCA's rent, so the top off pays the difference.
+        // It is below its own rent exemption before and after the run, which is the one state
+        // the runtime lets its balance fall in.
+        const { autoTopOff, hntTask } = await gapOf(
+          orders,
+          {},
+          BigInt(swapAmount.muln(orders).toString()),
+          500_000,
+        );
+        const task = await tuktukProgram.account.taskV0.fetch(hntTask);
+        await warpTo(ctx, BigInt(task.trigger.timestamp![0].toString()) + 1n);
+        const before = await lamportsOf(autoTopOff);
+        await crank(hntTask);
+        expect((await dcaAt(autoTopOff, 0)).initialNumOrders).to.equal(orders);
+        return before - (await lamportsOf(autoTopOff));
+      };
+
+      // More than a lamport, so a reward paid per order differs from a count of orders.
+      const reward = 7;
+      await setMinCrankReward(reward);
+      try {
+        const oneOrder = await spentOn(1);
+        const fourOrders = await spentOn(4);
+        expect(fourOrders - oneOrder).to.equal(
+          3 * reward,
+          "three further orders are three further crank rewards",
+        );
+      } finally {
+        await setMinCrankReward(1);
+      }
+    });
+
+    it("never leaves the swap payer below its own rent exemption", async () => {
+      // A first run measures the DCA's size, so the second can set the payer to one lamport
+      // short of its rent exemption past what a one-order DCA takes.
+      const measured = await gapOf(1);
+      const measuredTask = await tuktukProgram.account.taskV0.fetch(
+        measured.hntTask
+      );
+      await warpTo(
+        ctx,
+        BigInt(measuredTask.trigger.timestamp![0].toString()) + 1n
+      );
+      await crank(measured.hntTask);
+      const dcaSize = (await readAccount(
+        ctx,
+        dcaKey(measured.autoTopOff, dcaMint, hntMint, 0)[0]
+      ))!.length;
+      const rentOf = (bytes: number) =>
+        provider.connection.getMinimumBalanceForRentExemption(bytes);
+      const r0 = await rentOf(0);
+      // One order, so the DCA holds no crank rewards.
+      const totalRent = (await rentOf(dcaSize)) + (await rentOf(165));
+
+      const { autoTopOff, hntTask } = await gapOf(
+        1,
+        {},
+        1_000_000_000n,
+        totalRent + r0 - 1
+      );
+      const task = await tuktukProgram.account.taskV0.fetch(hntTask);
+      await warpTo(ctx, BigInt(task.trigger.timestamp![0].toString()) + 1n);
+      await crank(hntTask);
+
+      expect((await dcaAt(autoTopOff, 0)).initialNumOrders).to.equal(1);
+      const [swapPayer] = customSignerKey(taskQueue, [
+        Buffer.from("dca_swap_payer"),
+      ]);
+      const left = await lamportsOf(swapPayer);
+      expect(
+        left === 0 || left >= r0,
+        `the swap payer holds ${left}, below its rent exemption of ${r0}`
+      ).to.equal(true);
+    });
+
+    it("buys the orders the SOL pays crank rewards for rather than skipping", async () => {
+      const setMinCrankReward = (lamports: number) =>
+        tuktukProgram.methods
+          .updateTaskQueueV0({
+            minCrankReward: new anchor.BN(lamports),
+            capacity: null,
+            lookupTables: null,
+            updateAuthority: null,
+            staleTaskAge: null,
+          })
+          .accountsPartial({ payer: me, updateAuthority: me, taskQueue })
+          .rpc();
+
+      // A reward far above the DCA's rents, so the count does not hang on their exact size.
+      // The run pays two rewards for its own tasks out of 5.5, which leaves 3.5 for the DCA:
+      // its rents and the rewards of three orders after the first.
+      const reward = 100_000_000;
+      await setMinCrankReward(reward);
+      try {
+        // The balance buys all ten orders, so only the SOL can cap the count.
+        const { autoTopOff, hntTask } = await gapOf(
+          10,
+          {},
+          BigInt(swapAmount.muln(10).toString()),
+          0
+        );
+        const rentExempt =
+          await provider.connection.getMinimumBalanceForRentExemption(
+            (await readAccount(ctx, autoTopOff))!.length
+          );
+        const before = await ctx.banksClient.getAccount(autoTopOff);
+        ctx.setAccount(autoTopOff, {
+          lamports: rentExempt + 5.5 * reward,
+          data: before!.data,
+          owner: new PublicKey(before!.owner),
+          executable: before!.executable,
+        });
+
+        const task = await tuktukProgram.account.taskV0.fetch(hntTask);
+        await warpTo(ctx, BigInt(task.trigger.timestamp![0].toString()) + 1n);
+        await crank(hntTask);
+
+        expect((await dcaAt(autoTopOff, 0)).initialNumOrders).to.equal(
+          4,
+          "the DCA should carry the orders the SOL pays crank rewards for"
+        );
+      } finally {
+        await setMinCrankReward(1);
+      }
+    });
+
+    it("raises an interval below the DCA minimum to it", async () => {
+      // An interval of 0 written straight to the account, as no instruction would store it.
+      const { autoTopOff, hntTask } = await gapOf(2, {
+        dcaIntervalSeconds: new anchor.BN(0),
+      });
+      const task = await tuktukProgram.account.taskV0.fetch(hntTask);
+      await warpTo(ctx, BigInt(task.trigger.timestamp![0].toString()) + 1n);
+      await crank(hntTask);
+
+      const dca = (await dcaAt(autoTopOff, 0)) as unknown as {
+        intervalSeconds: anchor.BN;
+      };
+      // MIN_INTERVAL_SECONDS of a TESTING build.
+      expect(dca.intervalSeconds.toNumber()).to.equal(1);
     });
   });
 
@@ -1324,7 +1767,8 @@ describe("dc-auto-topoff under bankrun", () => {
         .rpc();
     }
 
-    it("refuses an interval of zero, which would come due never", async () => {
+    it("refuses an interval below the tuktuk-dca minimum", async () => {
+      // The minimum of a TESTING build is one second.
       const { autoTopOff } = await autoTopOffWith(50_000_000, 1_000_000_000, 0n);
       await expectError(
         "InvalidDcaInterval",
@@ -1434,11 +1878,11 @@ describe("dc-auto-topoff under bankrun", () => {
 
   describe("closing the top off", () => {
     /**
-     * A top off close_auto_top_off_v0 accepts, with both legs queued by `payer`, or by `me`
+     * A top off close_auto_top_off_v1 accepts, with both legs queued by `payer`, or by `me`
      * without one. The close parses the dao and its HNT mint and closes the HNT and DC accounts,
      * so each is a real account.
      */
-    async function closableAutoTopOff(payer?: Keypair) {
+    async function closableAutoTopOff(payer?: Keypair, dcBalance = 0n) {
       const [autoTopOff] = autoTopOffKey(DELEGATED_DATA_CREDITS, me);
       const { autoTopOff: created } = await autoTopOffWith(
         50_000_000,
@@ -1454,7 +1898,7 @@ describe("dc-auto-topoff under bankrun", () => {
           hntAccount: await ataWith(MAINNET_HNT_MINT, autoTopOff, 0n),
           escrowAccount: ESCROW_ACCOUNT,
           circuitBreaker: CIRCUIT_BREAKER,
-          dcAccount: await ataWith(await createMint(0), autoTopOff, 0n),
+          dcAccount: await ataWith(await createMint(0), autoTopOff, dcBalance),
         }
       );
       expect(created.toBase58()).to.equal(autoTopOff.toBase58());
@@ -1482,19 +1926,52 @@ describe("dc-auto-topoff under bankrun", () => {
         (await readAccount(ctx, task))!.length
       )) + 1;
 
-    const closeTopOff = (
+    const closeTopOff = async (
       autoTopOff: PublicKey,
       remainingAccounts: AccountMeta[] = []
     ) =>
       program.methods
-        .closeAutoTopOffV0()
+        .closeAutoTopOffV1()
         .accounts({
           autoTopOff,
           rentRefund: me,
           hntMint: MAINNET_HNT_MINT,
+          dca: (await program.account.autoTopOffV0.fetch(autoTopOff)).dca,
         })
         .remainingAccounts(remainingAccounts)
         .rpc();
+
+    describe("with the deprecated close_auto_top_off_v0", () => {
+      const closeTopOffV0 = (autoTopOff: PublicKey) =>
+        program.methods
+          .closeAutoTopOffV0()
+          .accounts({
+            autoTopOff,
+            rentRefund: me,
+            hntMint: MAINNET_HNT_MINT,
+          })
+          .rpc();
+
+      it("closes a top off whose DC account is empty", async () => {
+        const autoTopOff = await closableAutoTopOff();
+        const { nextTask, nextHntTask, dcAccount } =
+          await program.account.autoTopOffV0.fetch(autoTopOff);
+
+        await closeTopOffV0(autoTopOff);
+
+        expect(await readAccount(ctx, nextTask)).to.equal(null);
+        expect(await readAccount(ctx, nextHntTask)).to.equal(null);
+        expect(await readAccount(ctx, dcAccount)).to.equal(null);
+        expect(await readAccount(ctx, autoTopOff)).to.equal(null);
+      });
+
+      it("fails with DcBalanceRequiresV1 when the DC account holds a balance", async () => {
+        const autoTopOff = await closableAutoTopOff(undefined, 1n);
+
+        await expectError("DcBalanceRequiresV1", closeTopOffV0(autoTopOff));
+        expect(await readAccount(ctx, autoTopOff)).to.not.equal(null);
+      });
+    });
 
     it("refunds tasks the authority queued with no remaining account", async () => {
       const autoTopOff = await closableAutoTopOff();
@@ -1624,6 +2101,67 @@ describe("dc-auto-topoff under bankrun", () => {
         });
       });
     }
+
+    it("burns the DC a legacy auto topoff holds when it closes", async () => {
+      const delegatedDataCredits = Keypair.generate().publicKey;
+      const [autoTopOff] = autoTopOffKey(
+        delegatedDataCredits,
+        LEGACY_AUTHORITY
+      );
+      // A legacy top off is not an AutoTopOffV0, and its close never parses it.
+      ctx.setAccount(autoTopOff, {
+        lamports: 10_000_000,
+        data: Buffer.alloc(200),
+        owner: DC_AUTO_TOP,
+        executable: false,
+      });
+      ctx.setAccount(LEGACY_AUTHORITY, {
+        lamports: 1_000_000_000,
+        data: Buffer.alloc(0),
+        owner: SystemProgram.programId,
+        executable: false,
+      });
+      await ataWith(MAINNET_HNT_MINT, autoTopOff, 0n);
+      await ataWith(MAINNET_HNT_MINT, LEGACY_AUTHORITY, 0n);
+      // DC is minted against burned HNT and held frozen. Written rather than minted, so the
+      // balance is this test's own number.
+      const dcAccount = await ataWith(DC_MINT, autoTopOff, 0n);
+      const held = Buffer.alloc(AccountLayout.span);
+      AccountLayout.encode(
+        {
+          ...AccountLayout.decode((await readAccount(ctx, dcAccount))!),
+          amount: 500n,
+          state: AccountState.Frozen,
+        },
+        held
+      );
+      await overwriteAccountData(ctx, dcAccount, held);
+      const { supply } = MintLayout.decode((await readAccount(ctx, DC_MINT))!);
+
+      // The authority is a fixed address with no keypair here. bankrun does not verify
+      // signatures, so the transaction goes in unsigned.
+      const { result, meta } = await ctx.banksClient.tryProcessTransaction(
+        new VersionedTransaction(
+          new TransactionMessage({
+            payerKey: LEGACY_AUTHORITY,
+            recentBlockhash: (await ctx.banksClient.getLatestBlockhash())![0],
+            instructions: [
+              await program.methods
+                .closeLegacyAutoTopOffV1()
+                .accounts({ delegatedDataCredits, dcAccount, dcMint: DC_MINT })
+                .instruction(),
+            ],
+          }).compileToV0Message()
+        )
+      );
+
+      expect(result, meta?.logMessages.join("\n")).to.equal(null);
+      expect(await readAccount(ctx, dcAccount)).to.equal(null);
+      expect(await readAccount(ctx, autoTopOff)).to.equal(null);
+      expect(MintLayout.decode((await readAccount(ctx, DC_MINT))!).supply).to.equal(
+        supply - 500n
+      );
+    });
   });
 
   it("runs the DC leg on its own schedule, not on the address alone", async () => {

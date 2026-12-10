@@ -1,5 +1,44 @@
 # Change Log
 
+## 0.22.0
+
+### Minor Changes
+
+- 5383b18: Breaking: welcome pack and reward contract invites and claims now take a required ephemeralPubkey. The invite is good only for a claim that this claim key signs. Clients must make the key, send its public key with the invite and with the claim, and sign the claim transaction with it.
+- 5ab3a65: swap.getInstructions now answers an expired quote with the typed error QUOTE_EXPIRED (status 400) instead of BAD_REQUEST. The message is unchanged and still starts with "Quote expired:". Clients that match on the BAD_REQUEST code must match QUOTE_EXPIRED; clients that match on the message prefix need no change.
+
+### Patch Changes
+
+- 866429f: Reward contract create now returns up to two transactions so contracts with several recipients fit, and a retry after the first one lands returns only the second.
+
+  Create rejects a schedule over 64 characters, a welcome pack with more than 5 recipients, and returns TRANSACTION_TOO_LARGE when a transaction does not fit.
+
+## 0.21.0
+
+### Minor Changes
+
+- [#1399](https://github.com/helium/helium-program-library/pull/1399) [`a64fa1a`](https://github.com/helium/helium-program-library/commit/a64fa1ae46c6342ffb30450e5edd2ef307819f39) Thanks [@bryzettler](https://github.com/bryzettler)! - Mark the ignored getInstructions inputs (dynamicComputeUnitLimit, useSharedAccounts, prioritizationFeeLamports) as deprecated in the schema and the OpenAPI spec, and log the user agent of callers that still send them. dynamicComputeUnitLimit no longer defaults to true, so in the parsed `GetInstructionsInput` type it is now `boolean | undefined`; nothing reads it.
+
+- [#1399](https://github.com/helium/helium-program-library/pull/1399) [`e5046e7`](https://github.com/helium/helium-program-library/commit/e5046e734b96dffe6a5978f24b480e99eef87650) Thanks [@bryzettler](https://github.com/bryzettler)! - Bound Jupiter `/build` routes (maxAccounts 40, maxBytes 1080) so swaps fit one transaction with 100 bytes left for wallet guard instructions. A swap over 1132 bytes is built once more with maxBytes lowered by the exact overshoot, counted from the message even past the packet limit. If that is still too large, or Jupiter finds no route inside the lower bound, getInstructions refuses it with the new TRANSACTION_TOO_LARGE error (422) instead of returning an unsendable transaction. Other retry failures keep their own error. Governance batches share the same 100-byte wallet guard reserve.
+
+## 0.20.0
+
+### Minor Changes
+
+- [#1394](https://github.com/helium/helium-program-library/pull/1394) [`1b3a199`](https://github.com/helium/helium-program-library/commit/1b3a199717f565b1bba4349d7fa7cb8833fc054b) Thanks [@madninja](https://github.com/madninja)! - `swap.getInstructions` builds the swap through Jupiter's Swap V2 `GET /swap/v2/build` instead of `POST /swap/v1/swap-instructions`. `/build` quotes the route again for the quote's input mint, output mint, `inAmount` and `slippageBps`, so the transaction metadata and action metadata carry the output amount `/build` returned. When a `/build` answer's `otherAmountThreshold` (the minimum output enforced on chain) is below the quote's but its `outAmount` still clears it, `/build` is asked once more with the slippage that keeps the quote's minimum, rounded down to whole basis points with a floor of 1 bp, so a re-quote that clears the quote's minimum by less than 1 bp is refused; a swap whose minimum still falls short is refused with `BAD_REQUEST` and a message to refresh the quote. An answer that fails validation is refused with `JUPITER_ERROR`, as are one whose mints or `inAmount` differ from the quote, and one with non-empty `otherInstructions`. The lookup tables `/build` names are read from chain by key. `getInstructions` takes an optional `excludeDexes`, forwarded to `/build` when set, and refuses a built route through one of its labels with `JUPITER_ERROR`. Every `/build` request also excludes `JupiterRfqV2` (Jupiter RFQ v2, whose fills need a market maker's co-signature), merged with the caller's labels without duplicates, and a built route through it is refused with `JUPITER_ERROR`. The balance check counts rent for each associated token account the `/build` setup instructions create with the taker as payer and that does not exist yet (the output account, also when `destinationTokenAccount` is set, intermediate accounts of a multi-hop route, and the wrapped SOL account of a SOL input), sized by its token program: 165 bytes for SPL Token, and for Token-2022 the account extensions the mint requires plus ImmutableOwner. An address that holds lamports but no data counts as not existing, and its lamports count toward its rent. `getInstructions` refuses a quote whose `swapMode` is not `ExactIn`, or whose `otherAmountThreshold` is not a base-10 amount, with `BAD_REQUEST`. `useSharedAccounts`, `dynamicComputeUnitLimit` and `prioritizationFeeLamports` are accepted and ignored: `/build` takes no shared-accounts option, and the server sets the compute unit limit and price itself. `swap.getQuote` quotes through `/build` too, for a placeholder taker, instead of Metis `GET /swap/v1/quote`, refuses an answer whose mints or `inAmount` differ from the request with `JUPITER_ERROR`, and returns only the quote fields: `inputMint`, `inAmount`, `outputMint`, `outAmount`, `otherAmountThreshold`, `swapMode`, `slippageBps`, `priceImpactPct` and `routePlan`. It also refuses a 200 answer that carries `error`, an amount that is not base-10 digits, and a quoted route through an excluded label, with `JUPITER_ERROR`. It no longer sends `excludeRouters=jupiterz`; it excludes `JupiterRfqV2` on top of the caller's `excludeDexes` instead. It refuses an `ExactOut` quote with `BAD_REQUEST`, because `/build` swaps an exact input only. A `/build` answer of `{"error":"No routes found"}` with HTTP 400 comes back as `BAD_REQUEST` from both procedures, not `JUPITER_ERROR`. `swap.getQuote` returns the `excludeDexes` it applied, and `swap.getInstructions` applies them again from the quote.
+
+## 0.19.0
+
+### Minor Changes
+
+- [#1391](https://github.com/helium/helium-program-library/pull/1391) [`7c0e8ff`](https://github.com/helium/helium-program-library/commit/7c0e8ffa6d4e93d1957fd9daf801e16f1558b138) Thanks [@madninja](https://github.com/madninja)! - `getInstructions` takes an optional `useSharedAccounts`, and `getQuote` takes an optional `excludeDexes` (comma-separated Jupiter DEX labels). Each is forwarded to Jupiter only when set, so a caller that omits them sends the requests it sent before. `useSharedAccounts` is forwarded to Jupiter's swap-instructions request as the same-named field. `excludeDexes` is forwarded to Jupiter's quote request as the same-named query parameter, which leaves the named DEXes out of the quoted route, and is part of the quote cache key.
+
+## 0.18.1
+
+### Patch Changes
+
+- [#1390](https://github.com/helium/helium-program-library/pull/1390) [`2fa5b26`](https://github.com/helium/helium-program-library/commit/2fa5b260bcffb17f10e26df67ddfc809519253b9) Thanks [@bryzettler](https://github.com/bryzettler)! - `closePosition` returns BAD_REQUEST for a Constant lockup position. The position must flip to Cliff and decay before it can close.
+
 ## 0.18.0
 
 ### Minor Changes

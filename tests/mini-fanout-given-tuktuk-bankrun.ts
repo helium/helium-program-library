@@ -2,16 +2,15 @@ import * as anchor from "@anchor-lang/core";
 import { Program } from "@anchor-lang/core";
 import { Tuktuk } from "@helium/tuktuk-idls/lib/types/tuktuk";
 import {
-  compileTransaction,
   init as initTuktuk,
   nextAvailableTaskIds,
   runTask,
   taskKey,
+  taskQueueAuthorityKey,
   taskQueueKey,
   taskQueueNameMappingKey,
   tuktukConfigKey,
 } from "@helium/tuktuk-sdk";
-import { createMemoInstruction } from "@solana/spl-memo";
 import {
   createAssociatedTokenAccountIdempotentInstruction,
   createInitializeMint2Instruction,
@@ -29,6 +28,7 @@ import {
 } from "@solana/web3.js";
 import { BankrunProvider } from "anchor-bankrun";
 import { expect } from "chai";
+import { createHash } from "crypto";
 import { copyFileSync } from "fs";
 import { join } from "path";
 import { ProgramTestContext } from "solana-bankrun";
@@ -53,6 +53,12 @@ const TUKTUK_IDL = new PublicKey(
 // the binary the other suites load stays as it is.
 const TUKTUK_UNDER_TEST = "tuktuk_under_test";
 const HOURLY = "0 0 * * * *";
+// shared_utils::ORACLE_SIGNER, without the `devnet` feature.
+const ORACLE_SIGNER = new PublicKey(
+  "orc1TYY5L4B4ZWDEMayTqu99ikPM9bQo9fqzoaCPP5Q",
+);
+// shared_utils::ORACLE_URL of the same build.
+const ORACLE_URL = "https://hnt-rewards.oracle.helium.io";
 
 /** Print the program logs of a failed transaction, which mocha leaves out, then rethrow the error. */
 const withLogs = async <T>(run: Promise<T>): Promise<T> => {
@@ -76,14 +82,18 @@ describe("mini-fanout against a given tuktuk binary", () => {
 
   const queueAuthority = queueAuthorityKey()[0];
 
-  // A pre task is stored on the fanout, so it carries its own accounts.
-  const memoPreTask = (() => {
-    const { transaction, remainingAccounts } = compileTransaction(
-      [createMemoInstruction("HELLO!", [])],
-      [],
-    );
-    return { ...transaction, accounts: remainingAccounts.map((a) => a.pubkey) };
-  })();
+  // The asset a fanout is for. Its id is the seed of the fanout.
+  const assetOf = (seed: string) =>
+    new PublicKey(createHash("sha256").update(seed).digest());
+
+  // The one shape a pre task may take: a remote transaction that the oracle signs, fetched from
+  // the oracle route of the fanout's asset.
+  const remotePreTask = (seed: string) => ({
+    remoteV0: {
+      url: `${ORACLE_URL}/v1/tuktuk/asset/${assetOf(seed).toBase58()}`,
+      signer: ORACLE_SIGNER,
+    },
+  });
 
   const send = (instructions: anchor.web3.TransactionInstruction[]) =>
     provider.sendAndConfirm(new Transaction().add(...instructions));
@@ -158,10 +168,15 @@ describe("mini-fanout against a given tuktuk binary", () => {
       .addQueueAuthorityV0()
       .accounts({ payer: me, queueAuthority, taskQueue })
       .rpc();
+    // `me` dequeues a pre task in place of a run of it.
+    await tuktukProgram.methods
+      .addQueueAuthorityV0()
+      .accounts({ payer: me, queueAuthority: me, taskQueue })
+      .rpc();
   });
 
   /**
-   * A fanout with a compiled pre task, and with its distribution and its pre task queued. `payer`
+   * A fanout with a remote pre task, and with its distribution and its pre task queued. `payer`
    * pays for the queued tasks, and so is their rent refund.
    */
   async function scheduledFanout(seed: string, payer?: Keypair) {
@@ -169,7 +184,7 @@ describe("mini-fanout against a given tuktuk binary", () => {
       pubkeys: { miniFanout },
     } = await program.methods
       .initializeMiniFanoutV0({
-        seed: Buffer.from(seed, "utf-8"),
+        seed: assetOf(seed).toBuffer(),
         shares: [
           {
             wallet: Keypair.generate().publicKey,
@@ -177,7 +192,7 @@ describe("mini-fanout against a given tuktuk binary", () => {
           },
         ],
         schedule: HOURLY,
-        preTask: { compiledV0: [memoPreTask as any] } as any,
+        preTask: remotePreTask(seed) as any,
       })
       .accounts({ payer: me, owner: me, taskQueue, rentRefund: me, mint })
       .rpcAndKeys();
@@ -226,13 +241,27 @@ describe("mini-fanout against a given tuktuk binary", () => {
       ...(await runTask({ program: tuktukProgram, task, crankTurner: me })),
     ]);
 
-  /** Run the pre task and the distribution, which returns the next of each. */
+  /**
+   * Run the distribution, which returns the next distribution and the next pre task. A run of the
+   * remote pre task fetches its transaction from the oracle, so a dequeue takes its place.
+   */
   async function distributeOnce(miniFanout: PublicKey) {
     const { nextTask, nextPreTask } =
       await program.account.miniFanoutV0.fetch(miniFanout);
     const { trigger } = await tuktukProgram.account.taskV0.fetch(nextTask);
     await warpTo(ctx, BigInt(trigger.timestamp![0].toString()));
-    await crank(nextPreTask);
+    const { rentRefund } =
+      await tuktukProgram.account.taskV0.fetch(nextPreTask);
+    await tuktukProgram.methods
+      .dequeueTaskV0()
+      .accounts({
+        queueAuthority: me,
+        rentRefund,
+        taskQueueAuthority: taskQueueAuthorityKey(taskQueue, me)[0],
+        taskQueue,
+        task: nextPreTask,
+      })
+      .rpc();
     await crank(nextTask);
     const after = await program.account.miniFanoutV0.fetch(miniFanout);
     expect(after.nextTask.toBase58()).to.not.equal(nextTask.toBase58());
@@ -357,11 +386,11 @@ describe("mini-fanout against a given tuktuk binary", () => {
       ]);
       const miniFanout = await scheduledFanout(seed, payer);
       await distributeOnce(miniFanout);
-      // The returned next task refunds to the payer, which the instruction does not take. The
-      // returned pre task refunds to the task queue.
+      // tuktuk 0.2.13 and later refund every returned task to the task queue. The payer gets its
+      // rent back earlier, when the running task closes in the same run.
       expect(
         (await rentRefundsOf(miniFanout)).map((a) => a.pubkey.toBase58()),
-      ).to.deep.equal([payer.publicKey.toBase58(), taskQueue.toBase58()]);
+      ).to.deep.equal([taskQueue.toBase58(), taskQueue.toBase58()]);
       return miniFanout;
     }
 

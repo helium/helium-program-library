@@ -73,6 +73,12 @@ pub mod dc_auto_top {
     instructions::close_auto_top_off_v0::handler(ctx)
   }
 
+  pub fn close_auto_top_off_v1<'info>(
+    ctx: Context<'_, '_, '_, 'info, CloseAutoTopOffV1<'info>>,
+  ) -> Result<()> {
+    instructions::close_auto_top_off_v1::handler(ctx)
+  }
+
   pub fn initialize_auto_top_off_v0(
     ctx: Context<InitializeAutoTopOffV0>,
     args: InitializeAutoTopOffArgsV0,
@@ -84,7 +90,11 @@ pub mod dc_auto_top {
     instructions::close_dca_v0::handler(ctx)
   }
 
-  pub fn close_legacy_auto_top_off(ctx: Context<CloseLegacyAutoTopOff>) -> Result<()> {
-    instructions::close_legacy_auto_top_off::handler(ctx)
+  pub fn close_legacy_auto_top_off(_ctx: Context<Deprecated>) -> Result<()> {
+    err!(errors::ErrorCode::Deprecated)
+  }
+
+  pub fn close_legacy_auto_top_off_v1(ctx: Context<CloseLegacyAutoTopOffV1>) -> Result<()> {
+    instructions::close_legacy_auto_top_off_v1::handler(ctx)
   }
 }

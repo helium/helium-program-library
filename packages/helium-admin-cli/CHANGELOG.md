@@ -1,5 +1,50 @@
 # Change Log
 
+## 0.14.0
+
+### Minor Changes
+
+- 5383b18: Add scripts that set the registrar proposal namespace (proposed through Squads v3 or v4), detect the vote marker namespace, detect veHNT drift and repair a stuck sub-DAO, and extend the welcome pack claim lookup table. Update the hpl-crons, tuktuk-dca and dc-auto-top scripts for the new program interfaces.
+
+### Patch Changes
+
+- 982493b: Breaking: callers move to the new V1 instructions: hpl-crons requeue_entity_claim_cron_v1, queue_relinquish_expired_vote_marker_v1, queue_relinquish_expired_proxy_vote_marker_v1 and return_pyth_task_v1; dc-auto-top close_auto_top_off_v1 and close_legacy_auto_top_off_v1; tuktuk-dca check_repay_v1. The V0 instructions, and welcome-pack claim_welcome_pack_v0, stay in the IDL and fail with the new Deprecated error. close_auto_top_off_v1 also takes the top off's dca account, and fails with DcaStillOpen until close_dca_v0 closes it. start_delegation_claim_bot_v1 now accepts only the position owner; admin tools that restart a bot move to start_delegation_claim_bot_v2, which also takes the epoch tracker. Ship these packages only after the program upgrades.
+- Updated dependencies [5383b18]
+- Updated dependencies [5383b18]
+- Updated dependencies [5848f74]
+- Updated dependencies [982493b]
+- Updated dependencies [5383b18]
+  - @helium/distributor-oracle@0.15.0
+  - @helium/hpl-crons-sdk@0.16.0
+  - @helium/idls@0.13.0
+  - @helium/helium-sub-daos-sdk@0.13.3
+  - @helium/voter-stake-registry-sdk@0.13.3
+  - @helium/mini-fanout-sdk@0.13.0
+  - @helium/tuktuk-dca-sdk@0.13.0
+  - @helium/dc-auto-top-sdk@0.13.0
+  - @helium/spl-utils@0.16.1
+  - @helium/circuit-breaker-sdk@0.12.3
+  - @helium/data-credits-sdk@0.13.3
+  - @helium/fanout-sdk@0.12.3
+  - @helium/helium-entity-manager-sdk@0.12.3
+  - @helium/hexboosting-sdk@0.12.3
+  - @helium/lazy-distributor-sdk@0.13.3
+  - @helium/lazy-transactions-sdk@0.12.3
+  - @helium/mobile-entity-manager-sdk@0.12.3
+  - @helium/no-emit-sdk@0.12.3
+  - @helium/price-oracle-sdk@0.12.3
+  - @helium/rewards-oracle-sdk@0.12.3
+  - @helium/treasury-management-sdk@0.12.3
+
+## 0.13.5
+
+### Patch Changes
+
+- [#1386](https://github.com/helium/helium-program-library/pull/1386) [`8a68610`](https://github.com/helium/helium-program-library/commit/8a686103458e6785006ac925863849ccade8d7ef) Thanks [@bryzettler](https://github.com/bryzettler)! - Remove the temporary `backfill-entity-claim-wallets` script.
+
+- Updated dependencies [[`8a68610`](https://github.com/helium/helium-program-library/commit/8a686103458e6785006ac925863849ccade8d7ef)]:
+  - @helium/idls@0.12.4
+
 ## 0.13.4
 
 ### Patch Changes

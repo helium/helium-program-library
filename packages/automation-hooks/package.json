@@ -5,7 +5,7 @@
     "registry": "https://registry.npmjs.org/"
   },
   "license": "Apache-2.0",
-  "version": "0.14.3",
+  "version": "0.14.4",
   "description": "React hooks for helium automation",
   "repository": {
     "type": "git",
@@ -41,7 +41,7 @@
     "@helium/idls": "workspace:^",
     "@helium/lazy-distributor-sdk": "workspace:^",
     "@helium/spl-utils": "workspace:^",
-    "@helium/tuktuk-sdk": "^0.1.1",
+    "@helium/tuktuk-sdk": "^0.1.2",
     "@solana/wallet-adapter-base": "^0.9.22",
     "@solana/web3.js": "^1.91.1",
     "axios": "^1.9.0",

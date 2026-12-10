@@ -1,6 +1,7 @@
 import { z } from "zod";
 import {
   createTransactionResponse,
+  PublicKeySchema,
   RewardSplitInputSchema,
   ScheduleInputSchema,
   TokenAmountInputSchema,
@@ -42,6 +43,8 @@ export const WelcomePackClaimInputSchema = z.object({
   walletAddress: WalletAddressSchema,
   signature: z.string(),
   expirationTs: z.string(),
+  // The claim key the invite names. The claim transaction needs its signature.
+  ephemeralPubkey: PublicKeySchema,
 });
 
 export const WelcomePackInviteInputSchema = z.object({
@@ -50,6 +53,9 @@ export const WelcomePackInviteInputSchema = z.object({
   // An invite is approved by a signature over the pack and this expiry, and that signature is
   // good for whatever window it names. An invite is acted on in hours, so the window is days.
   expirationDays: z.number().int().positive().max(14).default(3),
+  // Public key of the claim key made for this invite. The invite is good only for a claim
+  // that this key signs. Its secret stays with the client.
+  ephemeralPubkey: PublicKeySchema,
 });
 
 export const WelcomePackSchema = z.object({

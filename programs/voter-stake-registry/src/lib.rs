@@ -7,6 +7,7 @@ pub mod error;
 pub mod governance;
 pub mod instructions;
 pub mod state;
+pub mod utils;
 
 // The program address.
 declare_id!("hvsrNC3NKbcryqDs2DocYHZ9yPKEVzdSjQG6RVtK1s8");
@@ -172,5 +173,23 @@ pub mod voter_stake_registry {
 
   pub fn transfer_position_v0(ctx: Context<TransferPositionV0>) -> Result<()> {
     instructions::transfer_position_v0::handler(ctx)
+  }
+
+  pub fn repair_num_active_votes_v0(
+    ctx: Context<RepairNumActiveVotesV0>,
+    args: RepairNumActiveVotesArgsV0,
+  ) -> Result<()> {
+    instructions::repair_num_active_votes_v0::handler(ctx, args)
+  }
+
+  pub fn update_registrar_namespace_v0(
+    ctx: Context<UpdateRegistrarNamespaceV0>,
+    args: UpdateRegistrarNamespaceArgsV0,
+  ) -> Result<()> {
+    instructions::update_registrar_namespace_v0::handler(ctx, args)
+  }
+
+  pub fn relinquish_foreign_vote_v0(ctx: Context<RelinquishForeignVoteV0>) -> Result<()> {
+    instructions::relinquish_foreign_vote_v0::handler(ctx)
   }
 }

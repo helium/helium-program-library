@@ -1,5 +1,6 @@
 import { PublicKey, VersionedTransaction } from "@solana/web3.js";
 import { FastifyInstance } from "fastify";
+import { MigrateSimulationError } from "./ledger";
 import { validateMigrateWallets } from "./validate";
 
 export const ATTESTATION =
@@ -13,16 +14,16 @@ export const registerLedgerMigrate = (
     feePayer: PublicKey;
     getMigrateTransactions: (
       from: PublicKey,
-      to: PublicKey,
+      to: PublicKey
     ) => Promise<VersionedTransaction[]>;
-  },
+  }
 ) => {
   // The guard below is only as good as the key it compares against, and that
   // key now arrives from the caller. An all-zero default would compare against
   // a key nobody holds and accept the request the guard exists to refuse.
   if (deps.feePayer.equals(PublicKey.default)) {
     throw new Error(
-      "registerLedgerMigrate: feePayer must be the service wallet",
+      "registerLedgerMigrate: feePayer must be the service wallet"
     );
   }
   server.post<{
@@ -38,8 +39,16 @@ export const registerLedgerMigrate = (
       return reply.code(400).send({ error: invalid });
     }
 
-    return (await deps.getMigrateTransactions(from, to)).map(
-      (tx) => Buffer.from(tx.serialize()).toJSON().data,
-    );
+    let transactions: VersionedTransaction[];
+    try {
+      transactions = await deps.getMigrateTransactions(from, to);
+    } catch (e) {
+      if (e instanceof MigrateSimulationError) {
+        return reply.code(400).send({ error: e.message });
+      }
+      throw e;
+    }
+
+    return transactions.map((tx) => Buffer.from(tx.serialize()).toJSON().data);
   });
 };

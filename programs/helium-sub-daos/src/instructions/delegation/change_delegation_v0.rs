@@ -15,9 +15,7 @@ use super::{
   },
   CloseDelegationAccounts, DelegationAccounts, DelegationBumps,
 };
-use crate::{current_epoch, error::ErrorCode, get_sub_dao_epoch_info_seed, state::*};
-
-const HNT_EPOCH: u64 = 20117;
+use crate::{error::ErrorCode, get_sub_dao_epoch_info_seed, state::*};
 
 #[derive(Accounts)]
 pub struct ChangeDelegationV0<'info> {
@@ -136,17 +134,18 @@ pub fn handler(ctx: Context<ChangeDelegationV0>) -> Result<()> {
   // Save the rewards state from the old delegated position
   let old_last_claimed_epoch = ctx.accounts.delegated_position.last_claimed_epoch;
   let old_claimed_epochs_bitmap = ctx.accounts.delegated_position.claimed_epochs_bitmap;
-  let old_start_ts = ctx.accounts.delegated_position.start_ts;
+  let old_hnt_amount = ctx.accounts.delegated_position.hnt_amount;
   let curr_ts = ctx.accounts.registrar.clock_unix_timestamp();
-  let curr_epoch = current_epoch(curr_ts);
-  let to_claim_to_epoch = if ctx.accounts.position.lockup.end_ts < curr_ts
-    && ctx.accounts.position.lockup.kind == LockupKind::Cliff
-  {
-    current_epoch(ctx.accounts.position.lockup.end_ts) - 1
-  } else {
-    curr_epoch - 1
-  };
-  ctx.accounts.delegated_position.last_claimed_epoch = to_claim_to_epoch;
+  require!(
+    old_last_claimed_epoch
+      >= close_delegation_v0::to_claim_to_epoch(
+        curr_ts,
+        ctx.accounts.position.lockup.end_ts,
+        ctx.accounts.position.lockup.kind == LockupKind::Cliff,
+        ctx.accounts.delegated_position.expiration_ts,
+      ),
+    ErrorCode::ClaimBeforeChangeDelegation
+  );
 
   // Close the old delegation
   close_delegation_v0::raw_handler(
@@ -159,7 +158,8 @@ pub fn handler(ctx: Context<ChangeDelegationV0>) -> Result<()> {
       closing_time_sub_dao_epoch_info: &mut ctx.accounts.old_closing_time_sub_dao_epoch_info,
       genesis_end_sub_dao_epoch_info: &mut ctx.accounts.old_genesis_end_sub_dao_epoch_info,
     },
-    ctx.bumps.sub_dao_epoch_info,
+    ctx.bumps.old_sub_dao_epoch_info,
+    true,
   )?;
 
   let delegated_position = &mut ctx.accounts.delegated_position;
@@ -185,10 +185,10 @@ pub fn handler(ctx: Context<ChangeDelegationV0>) -> Result<()> {
       genesis_end_sub_dao_epoch_info: ctx.bumps.genesis_end_sub_dao_epoch_info,
       delegated_position: delegated_position_bump,
     },
+    Some(old_hnt_amount),
   )?;
 
   // Restore the rewards state in the new delegated position
-  ctx.accounts.delegated_position.start_ts = old_start_ts;
   ctx.accounts.delegated_position.last_claimed_epoch = old_last_claimed_epoch;
   ctx.accounts.delegated_position.claimed_epochs_bitmap = old_claimed_epochs_bitmap;
 

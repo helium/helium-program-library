@@ -99,7 +99,8 @@ export const welcomePackSpace = ({
 /**
  * MiniFanoutV0::size (programs/mini-fanout initialize_mini_fanout_v0.rs) for
  * the RemoteV0 pre-task every caller here queues, seeded by the 32-byte asset
- * key. Mainnet fanouts read back at 568–778 bytes (1–5 shares).
+ * key, including next_distribution_at. Mainnet fanouts created before that
+ * field read back at 568–778 bytes (1–5 shares); new ones are 8 bytes larger.
  */
 export const miniFanoutSpace = ({
   numShares,
@@ -119,6 +120,7 @@ export const miniFanoutSpace = ({
   (4 + 32) + // seed
   1 + // pre_task Option tag
   (1 + 4 + preTaskUrlLen + 32) + // RemoteV0 { url, signer }
+  8 + // next_distribution_at
   60; // RESERVE
 
 /**

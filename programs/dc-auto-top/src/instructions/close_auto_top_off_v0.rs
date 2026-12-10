@@ -13,7 +13,10 @@ use tuktuk_program::{
   TaskQueueAuthorityV0,
 };
 
-use crate::{auto_top_off_seeds, queue_authority_seeds, rent_refund_account, state::*, task_names};
+use crate::{
+  auto_top_off_seeds, errors::ErrorCode, queue_authority_seeds, rent_refund_account, state::*,
+  task_names,
+};
 
 #[derive(Accounts)]
 pub struct CloseAutoTopOffV0<'info> {
@@ -91,7 +94,24 @@ pub struct CloseAutoTopOffV0<'info> {
 }
 
 pub fn handler<'info>(ctx: Context<'_, '_, '_, 'info, CloseAutoTopOffV0<'info>>) -> Result<()> {
+  // A balance makes the token close fail. V1 burns it first.
+  require!(
+    ctx.accounts.dc_account.amount == 0,
+    ErrorCode::DcBalanceRequiresV1
+  );
+  // V0 cannot read the DCA, and closing the auto top off strands an open DCA's input. V1
+  // checks that it is closed. V0 closes only a top off with no DCA recorded.
   let auto_top_off = ctx.accounts.auto_top_off.load()?;
+  require!(
+    auto_top_off.dca == Pubkey::default()
+      || auto_top_off.dca
+        == initial_dca(
+          &ctx.accounts.auto_top_off.key(),
+          &auto_top_off.dc_mint,
+          &auto_top_off.hnt_mint,
+        ),
+    ErrorCode::DcaRequiresV1
+  );
   let queue_authority_bump = auto_top_off.queue_authority_bump;
   let remaining_hnt_balance = ctx.accounts.hnt_account.amount;
   let delegated_data_credits = auto_top_off.delegated_data_credits;

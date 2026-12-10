@@ -117,6 +117,8 @@ impl MiniFanoutV0 {
         }
       }
     }
+    // next_distribution_at: i64
+    size += 8;
     size + RESERVE
   }
 }
@@ -170,10 +172,11 @@ pub fn handler(
       .collect(),
     next_pre_task: mini_fanout.key(),
     pre_task: args.pre_task,
+    next_distribution_at: 0,
   });
 
   if let Some(pre_task) = &mini_fanout.pre_task {
-    validate_pre_task(pre_task)?;
+    validate_pre_task(pre_task, &mini_fanout.seed)?;
   }
 
   Ok(())
@@ -213,6 +216,7 @@ mod tests {
       seed: args.seed.clone(),
       next_pre_task: Pubkey::new_unique(),
       pre_task: args.pre_task.clone(),
+      next_distribution_at: 0,
     }
   }
 

@@ -1,4 +1,8 @@
-use crate::task_rent::{queue_authority_can_pay, task_space};
+use crate::{
+  error::ErrorCode,
+  task_rent::{queue_authority_can_pay, task_space},
+  HELIUM_TASK_QUEUE,
+};
 use anchor_lang::{
   prelude::*,
   system_program::{transfer, Transfer},
@@ -41,7 +45,7 @@ pub struct QueueWalletClaimV0<'info> {
     bump,
   )]
   pub queue_authority: AccountInfo<'info>,
-  #[account(mut)]
+  #[account(mut, constraint = task_queue.key() == HELIUM_TASK_QUEUE @ ErrorCode::InvalidTaskQueue)]
   pub task_queue: Box<Account<'info, TaskQueueV0>>,
   #[account(
     seeds = [b"task_queue_authority", task_queue.key().as_ref(), queue_authority.key().as_ref()],

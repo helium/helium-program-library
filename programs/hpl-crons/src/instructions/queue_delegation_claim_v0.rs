@@ -16,7 +16,8 @@ use tuktuk_program::{
 use voter_stake_registry::state::PositionV0;
 
 use crate::{
-  current_epoch, hpl_crons::CIRCUIT_BREAKER_PROGRAM, DelegationClaimBotV0, EPOCH_LENGTH,
+  current_epoch, error::ErrorCode, hpl_crons::CIRCUIT_BREAKER_PROGRAM, DelegationClaimBotV0,
+  EPOCH_LENGTH, HELIUM_TASK_QUEUE,
 };
 
 pub const FIFTEEN_MINUTES: i64 = 60 * 15;
@@ -48,7 +49,7 @@ pub struct QueueDelegationClaimV0<'info> {
     bump,
   )]
   pub position_claim_payer: Signer<'info>,
-  #[account(mut)]
+  #[account(mut, constraint = task_queue.key() == HELIUM_TASK_QUEUE @ ErrorCode::InvalidTaskQueue)]
   pub task_queue: Box<Account<'info, TaskQueueV0>>,
   #[account(
     has_one = position,
@@ -103,9 +104,9 @@ pub fn handler(ctx: Context<QueueDelegationClaimV0>) -> Result<RunTaskReturnV0> 
     ctx.accounts.delegation_claim_bot.last_claimed_epoch + 1,
   );
   // If we're in the current epoch and there's a gap in claimed epochs, find the first unclaimed one
-  if curr_epoch == current_epoch(Clock::get()?.unix_timestamp) - 1
-    && curr_epoch > ctx.accounts.delegated_position.last_claimed_epoch + 1
-  {
+  let in_gap = curr_epoch == current_epoch(Clock::get()?.unix_timestamp) - 1
+    && curr_epoch > ctx.accounts.delegated_position.last_claimed_epoch + 1;
+  if in_gap {
     // Find the soonest unclaimed epoch by iterating through 128 bits of the claimed_epochs_bitmap
     let start_epoch = ctx.accounts.delegated_position.last_claimed_epoch + 1;
     for i in 0..128 {
@@ -224,24 +225,23 @@ pub fn handler(ctx: Context<QueueDelegationClaimV0>) -> Result<RunTaskReturnV0> 
     epoch_ts + FIFTEEN_MINUTES,
   ));
 
-  // Trigger the transaction that schedules the next claim 15m before the next epoch ends
+  // Trigger the transaction that schedules the next claim 15m before the next epoch ends.
+  // A gap run reschedules for 15m before the current epoch ends, or for after the next epoch
+  // boundary when that time has passed, so a gap epoch is retried up to twice per epoch.
   let before_epoch_trigger = TriggerV0::Timestamp(max(
     Clock::get()?.unix_timestamp,
-    epoch_ts + (EPOCH_LENGTH as i64) - FIFTEEN_MINUTES,
+    if in_gap {
+      let next_boundary = ((current_epoch(Clock::get()?.unix_timestamp) + 1) * EPOCH_LENGTH) as i64;
+      let end_minus = next_boundary - FIFTEEN_MINUTES;
+      if end_minus > Clock::get()?.unix_timestamp {
+        end_minus
+      } else {
+        next_boundary + FIFTEEN_MINUTES
+      }
+    } else {
+      epoch_ts + (EPOCH_LENGTH as i64) - FIFTEEN_MINUTES
+    },
   ));
-
-  // Pay for the tasks
-  let task_costs = 2 * ctx.accounts.task_queue.min_crank_reward;
-  transfer(
-    CpiContext::new(
-      ctx.accounts.system_program.to_account_info(),
-      Transfer {
-        from: ctx.accounts.payer.to_account_info(),
-        to: ctx.accounts.task_queue.to_account_info(),
-      },
-    ),
-    task_costs,
-  )?;
 
   // First task is the reschedule, second is the claim
   ctx.accounts.delegation_claim_bot.next_task = ctx.remaining_accounts[0].key();
@@ -254,7 +254,10 @@ pub fn handler(ctx: Context<QueueDelegationClaimV0>) -> Result<RunTaskReturnV0> 
     description: format!("queue delegation epoch {}", curr_epoch + 1),
   }];
 
-  if !ctx.accounts.delegated_position.is_claimed(curr_epoch)? {
+  if !ctx.accounts.delegated_position.is_claimed(curr_epoch)?
+    && (in_gap || ctx.accounts.delegation_claim_bot.queued_claim_epoch != curr_epoch)
+  {
+    ctx.accounts.delegation_claim_bot.queued_claim_epoch = curr_epoch;
     tasks.push(
       // At the end of each epoch, schedule the next epoch end and reschedule the cron
       TaskReturnV0 {
@@ -266,6 +269,19 @@ pub fn handler(ctx: Context<QueueDelegationClaimV0>) -> Result<RunTaskReturnV0> 
       },
     );
   }
+
+  // Pay the crank reward of each returned task
+  let task_costs = tasks.len() as u64 * ctx.accounts.task_queue.min_crank_reward;
+  transfer(
+    CpiContext::new(
+      ctx.accounts.system_program.to_account_info(),
+      Transfer {
+        from: ctx.accounts.payer.to_account_info(),
+        to: ctx.accounts.task_queue.to_account_info(),
+      },
+    ),
+    task_costs,
+  )?;
 
   let return_accounts = write_return_tasks(WriteReturnTasksArgs {
     program_id: crate::ID,

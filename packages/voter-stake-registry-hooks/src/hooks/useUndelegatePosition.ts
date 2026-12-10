@@ -2,6 +2,7 @@ import {
   PROGRAM_ID,
   delegatedPositionKey,
   init,
+  toClaimToEpoch,
 } from "@helium/helium-sub-daos-sdk";
 import {
   Status,
@@ -13,7 +14,9 @@ import { useAsyncCallback } from "react-async-hook";
 import { MAX_TRANSACTIONS_PER_SIGNATURE_BATCH } from "../constants";
 import { useHeliumVsrState } from "../contexts/heliumVsrContext";
 import { PositionWithMeta } from "../sdk/types";
+import { SkippedEpoch, throwForSkippedEpoch } from "../utils/claimWindow";
 import { formPositionClaims } from "../utils/formPositionClaims";
+import { fetchRegistrarUnixNow } from "../utils/registrarClock";
 import { fetchBackwardsCompatibleIdl } from "@helium/spl-utils";
 import { TASK_QUEUE, useDelegationClaimBot } from "@helium/automation-hooks";
 import { useMemo } from "react";
@@ -21,6 +24,10 @@ import { delegationClaimBotKey } from "@helium/hpl-crons-sdk";
 import { getAssociatedTokenAddressSync } from "@solana/spl-token";
 import { init as initHplCrons, taskRentRefund } from "@helium/hpl-crons-sdk";
 import { init as initTuktuk } from "@helium/tuktuk-sdk";
+import {
+  init as initVsr,
+  PROGRAM_ID as VSR_PROGRAM_ID,
+} from "@helium/voter-stake-registry-sdk";
 
 export const useUndelegatePosition = ({
   position,
@@ -67,14 +74,36 @@ export const useUndelegatePosition = ({
         const delegatedPosAcc =
           await hsdProgram.account.delegatedPositionV0.fetch(delegatedPosKey);
 
-        if (position.hasRewards) {
-          instructions.push(
-            ...(await formPositionClaims({
-              provider,
-              positions: [position],
-              hsdProgramId: programId,
-            }))
-          );
+        // close_delegation_v0 fails while an epoch it requires cannot be claimed.
+        const skippedEpochs: SkippedEpoch[] = [];
+        instructions.push(
+          ...(await formPositionClaims({
+            provider,
+            positions: [position],
+            hsdProgramId: programId,
+            onSkippedEpochs: (_position, skipped) => {
+              skippedEpochs.push(...skipped);
+            },
+          }))
+        );
+        // Read the clock after formPositionClaims reads it. The bound only
+        // rises as the clock moves forward, so the later read is the safe one.
+        const unixNow = await fetchRegistrarUnixNow({
+          rpcEndpoint: provider.connection.rpcEndpoint,
+          vsrProgram: await initVsr(provider as any, VSR_PROGRAM_ID),
+          registrar: position.registrar,
+        });
+        const bound = toClaimToEpoch(
+          unixNow,
+          position.lockup.endTs.toNumber(),
+          Object.keys(position.lockup.kind)[0] === "cliff",
+          delegatedPosAcc.expirationTs.toNumber()
+        );
+        const blockingSkips = skippedEpochs.filter(
+          ({ epoch }) => epoch <= bound
+        );
+        if (blockingSkips.length > 0) {
+          throwForSkippedEpoch(blockingSkips[0]);
         }
 
         instructions.push([

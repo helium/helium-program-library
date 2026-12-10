@@ -91,10 +91,11 @@ export async function run(args: any = process.argv) {
     dcMint
   );
   const closeLegacyIx = await dcAutoTopoffProgram.methods
-    .closeLegacyAutoTopOff()
+    .closeLegacyAutoTopOffV1()
     .accounts({
       delegatedDataCredits: delegatedDc,
       dcAccount: getAssociatedTokenAddressSync(dcMint, autoTopOff, true),
+      dcMint,
     })
     .instruction();
 

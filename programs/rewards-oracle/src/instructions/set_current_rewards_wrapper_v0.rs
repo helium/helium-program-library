@@ -7,6 +7,8 @@ use lazy_distributor::{
   SetCurrentRewardsArgsV0,
 };
 
+use crate::error::ErrorCode;
+
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Default)]
 pub struct SetCurrentRewardsWrapperArgsV0 {
   pub entity_key: Vec<u8>,
@@ -30,6 +32,7 @@ pub struct SetCurrentRewardsWrapperV0<'info> {
   #[account(
     constraint = key_to_asset.entity_key == args.entity_key,
     constraint = key_to_asset.asset == recipient.asset,
+    constraint = key_to_asset.dao == crate::HELIUM_DAO @ ErrorCode::InvalidDao,
   )]
   pub key_to_asset: Box<Account<'info, KeyToAssetV0>>,
 

@@ -19,19 +19,25 @@ export const requeueAutomation =
     async ({ input, errors }) => {
       const { walletAddress } = input;
 
-      const { provider, hplCronsProgram, cronJob, authority, wallet } =
-        await resolveEntityClaimCronJob({
-          walletAddress,
-          notFoundMessage: "Automation not found",
-          errors,
-        });
+      const {
+        provider,
+        hplCronsProgram,
+        cronJob,
+        cronJobAccount,
+        authority,
+        wallet,
+      } = await resolveEntityClaimCronJob({
+        walletAddress,
+        notFoundMessage: "Automation not found",
+        errors,
+      });
 
       const tuktukProgram = await initTuktuk(provider);
       const task = await nextFreeTaskKey(tuktukProgram);
 
       const instructions = [
         await hplCronsProgram.methods
-          .requeueEntityClaimCronV0()
+          .requeueEntityClaimCronV1()
           .accounts({
             taskQueue: TASK_QUEUE_ID,
             cronJob,
@@ -40,6 +46,7 @@ export const requeueAutomation =
               authority,
               ENTITY_CLAIM_CRON_NAME
             )[0],
+            nextScheduleTask: cronJobAccount.nextScheduleTask,
           })
           .instruction(),
       ];

@@ -75,7 +75,12 @@ pub fn handler(ctx: Context<ProxiedRelinquishVoteV0>, args: RelinquishVoteArgsV1
   marker.proxy_index = ctx.accounts.proxy_assignment.index;
   marker.proposal = ctx.accounts.proposal.key();
   marker.voter = ctx.accounts.voter.key();
-  ctx.accounts.position.num_active_votes -= 1;
+  ctx.accounts.position.num_active_votes = ctx
+    .accounts
+    .position
+    .num_active_votes
+    .checked_sub(1)
+    .ok_or(VsrError::NoVoteForThisChoice)?;
 
   require!(
     marker.choices.contains(&args.choice),

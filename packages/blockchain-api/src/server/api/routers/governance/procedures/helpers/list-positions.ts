@@ -23,7 +23,7 @@ export interface OwnedPosition {
  */
 export const fetchRegistrarsByKey = async (
   vsrProgram: VsrProgram,
-  positions: OwnedPosition[]
+  positions: Pick<OwnedPosition, "account">[]
 ): Promise<Map<string, Registrar | null>> => {
   const keys = [
     ...new Set(positions.map((p) => p.account.registrar.toBase58())),

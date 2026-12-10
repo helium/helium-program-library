@@ -1,6 +1,6 @@
 [package]
 name = "hpl-crons"
-version = "0.1.14"
+version = "0.1.16"
 # Trigger deployment - timestamp: 03-31-2025 #3
 description = "Created with Anchor"
 edition = "2021"
@@ -20,7 +20,7 @@ no-log-ix-name = []
 idl-build = ["anchor-lang/idl-build", "anchor-spl/idl-build"]
 
 [dependencies]
-anchor-lang = { workspace = true, features = ["init-if-needed"] }
+anchor-lang = { workspace = true, features = ["init-if-needed", "allow-missing-optionals"] }
 anchor-spl = { workspace = true }
 tuktuk-program = { workspace = true }
 spl-token = { version = "7.0.0", features = ["no-entrypoint"] }

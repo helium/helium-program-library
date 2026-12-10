@@ -9,8 +9,9 @@ use voter_stake_registry::{
 
 use super::CloseDelegationAccounts;
 use crate::{
-  caclulate_vhnt_info, current_epoch, delegated_position_view, get_sub_dao_epoch_info_seed, id,
-  state::*, update_subdao_vehnt, PrecisePosition, VehntInfo, TESTING,
+  caclulate_vhnt_info, current_epoch, delegated_position_view, genesis_boost_by_epoch,
+  get_sub_dao_epoch_info_seed, id, state::*, update_subdao_vehnt, PrecisePosition, VehntInfo,
+  TESTING,
 };
 
 pub fn get_genesis_end_epoch_bytes(
@@ -155,14 +156,24 @@ pub struct CloseDelegationV0<'info> {
   pub system_program: Program<'info, System>,
 }
 
-pub fn raw_handler(accounts: &mut CloseDelegationAccounts, sde_bump: u8) -> Result<()> {
+pub fn raw_handler(
+  accounts: &mut CloseDelegationAccounts,
+  sde_bump: u8,
+  is_change: bool,
+) -> Result<()> {
   // load the vehnt information
   let position = &delegated_position_view(accounts.position, accounts.delegated_position);
   let registrar = &accounts.registrar;
   let voting_mint_config = &registrar.voting_mints[position.voting_mint_config_idx as usize];
   let curr_ts = registrar.clock_unix_timestamp();
-  let vehnt_at_curr_ts = position.voting_power_precise(voting_mint_config, curr_ts)?;
+  let vehnt_at_curr_ts =
+    genesis_boost_by_epoch(position, curr_ts).voting_power_precise(voting_mint_config, curr_ts)?;
   let expiration_ts = accounts.delegated_position.expiration_ts;
+  let delegation_end_ts = if expiration_ts == 0 {
+    position.lockup.effective_end_ts()
+  } else {
+    min(position.lockup.effective_end_ts(), expiration_ts)
+  };
   let vehnt_info = caclulate_vhnt_info(
     accounts.delegated_position.start_ts,
     position,
@@ -249,9 +260,9 @@ pub fn raw_handler(accounts: &mut CloseDelegationAccounts, sde_bump: u8) -> Resu
     accounts.genesis_end_sub_dao_epoch_info.reload()?;
   }
 
-  // Only subtract from the stake if the position ends after the end of this epoch. Otherwise,
+  // Only subtract from the stake if the delegation ends after the end of this epoch. Otherwise,
   // the position was already purged due to the sub_dao_epoch_info closing info logic.
-  if delegated_position.expiration_ts >= accounts.sub_dao_epoch_info.end_ts() {
+  if delegation_end_ts >= accounts.sub_dao_epoch_info.end_ts() {
     msg!(
       "Current vehnt {}, removing {} from the subdao",
       sub_dao.vehnt_delegated,
@@ -269,8 +280,12 @@ pub fn raw_handler(accounts: &mut CloseDelegationAccounts, sde_bump: u8) -> Resu
       })
       .unwrap();
   }
-  // If the position was staked before this epoch, remove it.
-  if current_epoch(delegated_position.start_ts) < curr_epoch {
+  // If the position was staked before this epoch and the delegation did not end before this
+  // epoch, remove it. A change of delegation keeps the position in this epoch.
+  if !is_change
+    && current_epoch(delegated_position.start_ts) < curr_epoch
+    && current_epoch(delegation_end_ts) >= curr_epoch
+  {
     let vehnt_at_start = u64::try_from(
       position.voting_power(voting_mint_config, accounts.sub_dao_epoch_info.start_ts())?,
     )
@@ -280,6 +295,9 @@ pub fn raw_handler(accounts: &mut CloseDelegationAccounts, sde_bump: u8) -> Resu
       vehnt_at_start,
       accounts.sub_dao_epoch_info.vehnt_at_epoch_start
     );
+    if vehnt_at_start > accounts.sub_dao_epoch_info.vehnt_at_epoch_start {
+      msg!("Vehnt to remove is more than the vehnt of this epoch, setting it to 0");
+    }
     accounts.sub_dao_epoch_info.vehnt_at_epoch_start = accounts
       .sub_dao_epoch_info
       .vehnt_at_epoch_start
@@ -295,6 +313,8 @@ pub fn raw_handler(accounts: &mut CloseDelegationAccounts, sde_bump: u8) -> Resu
   // Unfortunately, these changes aren't persisted across the various clones of the account, only
   // on the main sub_dao_epoch_info. When the accounts are exited after this call, they will save
   // with non-zero fall rates and vehnt in closing positions, causing a double-count.
+  // They would also save the initialized flag as loaded, so the next update would take the
+  // veHNT snapshot of this epoch again after the closing positions were removed.
   // Example txs here:
   // https://explorer.solana.com/tx/2Mcj4y7K5rE5ioFLKGBynNyX6S56NkfhQscdB3tB9M7wBsWFxWFg6R7vLGRnohsCyLt1U2ba166GUwd9DhU9Af9H
   // https://explorer.solana.com/tx/T1TLfyfZyE6iJE9BhjMXkMVRtEUsS1jP3Q9AbNKvvtDpe5HxmVmqp9yT4H7HjdLKt6Q553Vrc7JcQCJeqpqZkK3
@@ -311,6 +331,7 @@ pub fn raw_handler(accounts: &mut CloseDelegationAccounts, sde_bump: u8) -> Resu
     accounts
       .closing_time_sub_dao_epoch_info
       .vehnt_at_epoch_start = accounts.sub_dao_epoch_info.vehnt_at_epoch_start;
+    accounts.closing_time_sub_dao_epoch_info.initialized = accounts.sub_dao_epoch_info.initialized;
   }
 
   if accounts.genesis_end_sub_dao_epoch_info.key() == accounts.sub_dao_epoch_info.key() {
@@ -325,6 +346,7 @@ pub fn raw_handler(accounts: &mut CloseDelegationAccounts, sde_bump: u8) -> Resu
       .dc_onboarding_fees_paid = accounts.sub_dao_epoch_info.dc_onboarding_fees_paid;
     accounts.genesis_end_sub_dao_epoch_info.vehnt_at_epoch_start =
       accounts.sub_dao_epoch_info.vehnt_at_epoch_start;
+    accounts.genesis_end_sub_dao_epoch_info.initialized = accounts.sub_dao_epoch_info.initialized;
   }
   Ok(())
 }
@@ -339,12 +361,14 @@ pub fn handler(ctx: Context<CloseDelegationV0>) -> Result<()> {
     closing_time_sub_dao_epoch_info: &mut ctx.accounts.closing_time_sub_dao_epoch_info,
     genesis_end_sub_dao_epoch_info: &mut ctx.accounts.genesis_end_sub_dao_epoch_info,
   };
-  raw_handler(&mut accounts, ctx.bumps.sub_dao_epoch_info)?;
+  raw_handler(&mut accounts, ctx.bumps.sub_dao_epoch_info, false)?;
   Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+  use voter_stake_registry::state::{Lockup, VotingMintConfigV0};
+
   use super::*;
   use crate::EPOCH_LENGTH;
 
@@ -415,5 +439,46 @@ mod tests {
       to_claim_to_epoch(curr_ts, lockup_end_ts, true, expiration_ts),
       50
     );
+  }
+
+  #[test]
+  fn stored_start_ts_and_hnt_amount_recompute_the_rates_the_delegate_step_added() {
+    let four_years = 4 * 365 * EPOCH_LENGTH;
+    let voting_mint_config = VotingMintConfigV0 {
+      max_extra_lockup_vote_weight_scaled_factor: 100 * 1_000_000_000,
+      lockup_saturation_secs: u64::try_from(four_years).unwrap(),
+      ..Default::default()
+    };
+    // The position holds more HNT than the delegation was sized with.
+    let position = PositionV0 {
+      amount_deposited_native: 11_000_000,
+      lockup: Lockup {
+        start_ts: 0,
+        end_ts: 1_000 + four_years,
+        kind: LockupKind::Cliff,
+      },
+      ..Default::default()
+    };
+    let delegated_position = DelegatedPositionV0 {
+      hnt_amount: 1_000_000,
+      start_ts: 1_000,
+      ..Default::default()
+    };
+
+    let vehnt_info = caclulate_vhnt_info(
+      delegated_position.start_ts,
+      &delegated_position_view(&position, &delegated_position),
+      &voting_mint_config,
+      NO_EXPIRATION,
+    )
+    .unwrap();
+
+    // 1_000_000 HNT at the full 100x multiplier, with 12 extra decimals.
+    assert_eq!(vehnt_info.vehnt_at_curr_ts, 100_000_000_000_000_000_000);
+    // It falls to zero over four years: 10^20 / 126_144_000 seconds.
+    assert_eq!(vehnt_info.post_genesis_end_fall_rate, 792_744_799_594);
+    assert_eq!(vehnt_info.end_fall_rate_correction, 792_744_799_594);
+    // 1_000 seconds are left at the start of the closing epoch: 10^20 * 1_000 / 126_144_000.
+    assert_eq!(vehnt_info.end_vehnt_correction, 792_744_799_594_114);
   }
 }

@@ -1,5 +1,21 @@
 # Change Log
 
+## 0.11.29
+
+### Patch Changes
+
+- ecccf0b: The proxy vote route keeps the crank reward in BN up to the transfer, and the task URL origin check now comes from hpl-crons-sdk.
+- Updated dependencies [5383b18]
+- Updated dependencies [5848f74]
+- Updated dependencies [982493b]
+- Updated dependencies [5383b18]
+  - @helium/hpl-crons-sdk@0.16.0
+  - @helium/idls@0.13.0
+  - @helium/helium-sub-daos-sdk@0.13.3
+  - @helium/voter-stake-registry-sdk@0.13.3
+  - @helium/spl-utils@0.16.1
+  - @helium/no-emit-sdk@0.12.3
+
 ## 0.11.28
 
 ### Patch Changes

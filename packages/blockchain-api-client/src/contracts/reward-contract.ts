@@ -15,7 +15,11 @@ import {
   ClaimInviteResponseSchema,
   EstimateCostToCreateRewardContractResponseSchema,
 } from "../schemas/reward-contract";
-import { HeliumPublicKeySchema, WalletAddressSchema } from "../schemas/common";
+import {
+  HeliumPublicKeySchema,
+  PublicKeySchema,
+  WalletAddressSchema,
+} from "../schemas/common";
 import { INSUFFICIENT_FUNDS } from "../errors/solana";
 import { oc } from "@orpc/contract";
 
@@ -86,6 +90,11 @@ export const rewardContract = oc
         UNAUTHORIZED,
         // Does this belong here to guard gifted currency check?
         INSUFFICIENT_FUNDS,
+        TRANSACTION_TOO_LARGE: {
+          message:
+            "A create transaction does not fit in one packet; use fewer recipients or a shorter schedule",
+          status: 422,
+        },
       })
       .output(CreateRewardContractTransactionResponseSchema),
     delete: oc
@@ -138,6 +147,9 @@ export const rewardContract = oc
             .max(14)
             .default(3)
             .describe("Number of days until the invite expires"),
+          ephemeralPubkey: PublicKeySchema.describe(
+            "Public key of the claim key made for this invite. The invite is good only for a claim that this key signs. Its secret stays with the client."
+          ),
         })
       )
       .errors({

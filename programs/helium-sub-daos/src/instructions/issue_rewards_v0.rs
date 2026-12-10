@@ -141,16 +141,21 @@ pub fn handler(ctx: Context<IssueRewardsV0>, args: IssueRewardsArgsV0) -> Result
   let total_utility_score = to_prec(Some(ctx.accounts.dao_epoch_info.total_utility_score))
     .ok_or_else(|| error!(ErrorCode::NoUtilityScore))?;
 
-  let percent_share_pre_smooth = utility_score
-    .checked_div(&total_utility_score)
-    .or_arith_error()?;
-
   // Convert previous percentage from u32 to PreciseNumber (divide by u32::MAX)
   let prev_percentage =
     PreciseNumber::new(ctx.accounts.prev_sub_dao_epoch_info.previous_percentage as u128)
       .or_arith_error()?
       .checked_div(&PreciseNumber::new(u32::MAX as u128).or_arith_error()?)
       .or_arith_error()?;
+
+  // An epoch with no utility score keeps the split of the previous epoch.
+  let percent_share_pre_smooth = if ctx.accounts.dao_epoch_info.total_utility_score == 0 {
+    prev_percentage.clone()
+  } else {
+    utility_score
+      .checked_div(&total_utility_score)
+      .or_arith_error()?
+  };
 
   let percent_share = prev_percentage
     .checked_mul(&PreciseNumber::new(SMOOTHING_FACTOR - 1).or_arith_error()?)

@@ -56,4 +56,7 @@ pub enum ErrorCode {
 
   #[msg("Arithmetic error")]
   ArithmeticError,
+
+  #[msg("DAO is not the Helium DAO")]
+  InvalidDao,
 }

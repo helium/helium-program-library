@@ -4,7 +4,6 @@ import { Keypair as HeliumKeypair } from "@helium/crypto";
 import { init as initHeliumSubDaos } from "@helium/helium-sub-daos-sdk";
 import { init as initMiniFanout } from "@helium/mini-fanout-sdk";
 import {
-  bulkSendTransactions,
   createMint,
   sendInstructions,
   sleep,
@@ -14,6 +13,7 @@ import { Tuktuk } from "@helium/tuktuk-idls/lib/types/tuktuk";
 import bs58 from "bs58";
 import {
   init as initTuktuk,
+  taskQueueAuthorityKey,
   taskQueueKey,
   taskQueueNameMappingKey,
   tuktukConfigKey,
@@ -25,6 +25,9 @@ import {
   LAMPORTS_PER_SOL,
   PublicKey,
   SystemProgram,
+  TransactionInstruction,
+  TransactionMessage,
+  VersionedTransaction,
 } from "@solana/web3.js";
 import { BN } from "bn.js";
 import chai from "chai";
@@ -69,14 +72,21 @@ import {
 } from "./utils/fixtures";
 import {
   getConcurrentMerkleTreeAccountSize,
+  MerkleTree,
   SPL_ACCOUNT_COMPRESSION_PROGRAM_ID,
 } from "@solana/spl-account-compression";
+import {
+  computeCompressedNFTHash,
+  getLeafAssetId,
+} from "@metaplex-foundation/mpl-bubblegum";
+import { getAssociatedTokenAddressSync } from "@solana/spl-token";
 import { loadKeypair } from "./utils/solana";
 import { ASSOCIATED_PROGRAM_ID } from "@anchor-lang/core/dist/cjs/utils/token";
 import {
   BUBBLEGUM_PROGRAM_ID,
   NOOP_PROGRAM_ID,
 } from "../packages/welcome-pack-sdk/src/functions/initializeWelcomePack";
+import { expectDeprecated } from "./utils/deprecated";
 
 chai.use(chaiAsPromised);
 const { expect } = chai;
@@ -288,6 +298,10 @@ describe("welcome-pack", () => {
     ).rpc({ skipPreflight: true });
   });
 
+  it("fails claim_welcome_pack_v0 with Deprecated", async () => {
+    await expectDeprecated(provider, welcomePackProgram.programId, "claim_welcome_pack_v0", 20);
+  });
+
   describe("with a welcome pack", () => {
     const rewardsSchedule = "* * * * * *";
     let welcomePack: PublicKey;
@@ -330,45 +344,45 @@ describe("welcome-pack", () => {
       console.log("Welcome pack initialized");
     });
 
-    const claimAs = async (claimer: Keypair) => {
+    // Builds a claim under `claimApprover` that carries a fresh approval from
+    // the pack's owner. The approval names `approved`: by default, this pack
+    // and the claim's own key.
+    const buildClaim = (
+      claimer: PublicKey,
+      claimApprover: PublicKey,
+      asset: { getAssetFn: any; getAssetProofFn: any },
+      approved: { welcomePack: PublicKey; claimApprover: PublicKey } = {
+        welcomePack,
+        claimApprover,
+      }
+    ) => {
       const claimApproval = {
+        ...approved,
         uniqueId: 0,
         expirationTimestamp: new BN(Math.floor(Date.now() / 1000) + 60),
       };
-      const claimSignature = claimApprovalSignature(
+      return claimWelcomePack({
+        program: welcomePackProgram,
+        tuktukProgram,
+        welcomePack,
+        claimApprover,
         claimApproval,
-        hotspotOwner
-      );
-      // TODO: Asset proof stuff
-      const mock = await createMockCompression({
-        collection,
-        dao,
-        merkle,
-        ecc,
-        hotspotOwner: welcomePack,
+        claimApprovalSignature: claimApprovalSignature(
+          claimApproval,
+          hotspotOwner
+        ),
+        claimer,
+        taskQueue,
+        ...asset,
       });
-      getAssetFn = mock.getAssetFn;
-      getAssetProofFn = mock.getAssetProofFn;
-      console.log("getting ixns");
-      const ixs = [
-        ComputeBudgetProgram.setComputeUnitLimit({ units: 1000000 }),
-        await (
-          await claimWelcomePack({
-            program: welcomePackProgram,
-            tuktukProgram,
-            welcomePack,
-            claimApproval,
-            claimApprovalSignature: claimSignature,
-            claimer: claimer.publicKey,
-            taskQueue,
-            getAssetFn,
-            getAssetProofFn,
-          })
-        ).instruction(),
-      ];
-      console.log("ixns got");
+    };
+
+    // The accounts of a claim fit a transaction only through a lookup table.
+    const sendClaim = async (
+      claimIx: TransactionInstruction,
+      signers: Keypair[]
+    ) => {
       const slot = await provider.connection.getSlot();
-      console.log("creating lut");
       const [lutIx, lut] = AddressLookupTableProgram.createLookupTable({
         authority: me,
         payer: me,
@@ -386,28 +400,62 @@ describe("welcome-pack", () => {
             ASSOCIATED_PROGRAM_ID,
             BUBBLEGUM_PROGRAM_ID,
             NOOP_PROGRAM_ID,
+            miniFanoutProgram.programId,
+            queueAuthorityKey()[0],
+            taskQueueAuthorityKey(taskQueue, queueAuthorityKey()[0])[0],
           ],
         }),
       ]);
-      console.log("lut created");
       // Wait for lut to activate
       await sleep(1000);
-      console.log("sending ixs");
-      await bulkSendTransactions(
-        provider,
-        [
-          {
-            instructions: ixs,
-            addressLookupTableAddresses: [lut],
-            feePayer: me,
-            signers: [claimer],
-          },
-        ],
-        undefined,
-        10,
-        [claimer]
+      const lookupTable = (await provider.connection.getAddressLookupTable(lut))
+        .value!;
+      const tx = new VersionedTransaction(
+        new TransactionMessage({
+          payerKey: me,
+          recentBlockhash: (await provider.connection.getLatestBlockhash())
+            .blockhash,
+          instructions: [
+            ComputeBudgetProgram.setComputeUnitLimit({ units: 1000000 }),
+            claimIx,
+          ],
+        }).compileToV0Message([lookupTable])
       );
-      console.log("ixns sent");
+      try {
+        await provider.sendAndConfirm(tx, signers);
+      } catch (e: any) {
+        // The program's error name is in the logs.
+        throw new Error([e.message, ...(e.logs || [])].join("\n"));
+      }
+    };
+
+    // The pack's cNFT, as the asset endpoint serves it.
+    const packAsset = async () => {
+      // TODO: Asset proof stuff
+      const mock = await createMockCompression({
+        collection,
+        dao,
+        merkle,
+        ecc,
+        hotspotOwner: welcomePack,
+      });
+      getAssetFn = mock.getAssetFn;
+      getAssetProofFn = mock.getAssetProofFn;
+      return mock;
+    };
+
+    const claimAs = async (claimer: Keypair) => {
+      const claimApprover = Keypair.generate();
+      await sendClaim(
+        await (
+          await buildClaim(
+            claimer.publicKey,
+            claimApprover.publicKey,
+            await packAsset()
+          )
+        ).instruction(),
+        [claimer, claimApprover]
+      );
     };
 
     it("claims a welcome pack", async () => {
@@ -436,6 +484,167 @@ describe("welcome-pack", () => {
       expect(rewardsRecipient.destination.toBase58()).to.equal(
         miniFanout.toBase58()
       );
+    });
+
+    it("refuses to claim a cNFT that is not the pack's asset", async () => {
+      // A second hotspot in the pack's tree, owned by the pack.
+      const otherEcc = (await HeliumKeypair.makeRandom()).address.b58;
+      await hemProgram.methods
+        .issueDataOnlyEntityV0({
+          entityKey: Buffer.from(bs58.decode(otherEcc)),
+        })
+        .preInstructions([
+          ComputeBudgetProgram.setComputeUnitLimit({ units: 500000 }),
+        ])
+        .accountsPartial({
+          recipient: welcomePack,
+          dao,
+          eccVerifier: eccVerifier.publicKey,
+        })
+        .signers([eccVerifier])
+        .rpc({ skipPreflight: true });
+      const otherHotspot = await getLeafAssetId(merkle, new BN(1));
+      const [packMock, otherMock] = await Promise.all(
+        [ecc, otherEcc].map((ecc) =>
+          createMockCompression({
+            collection,
+            dao,
+            merkle,
+            ecc,
+            hotspotOwner: welcomePack,
+          })
+        )
+      );
+      const leaves = Array(2 ** 3).fill(Buffer.alloc(32));
+      leaves[0] = computeCompressedNFTHash(
+        hotspot,
+        welcomePack,
+        welcomePack,
+        new BN(0),
+        packMock.metadata
+      );
+      leaves[1] = computeCompressedNFTHash(
+        otherHotspot,
+        welcomePack,
+        welcomePack,
+        new BN(1),
+        otherMock.metadata
+      );
+      const proof = new MerkleTree(leaves).getProof(1);
+      const otherAsset = await otherMock.getAssetFn();
+      const other = {
+        getAssetFn: async () => ({
+          ...otherAsset,
+          id: otherHotspot,
+          compression: { ...otherAsset.compression, leafId: 1 },
+        }),
+        getAssetProofFn: async () => ({
+          root: new PublicKey(proof.root),
+          proof: proof.proof.map((p) => new PublicKey(p)),
+          nodeIndex: 1,
+          leaf: new PublicKey(proof.leaf),
+          treeId: merkle,
+        }),
+      };
+      await (
+        await initializeCompressionRecipient({
+          program: lazyDistributorProgram,
+          assetId: otherHotspot,
+          lazyDistributor,
+          payer: me,
+          assetEndpoint: "https://some-url/",
+          ...other,
+        })
+      ).rpc({ skipPreflight: true });
+
+      const claimer = Keypair.generate();
+      const claimApprover = Keypair.generate();
+      const otherFanout = miniFanoutKey(
+        welcomePack,
+        otherHotspot.toBuffer()
+      )[0];
+      const claimIx = await (
+        await buildClaim(claimer.publicKey, claimApprover.publicKey, other)
+      )
+        // Every account the claim derives from an asset names the second cNFT.
+        .accountsPartial({
+          recipient: recipientKey(lazyDistributor, otherHotspot)[0],
+          rewardsRecipient: otherFanout,
+          tokenAccount: getAssociatedTokenAddressSync(
+            rewardsMint,
+            otherFanout,
+            true
+          ),
+        })
+        .instruction();
+
+      await expect(
+        sendClaim(claimIx, [claimer, claimApprover])
+      ).to.be.rejectedWith(/InvalidAsset/);
+    });
+
+    it("refuses a claim without the approved claim key", async () => {
+      const claimer = Keypair.generate();
+      const approvedKey = Keypair.generate();
+      const otherKey = Keypair.generate();
+      const claimIx = await (
+        await buildClaim(
+          claimer.publicKey,
+          otherKey.publicKey,
+          await packAsset(),
+          {
+            welcomePack,
+            claimApprover: approvedKey.publicKey,
+          }
+        )
+      ).instruction();
+
+      await expect(sendClaim(claimIx, [claimer, otherKey])).to.be.rejectedWith(
+        /InvalidClaimApprovalSignature/
+      );
+    });
+
+    it("refuses a claim the approved claim key did not sign", async () => {
+      const claimer = Keypair.generate();
+      const claimApprover = Keypair.generate();
+      const claimIx = await (
+        await buildClaim(
+          claimer.publicKey,
+          claimApprover.publicKey,
+          await packAsset()
+        )
+      ).instruction();
+      // The approved key is named, but the transaction holds no signature from it.
+      claimIx.keys = claimIx.keys.map((key) =>
+        key.pubkey.equals(claimApprover.publicKey)
+          ? { ...key, isSigner: false }
+          : key
+      );
+
+      await expect(sendClaim(claimIx, [claimer])).to.be.rejectedWith(
+        /AccountNotSigner/
+      );
+    });
+
+    it("refuses an approval made for another pack", async () => {
+      const claimer = Keypair.generate();
+      const claimApprover = Keypair.generate();
+      const claimIx = await (
+        await buildClaim(
+          claimer.publicKey,
+          claimApprover.publicKey,
+          await packAsset(),
+          {
+            // Any address other than this pack's.
+            welcomePack: Keypair.generate().publicKey,
+            claimApprover: claimApprover.publicKey,
+          }
+        )
+      ).instruction();
+
+      await expect(
+        sendClaim(claimIx, [claimer, claimApprover])
+      ).to.be.rejectedWith(/InvalidClaimApprovalSignature/);
     });
 
     describe("funded above its claim cost", () => {

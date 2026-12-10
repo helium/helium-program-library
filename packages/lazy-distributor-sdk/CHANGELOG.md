@@ -1,5 +1,16 @@
 # Change Log
 
+## 0.13.3
+
+### Patch Changes
+
+- Updated dependencies [5848f74]
+- Updated dependencies [982493b]
+- Updated dependencies [5383b18]
+  - @helium/idls@0.13.0
+  - @helium/spl-utils@0.16.1
+  - @helium/circuit-breaker-sdk@0.12.3
+
 ## 0.13.2
 
 ### Patch Changes

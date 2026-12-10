@@ -54,37 +54,44 @@ type DelegatedPositionV0 = Awaited<
  * issuance test as buildClaimInstructions so the counts match what a claim or
  * undelegate call would actually do.
  */
-const fetchDelegations = async ({
+export const fetchDelegations = async ({
   connection,
   hsdProgram,
   owned,
+  registrarByKey,
 }: {
   connection: Awaited<ReturnType<typeof createSolanaConnection>>["connection"];
   hsdProgram: HsdProgram;
   owned: OwnedPosition[];
+  // A promise, so the delegation and clock reads run while it is fetched.
+  registrarByKey: ReturnType<typeof fetchRegistrarsByKey>;
 }) => {
   const dao = daoKey(HNT_MINT)[0];
-  const [delegated, clock] = await Promise.all([
+  const [delegated, clock, registrars] = await Promise.all([
     hsdProgram.account.delegatedPositionV0.fetchMultiple(
       owned.map((p) => delegatedPositionKey(p.position)[0]),
     ) as Promise<(DelegatedPositionV0 | null)[]>,
     connection.getAccountInfo(SYSVAR_CLOCK_PUBKEY),
+    registrarByKey,
   ]);
   if (delegated.every((d) => !d)) {
     return owned.map(() => null);
   }
 
-  const unixNow = Number(
+  const clusterNow = Number(
     clock!.data.readBigInt64LE(CLOCK_UNIX_TIMESTAMP_OFFSET),
   );
 
+  // Each position's now is `registrar.clock_unix_timestamp()`: the cluster
+  // clock plus its registrar's time_offset.
   const ranges: (ClaimableEpochRange | null)[] = owned.map((p, i) => {
     const delegation = delegated[i];
-    if (!delegation) return null;
+    const registrar = registrars.get(p.account.registrar.toBase58());
+    if (!delegation || !registrar) return null;
     return getClaimableEpochRange({
       lockup: p.account.lockup,
       delegatedPosition: delegation,
-      unixNow,
+      unixNow: clusterNow + registrar.timeOffset.toNumber(),
     });
   });
 
@@ -158,9 +165,17 @@ export const getPositions = publicProcedure.governance.getPositions.handler(
     if (owned.length === 0) return [];
 
     // Registrars are shared across positions — fetch each unique one once.
+    // The delegation and clock reads do not need the registrars; only the
+    // epoch ranges built from them do.
+    const registrarsFetch = fetchRegistrarsByKey(vsrProgram, owned);
     const [registrarByKey, delegations] = await Promise.all([
-      fetchRegistrarsByKey(vsrProgram, owned),
-      fetchDelegations({ connection, hsdProgram, owned }),
+      registrarsFetch,
+      fetchDelegations({
+        connection,
+        hsdProgram,
+        owned,
+        registrarByKey: registrarsFetch,
+      }),
     ]);
 
     const positions = await Promise.all(

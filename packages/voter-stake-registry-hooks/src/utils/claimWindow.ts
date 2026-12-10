@@ -1,4 +1,4 @@
-export type SkipReason = "unissued" | "no delegation rewards";
+export type SkipReason = "unissued";
 
 export type SkippedEpoch = { epoch: number; reason: SkipReason };
 
@@ -9,7 +9,6 @@ export type EpochRewardsState = {
   } | null;
   daoEpochInfo: {
     doneIssuingRewards: boolean;
-    delegationRewardsIssued: boolean;
   } | null;
 };
 
@@ -46,10 +45,6 @@ export const createClaimWindow = () => {
     // epoch is done issuing rewards.
     if (!daoEpochInfo) return skip(epoch, "unissued");
     if (!daoEpochInfo.doneIssuingRewards) return skip(epoch, "unissued");
-    // claim_rewards_v1 also rejects an epoch with no delegation
-    // rewards issued.
-    if (!daoEpochInfo.delegationRewardsIssued)
-      return skip(epoch, "no delegation rewards");
     return "claim";
   };
 
@@ -62,4 +57,17 @@ export const createClaimWindow = () => {
       return dropped;
     },
   };
+};
+
+export const throwForSkippedEpoch = ({ epoch, reason }: SkippedEpoch): never => {
+  switch (reason) {
+    case "unissued":
+      throw new Error(
+        `Rewards for epoch ${epoch} have not been issued yet, so the delegation cannot change or close yet.`,
+      );
+    default: {
+      const unknownReason: never = reason;
+      throw new Error(`Unknown skip reason ${unknownReason}`);
+    }
+  }
 };

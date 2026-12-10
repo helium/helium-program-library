@@ -7,6 +7,7 @@ import {
   daoKey,
   delegatorRewardsPercent,
   EPOCH_LENGTH,
+  subDaoEpochInfoKey,
 } from "@helium/helium-sub-daos-sdk";
 import { CircuitBreaker } from "@helium/idls/lib/types/circuit_breaker";
 import { HeliumSubDaos } from "@helium/idls/lib/types/helium_sub_daos";
@@ -68,7 +69,7 @@ import {
   initTestRewardableEntityConfig,
   initWorld,
 } from "./fixtures";
-import { loadKeypair } from "./solana";
+import { getUnixTimestamp, loadKeypair } from "./solana";
 import { random } from "./string";
 import { createPosition, initVsr } from "./vsr";
 
@@ -612,16 +613,30 @@ const describeVehntCase = (
       });
 
       it("allows changing delegation", async () => {
-        const newSubDaoInfo = await initTestSubdao({
-          hsdProgram: ctx.program,
-          provider,
-          authority: provider.wallet.publicKey,
-          dao: ctx.dao,
-          epochRewards: 100,
-          numTokens: new BN(0),
-        });
+        const unixTime =
+          Number(await getUnixTimestamp(provider)) + EPOCH_LENGTH;
+        const oldSubDaoEpochInfoBump = subDaoEpochInfoKey(
+          ctx.subDao,
+          unixTime,
+        )[1];
+        // The new sub dao's epoch info must have another bump than the old one,
+        // so the bump check below can tell the two apart.
+        let newSubDaoInfo: Awaited<ReturnType<typeof initTestSubdao>>;
+        do {
+          newSubDaoInfo = await initTestSubdao({
+            hsdProgram: ctx.program,
+            provider,
+            authority: provider.wallet.publicKey,
+            dao: ctx.dao,
+            epochRewards: 100,
+            numTokens: new BN(0),
+          });
+        } while (
+          subDaoEpochInfoKey(newSubDaoInfo.subDao, unixTime)[1] ===
+          oldSubDaoEpochInfoBump
+        );
         await ctx.vsrProgram.methods
-          .setTimeOffsetV0(new BN(EPOCH_LENGTH * 5))
+          .setTimeOffsetV0(new BN(EPOCH_LENGTH))
           .accountsPartial({ registrar: ctx.registrar })
           .rpc({ skipPreflight: true });
         const method = await ctx.program.methods
@@ -634,7 +649,8 @@ const describeVehntCase = (
           })
           .signers([ctx.positionAuthorityKp]);
 
-        const { delegatedPosition, oldSubDao } = await method.pubkeys();
+        const { delegatedPosition, oldSubDao, oldSubDaoEpochInfo } =
+          await method.pubkeys();
         const oldDelegatedPositionAcc =
           await ctx.program.account.delegatedPositionV0.fetch(
             delegatedPosition!,
@@ -680,6 +696,157 @@ const describeVehntCase = (
           toBN(expectedVeHnt, 8).mul(new BN("1000000000000")),
           newSdAcc.vehntDelegated,
           typeof options.kind?.constant !== "undefined" ? 0 : 0.00000000001,
+        );
+
+        const oldSubDaoEpochInfoAcc =
+          await ctx.program.account.subDaoEpochInfoV0.fetch(
+            oldSubDaoEpochInfo!,
+          );
+        expect(oldSubDaoEpochInfoAcc.bumpSeed).to.eq(oldSubDaoEpochInfoBump);
+      });
+
+      it("does not allow changing delegation with unclaimed past epochs", async () => {
+        const newSubDaoInfo = await initTestSubdao({
+          hsdProgram: ctx.program,
+          provider,
+          authority: provider.wallet.publicKey,
+          dao: ctx.dao,
+          epochRewards: 100,
+          numTokens: new BN(0),
+        });
+        await ctx.vsrProgram.methods
+          .setTimeOffsetV0(new BN(EPOCH_LENGTH * 5))
+          .accountsPartial({ registrar: ctx.registrar })
+          .rpc({ skipPreflight: true });
+
+        await expect(
+          ctx.program.methods
+            .changeDelegationV0()
+            .accountsPartial({
+              position: ctx.position,
+              oldSubDao: ctx.subDao,
+              subDao: newSubDaoInfo.subDao,
+              positionAuthority: ctx.positionAuthorityKp.publicKey,
+            })
+            .signers([ctx.positionAuthorityKp])
+            .rpc(),
+        ).to.eventually.be.rejectedWith(
+          "Error Code: ClaimBeforeChangeDelegation",
+        );
+      });
+
+      it("keeps both epoch snapshots when delegation changes back and forth and then closes", async () => {
+        const newSubDaoInfo = await initTestSubdao({
+          hsdProgram: ctx.program,
+          provider,
+          authority: provider.wallet.publicKey,
+          dao: ctx.dao,
+          epochRewards: 100,
+          numTokens: new BN(0),
+        });
+        // A second position in the new sub dao, so both sub daos start the next epoch with vehnt.
+        const { position: otherPosition } = await createPosition(
+          ctx.vsrProgram,
+          provider,
+          ctx.registrar,
+          ctx.hntMint,
+          options,
+          ctx.positionAuthorityKp,
+        );
+        await ctx.program.methods
+          .delegateV0()
+          .accountsPartial({
+            position: otherPosition,
+            subDao: newSubDaoInfo.subDao,
+            positionAuthority: ctx.positionAuthorityKp.publicKey,
+          })
+          .signers([ctx.positionAuthorityKp])
+          .rpc({ skipPreflight: true });
+
+        await ctx.vsrProgram.methods
+          .setTimeOffsetV0(new BN(EPOCH_LENGTH))
+          .accountsPartial({ registrar: ctx.registrar })
+          .rpc({ skipPreflight: true });
+        // Burn dc in both sub daos to take their snapshots for the new epoch.
+        const { subDaoEpochInfo } = await ctx.burnDc(1);
+        const { subDaoEpochInfo: newSubDaoEpochInfo } = await burnDataCredits({
+          program: ctx.dcProgram,
+          subDao: newSubDaoInfo.subDao,
+          amount: 1,
+        });
+        const fetchVehntAtEpochStart = async (epochInfo: PublicKey) =>
+          (await ctx.program.account.subDaoEpochInfoV0.fetch(epochInfo))
+            .vehntAtEpochStart;
+        const vehntAtEpochStart = await fetchVehntAtEpochStart(subDaoEpochInfo);
+        const newVehntAtEpochStart =
+          await fetchVehntAtEpochStart(newSubDaoEpochInfo);
+        expect(vehntAtEpochStart.gt(new BN(0))).to.be.true;
+        expect(newVehntAtEpochStart.gt(new BN(0))).to.be.true;
+
+        for (const [oldSubDao, subDao] of [
+          [ctx.subDao, newSubDaoInfo.subDao],
+          [newSubDaoInfo.subDao, ctx.subDao],
+          [ctx.subDao, newSubDaoInfo.subDao],
+        ]) {
+          await ctx.program.methods
+            .changeDelegationV0()
+            .accountsPartial({
+              position: ctx.position,
+              oldSubDao,
+              subDao,
+              positionAuthority: ctx.positionAuthorityKp.publicKey,
+            })
+            .signers([ctx.positionAuthorityKp])
+            .rpc({ skipPreflight: true });
+        }
+
+        expect(
+          (await fetchVehntAtEpochStart(subDaoEpochInfo)).toString(),
+        ).to.eq(vehntAtEpochStart.toString());
+        expect(
+          (await fetchVehntAtEpochStart(newSubDaoEpochInfo)).toString(),
+        ).to.eq(newVehntAtEpochStart.toString());
+
+        // The delegation to the new sub dao started in this epoch, so its snapshot never held the
+        // position. A close in this epoch must not take the position out of that snapshot.
+        await ctx.program.methods
+          .closeDelegationV0()
+          .accountsPartial({
+            position: ctx.position,
+            subDao: newSubDaoInfo.subDao,
+            positionAuthority: ctx.positionAuthorityKp.publicKey,
+          })
+          .signers([ctx.positionAuthorityKp])
+          .rpc({ skipPreflight: true });
+        expect(
+          (await fetchVehntAtEpochStart(subDaoEpochInfo)).toString(),
+        ).to.eq(vehntAtEpochStart.toString());
+        expect(
+          (await fetchVehntAtEpochStart(newSubDaoEpochInfo)).toString(),
+        ).to.eq(newVehntAtEpochStart.toString());
+
+        const { epoch } =
+          await ctx.program.account.subDaoEpochInfoV0.fetch(subDaoEpochInfo);
+        let daoEpochInfo: PublicKey | undefined;
+        for (const subDao of [ctx.subDao, newSubDaoInfo.subDao]) {
+          const method = ctx.program.methods
+            .calculateUtilityScoreV0({ epoch })
+            .preInstructions([
+              ComputeBudgetProgram.setComputeUnitLimit({ units: 400000 }),
+            ])
+            .accountsPartial({
+              subDao,
+              dao: ctx.dao,
+              hntPriceOracle: null,
+            });
+          ({ daoEpochInfo } = await method.pubkeys());
+          await method.rpc({ skipPreflight: true });
+        }
+        const daoEpochInfoAcc = await ctx.program.account.daoEpochInfoV0.fetch(
+          daoEpochInfo!,
+        );
+        expect(daoEpochInfoAcc.vehntAtEpochStart.toString()).to.eq(
+          vehntAtEpochStart.add(newVehntAtEpochStart).toString(),
         );
       });
 
@@ -1068,6 +1235,211 @@ const describeVehntCase = (
             1,
           );
         });
+
+        // Moves one epoch on, then scores and issues that epoch.
+        async function issueNextEpoch(): Promise<anchor.BN> {
+          await ctx.vsrProgram.methods
+            .setTimeOffsetV0(new BN(EPOCH_LENGTH))
+            .accountsPartial({ registrar: ctx.registrar })
+            .rpc({ skipPreflight: true });
+          const { subDaoEpochInfo } = await ctx.burnDc(1600000);
+          const epoch = (
+            await ctx.program.account.subDaoEpochInfoV0.fetch(subDaoEpochInfo)
+          ).epoch;
+          await ctx.program.methods
+            .calculateUtilityScoreV0({ epoch })
+            .preInstructions([
+              ComputeBudgetProgram.setComputeUnitLimit({ units: 400000 }),
+            ])
+            .accountsPartial({
+              subDao: ctx.subDao,
+              dao: ctx.dao,
+              hntPriceOracle: null,
+            })
+            .rpc({ skipPreflight: true });
+          await ctx.program.methods
+            .issueRewardsV0({ epoch })
+            .accountsPartial({
+              subDao: ctx.subDao,
+              supplementVault: null,
+              councilVault: null,
+            })
+            .rpc({ skipPreflight: true });
+          return epoch;
+        }
+
+        function claimRewards(position: PublicKey, epoch: anchor.BN) {
+          return ctx.program.methods
+            .claimRewardsV1({ epoch })
+            .accountsPartial({
+              position,
+              subDao: ctx.subDao,
+              payer: ctx.positionAuthorityKp.publicKey,
+              positionAuthority: ctx.positionAuthorityKp.publicKey,
+            })
+            .signers([ctx.positionAuthorityKp]);
+        }
+
+        async function hntBalance(account: PublicKey): Promise<bigint> {
+          return AccountLayout.decode(
+            (await provider.connection.getAccountInfo(account))?.data!,
+          ).amount;
+        }
+
+        it("caps the claims of an epoch at its issued rewards", async () => {
+          // The epoch snapshot comes from this running total. Half of it gives each
+          // position twice its share.
+          const sdAcc = await ctx.program.account.subDaoV0.fetch(ctx.subDao);
+          await ctx.program.methods
+            .updateSubDaoVehntV0({
+              vehntDelegated: sdAcc.vehntDelegated.div(new BN(2)),
+              vehntLastCalculatedTs: null,
+              vehntFallRate: null,
+            })
+            .accountsPartial({ subDao: ctx.subDao })
+            .rpc({ skipPreflight: true });
+          const epoch = await issueNextEpoch();
+
+          const method = claimRewards(ctx.position, epoch);
+          const { delegatorAta, daoEpochInfo } = await method.pubkeys();
+          const preAtaBalance = await hntBalance(delegatorAta!);
+          await method.rpc({ skipPreflight: true });
+          const paid = (await hntBalance(delegatorAta!)) - preAtaBalance;
+
+          const issued = (
+            await ctx.program.account.daoEpochInfoV0.fetch(daoEpochInfo!)
+          ).delegationRewardsIssued;
+          const positionVehnt =
+            options.lockupAmount * options.expectedMultiplier;
+          const fairShare =
+            (issued.toNumber() * positionVehnt) /
+            (positionVehnt +
+              basePositionOptions.lockupAmount *
+                basePositionOptions.expectedMultiplier);
+          expect(Number(paid)).to.be.greaterThan(fairShare);
+
+          // The claim of the large position is twice the epoch's issued rewards.
+          // It gets the rest of the epoch, and the epoch counts as claimed.
+          const restMethod = claimRewards(basePosition, epoch);
+          const { delegatedPosition } = await restMethod.pubkeys();
+          const restSig = await restMethod.rpc({
+            skipPreflight: true,
+            commitment: "confirmed",
+          });
+          const paidRest =
+            (await hntBalance(delegatorAta!)) - preAtaBalance - paid;
+          expect(paidRest.toString()).to.eq(
+            issued.sub(new BN(paid.toString())).toString(),
+          );
+          const restTx = await provider.connection.getTransaction(restSig, {
+            maxSupportedTransactionVersion: 0,
+            commitment: "confirmed",
+          });
+          expect(
+            (restTx?.meta?.logMessages ?? []).some(
+              (l) =>
+                l.startsWith(
+                  `Program log: Delegation claim clamped: epoch ${epoch} rewards `,
+                ) && l.endsWith(` allowed ${paidRest}`),
+            ),
+          ).to.be.true;
+
+          const delegatedPositionAcc =
+            await ctx.program.account.delegatedPositionV0.fetch(
+              delegatedPosition!,
+            );
+          expect(delegatedPositionAcc.lastClaimedEpoch.toString()).to.eq(
+            epoch.toString(),
+          );
+          const daoEpochInfoAcc =
+            await ctx.program.account.daoEpochInfoV0.fetch(daoEpochInfo!);
+          expect(daoEpochInfoAcc.delegationRewardsClaimed.toString()).to.eq(
+            daoEpochInfoAcc.delegationRewardsIssued.toString(),
+          );
+        });
+
+        it("marks the epoch claimed when the claim is clamped to zero", async () => {
+          // The epoch snapshot comes from this running total. Half of it gives each
+          // position twice its share, so the claim of the large position takes all
+          // of the epoch's issued rewards.
+          const sdAcc = await ctx.program.account.subDaoV0.fetch(ctx.subDao);
+          await ctx.program.methods
+            .updateSubDaoVehntV0({
+              vehntDelegated: sdAcc.vehntDelegated.div(new BN(2)),
+              vehntLastCalculatedTs: null,
+              vehntFallRate: null,
+            })
+            .accountsPartial({ subDao: ctx.subDao })
+            .rpc({ skipPreflight: true });
+          const epoch = await issueNextEpoch();
+
+          const largeMethod = claimRewards(basePosition, epoch);
+          const { delegatorAta, daoEpochInfo } = await largeMethod.pubkeys();
+          await largeMethod.rpc({ skipPreflight: true });
+          const { delegationRewardsIssued: issued, delegationRewardsClaimed } =
+            await ctx.program.account.daoEpochInfoV0.fetch(daoEpochInfo!);
+          expect(issued.gt(new BN(0))).to.be.true;
+          expect(delegationRewardsClaimed.toString()).to.eq(issued.toString());
+
+          // Nothing of the epoch is left for the first claim of the small position.
+          const method = claimRewards(ctx.position, epoch);
+          const { delegatedPosition } = await method.pubkeys();
+          const preAtaBalance = await hntBalance(delegatorAta!);
+          const sig = await method.rpc({
+            skipPreflight: true,
+            commitment: "confirmed",
+          });
+          expect((await hntBalance(delegatorAta!)).toString()).to.eq(
+            preAtaBalance.toString(),
+          );
+          const tx = await provider.connection.getTransaction(sig, {
+            maxSupportedTransactionVersion: 0,
+            commitment: "confirmed",
+          });
+          expect(
+            (tx?.meta?.logMessages ?? []).some(
+              (l) =>
+                l.startsWith(
+                  `Program log: Delegation claim clamped: epoch ${epoch} rewards `,
+                ) && l.endsWith(" allowed 0"),
+            ),
+          ).to.be.true;
+
+          const delegatedPositionAcc =
+            await ctx.program.account.delegatedPositionV0.fetch(
+              delegatedPosition!,
+            );
+          expect(delegatedPositionAcc.lastClaimedEpoch.toString()).to.eq(
+            epoch.toString(),
+          );
+          const daoEpochInfoAcc =
+            await ctx.program.account.daoEpochInfoV0.fetch(daoEpochInfo!);
+          expect(daoEpochInfoAcc.delegationRewardsClaimed.toString()).to.eq(
+            issued.toString(),
+          );
+        });
+
+        it("counts the claims of an epoch", async () => {
+          const epoch = await issueNextEpoch();
+
+          const method = claimRewards(ctx.position, epoch);
+          const { delegatorAta, daoEpochInfo } = await method.pubkeys();
+          const preAtaBalance = await hntBalance(delegatorAta!);
+          await method.rpc({ skipPreflight: true });
+          await claimRewards(basePosition, epoch).rpc({ skipPreflight: true });
+          const paid = (await hntBalance(delegatorAta!)) - preAtaBalance;
+
+          const daoEpochInfoAcc =
+            await ctx.program.account.daoEpochInfoV0.fetch(daoEpochInfo!);
+          expect(daoEpochInfoAcc.delegationRewardsClaimed.toString()).to.eq(
+            paid.toString(),
+          );
+          expect(
+            daoEpochInfoAcc.delegationRewardsClaimed.lte(
+              daoEpochInfoAcc.delegationRewardsIssued,
+            ),
+          ).to.be.true;
+        });
       });
 
       describe("with calculated rewards", () => {
@@ -1220,6 +1592,92 @@ const describeVehntCase = (
               .rpc({ skipPreflight: true });
           }
         }
+
+        it("keeps the delegated hnt amount when delegation changes after a deposit", async () => {
+          await sendInstructions(provider, [
+            await ctx.program.methods
+              .issueRewardsV0({
+                epoch,
+              })
+              .accountsPartial({
+                subDao: ctx.subDao,
+                supplementVault: null,
+                councilVault: null,
+              })
+              .instruction(),
+          ]);
+          await ctx.vsrProgram.methods
+            .setTimeOffsetV0(new BN(EPOCH_LENGTH * 2))
+            .accountsPartial({ registrar: ctx.registrar })
+            .rpc({ skipPreflight: true });
+          await ctx.program.methods
+            .claimRewardsV1({
+              epoch,
+            })
+            .accountsPartial({
+              position: ctx.position,
+              subDao: ctx.subDao,
+              payer: ctx.positionAuthorityKp.publicKey,
+              positionAuthority: ctx.positionAuthorityKp.publicKey,
+            })
+            .signers([ctx.positionAuthorityKp])
+            .rpc({ skipPreflight: true });
+
+          await ctx.depositIntoPosition(
+            ctx.position,
+            options.lockupAmount * 10,
+          );
+          const newSubDaoInfo = await initTestSubdao({
+            hsdProgram: ctx.program,
+            provider,
+            authority: provider.wallet.publicKey,
+            dao: ctx.dao,
+            epochRewards: 100,
+            numTokens: new BN(0),
+          });
+          const method = ctx.program.methods
+            .changeDelegationV0()
+            .accountsPartial({
+              position: ctx.position,
+              oldSubDao: ctx.subDao,
+              subDao: newSubDaoInfo.subDao,
+              positionAuthority: ctx.positionAuthorityKp.publicKey,
+            })
+            .signers([ctx.positionAuthorityKp]);
+          const { delegatedPosition } = await method.pubkeys();
+          await method.rpc({ skipPreflight: true });
+
+          const delegatedPositionAcc =
+            await ctx.program.account.delegatedPositionV0.fetch(
+              delegatedPosition!,
+            );
+          expect(delegatedPositionAcc.hntAmount.toString()).to.eq(
+            toBN(options.lockupAmount, 8).toString(),
+          );
+
+          const newSdAcc = await ctx.program.account.subDaoV0.fetch(
+            newSubDaoInfo.subDao,
+          );
+          const positionAcc = await ctx.vsrProgram.account.positionV0.fetch(
+            ctx.position,
+          );
+          const endTs = positionAcc.lockup.endTs.toNumber();
+          const startTs = positionAcc.lockup.startTs.toNumber();
+          const multiplier =
+            typeof positionAcc.lockup.kind.cliff === "undefined"
+              ? 1
+              : (endTs - newSdAcc.vehntLastCalculatedTs.toNumber()) /
+                (endTs - startTs);
+          // The vehnt of the amount delegated at first, not of the deposit total.
+          expectBnAccuracy(
+            toBN(
+              options.lockupAmount * options.expectedMultiplier * multiplier,
+              8,
+            ).mul(new BN("1000000000000")),
+            newSdAcc.vehntDelegated,
+            typeof options.kind?.constant !== "undefined" ? 0 : 0.00000000001,
+          );
+        });
 
         it("claim rewards", async () => {
           await voteOnTwoProposals();

@@ -1,10 +1,11 @@
 import * as anchor from "@anchor-lang/core";
 import {
+  daoKey,
   delegatedPositionKey,
   EPOCH_LENGTH,
   init as initHsd,
 } from "@helium/helium-sub-daos-sdk";
-import { sendInstructionsWithPriorityFee } from "@helium/spl-utils";
+import { HNT_MINT, sendInstructionsWithPriorityFee } from "@helium/spl-utils";
 import {
   customSignerKey,
   init as initTuktuk,
@@ -23,6 +24,7 @@ import yargs from "yargs/yargs";
 import {
   init as initHplCrons,
   delegationClaimBotKey,
+  epochTrackerKey,
   nextAvailableTaskIds,
   taskRentRefund,
 } from "@helium/hpl-crons-sdk";
@@ -62,6 +64,17 @@ export async function run(args: any = process.argv) {
   const vsrProgram = await initVsr(provider);
   const hsdProgram = await initHsd(provider);
   const tuktukProgram = await initTuktuk(provider);
+  // start_delegation_claim_bot_v2 takes a start that the position authority did not sign only
+  // from the authority of the DAO's epoch tracker.
+  const { authority: trackerAuthority } =
+    await program.account.epochTrackerV0.fetch(
+      epochTrackerKey(daoKey(HNT_MINT)[0])[0]
+    );
+  if (!trackerAuthority.equals(provider.wallet.publicKey)) {
+    throw new Error(
+      `Wallet ${provider.wallet.publicKey.toBase58()} is not the epoch tracker authority ${trackerAuthority.toBase58()}`
+    );
+  }
   const taskQueueAcc = await tuktukProgram.account.taskQueueV0.fetch(taskQueue);
   const nextAvailable = nextAvailableTaskIds(
     taskQueueAcc.taskBitmap,
@@ -140,34 +153,37 @@ export async function run(args: any = process.argv) {
     await getAccount(provider.connection, positionTokenAccount.address)
   ).owner;
   const { instruction, pubkeys } = await program.methods
-    .startDelegationClaimBotV1({
+    .startDelegationClaimBotV2({
       taskId: nextAvailable,
     })
     .accountsPartial({
-      delegationClaimBot: claimBot,
-      subDao: delegatedPositionAcc.subDao,
-      dao: subDaoAcc.dao,
-      mint: positionAcc.mint,
-      hntMint: daoAcc.hntMint,
-      positionAuthority,
-      positionTokenAccount: positionTokenAccount.address,
-      taskQueue,
-      delegatedPosition,
-      systemProgram: SystemProgram.programId,
-      delegatorAta: getAssociatedTokenAddressSync(
-        daoAcc.hntMint,
+      common: {
+        delegationClaimBot: claimBot,
+        subDao: delegatedPositionAcc.subDao,
+        dao: subDaoAcc.dao,
+        mint: positionAcc.mint,
+        hntMint: daoAcc.hntMint,
         positionAuthority,
-        true
-      ),
-      task,
-      nextTask:
-        claimBotAcc && !claimBotAcc.nextTask.equals(PublicKey.default)
-          ? claimBotAcc.nextTask
-          : task,
-      // A bot that this transaction creates does not exist yet, so anchor cannot read it.
-      rentRefund: claimBotAcc
-        ? claimBotAcc.rentRefund
-        : provider.wallet.publicKey,
+        positionTokenAccount: positionTokenAccount.address,
+        taskQueue,
+        delegatedPosition,
+        systemProgram: SystemProgram.programId,
+        delegatorAta: getAssociatedTokenAddressSync(
+          daoAcc.hntMint,
+          positionAuthority,
+          true
+        ),
+        task,
+        nextTask:
+          claimBotAcc && !claimBotAcc.nextTask.equals(PublicKey.default)
+            ? claimBotAcc.nextTask
+            : task,
+        // A bot that this transaction creates does not exist yet, so anchor cannot read it.
+        rentRefund: claimBotAcc
+          ? claimBotAcc.rentRefund
+          : provider.wallet.publicKey,
+      },
+      epochTracker: epochTrackerKey(subDaoAcc.dao)[0],
     })
     .remainingAccounts(
       claimBotAcc
@@ -176,7 +192,7 @@ export async function run(args: any = process.argv) {
     )
     .prepare();
 
-  console.log("Queue authority is", pubkeys.queueAuthority!.toBase58());
+  console.log("Queue authority is", pubkeys.common!.queueAuthority!.toBase58());
   instructions.push(instruction);
 
   await sendInstructionsWithPriorityFee(provider, instructions);

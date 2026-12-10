@@ -29,7 +29,7 @@ pub enum ErrorCode {
   #[msg("Next task must be a free task the run was given")]
   InvalidFreeTask,
 
-  #[msg("DCA interval seconds must be greater than zero")]
+  #[msg("DCA interval seconds is below the tuktuk-dca minimum")]
   InvalidDcaInterval,
 
   #[msg("DCA mint and DCA mint account must be passed together")]
@@ -46,4 +46,16 @@ pub enum ErrorCode {
 
   #[msg("The rent refund of the task is not writable")]
   RentRefundAccountNotWritable,
+
+  #[msg("The instruction is deprecated")]
+  Deprecated,
+
+  #[msg("The DC account holds a balance; close with close_auto_top_off_v1")]
+  DcBalanceRequiresV1,
+
+  #[msg("The auto top off has run a DCA; close with close_auto_top_off_v1")]
+  DcaRequiresV1,
+
+  #[msg("The DCA of the auto top off is open; close it with close_dca_v0 first")]
+  DcaStillOpen,
 }

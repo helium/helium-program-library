@@ -25,6 +25,8 @@ import { getMigrateTransactions } from "./ledger";
 import { provider, wallet } from "./solana";
 import { decompress, decompressSigners, shouldThrottle } from "./utils";
 import { registerLedgerMigrate } from "./ledgerMigrateRoute";
+import { parsePage } from "./page";
+import { registerTopWallets } from "./topWalletsRoute";
 import {
   estimateComputeBudget,
   estimatePrioritizationFee,
@@ -97,27 +99,30 @@ server.get<{ Params: { solanaWallet: string } }>(
   }
 );
 
-server.get("/top-wallets", async () => {
-  const client = await pool.connect();
-  try {
-    const results = (
-      await client.query(
-        `SELECT wallet_transactions.wallet, count(*)
-         FROM transactions 
-         JOIN wallet_transactions ON transactions.id = wallet_transactions.txid
-         GROUP BY wallet_transactions.wallet
-         ORDER BY count DESC
-        `
-      )
-    ).rows.map((row) => ({ ...row, count: Number(row.count) }));
-
-    return results;
-  } catch (e: any) {
-    console.error(e);
-    throw e;
-  } finally {
-    await client.release();
-  }
+registerTopWallets(server, {
+  topWallets: async ({ limit, offset }) => {
+    const client = await pool.connect();
+    try {
+      return (
+        await client.query(
+          `SELECT wallet_transactions.wallet, count(*)
+           FROM transactions
+           JOIN wallet_transactions ON transactions.id = wallet_transactions.txid
+           GROUP BY wallet_transactions.wallet
+           ORDER BY count DESC, wallet_transactions.wallet
+           LIMIT $1
+           OFFSET $2
+          `,
+          [limit, offset]
+        )
+      ).rows.map((row) => ({ ...row, count: Number(row.count) }));
+    } catch (e: any) {
+      console.error(e);
+      throw e;
+    } finally {
+      await client.release();
+    }
+  },
 });
 
 async function getTransactions(
@@ -276,7 +281,8 @@ async function getTransactions(
 
 registerLedgerMigrate(server, {
   feePayer: provider.wallet.publicKey,
-  getMigrateTransactions,
+  getMigrateTransactions: (from, to) =>
+    getMigrateTransactions(provider, from, to),
 });
 
 server.get<{
@@ -288,7 +294,7 @@ server.get<{
   }
 
   const { wallet: userWallet } = request.params;
-  const { limit, offset } = request.query;
+  const { limit, offset } = parsePage(request.query);
   const client = await pool.connect();
 
   try {
@@ -301,7 +307,7 @@ server.get<{
         LIMIT $2
         OFFSET $3
         `,
-        [userWallet, limit || 200, offset || 0]
+        [userWallet, limit, offset]
       )
     ).rows;
     const luts = (
@@ -332,7 +338,7 @@ server.get<{
   Params: { hotspot: string };
 }>("/migrate/hotspot/:hotspot", async (request, reply) => {
   const { hotspot } = request.params;
-  const { limit, offset } = request.query;
+  const { limit, offset } = parsePage(request.query);
   const client = await pool.connect();
 
   try {
@@ -345,7 +351,7 @@ server.get<{
         LIMIT $2
         OFFSET $3
         `,
-        [hotspot, limit || 200, offset || 0]
+        [hotspot, limit, offset]
       )
     ).rows;
     const luts = (
@@ -375,7 +381,7 @@ server.get<{
   Querystring: { limit?: number; offset?: number };
   Params: { hotspot: string };
 }>("/migrate/hotspots", async (request, reply) => {
-  const { limit, offset } = request.query;
+  const { limit, offset } = parsePage(request.query);
   const client = await pool.connect();
 
   try {
@@ -387,7 +393,7 @@ server.get<{
         LIMIT $1
         OFFSET $2
         `,
-        [limit || 200, offset || 0]
+        [limit, offset]
       )
     ).rows;
     const luts = (
@@ -412,7 +418,7 @@ server.get<{
 server.get<{
   Querystring: { limit?: number; offset?: number };
 }>("/migrate", async (request, reply) => {
-  const { limit, offset } = request.query;
+  const { limit, offset } = parsePage(request.query);
   const client = await pool.connect();
 
   try {
@@ -425,7 +431,7 @@ server.get<{
         LIMIT $1 
         OFFSET $2
         `,
-        [limit || 200, offset || 0]
+        [limit, offset]
       )
     ).rows;
     const luts = (

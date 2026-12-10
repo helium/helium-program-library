@@ -4,6 +4,13 @@ Rust (Rocket) HTTP server that verifies Helium ECC (the hardware security module
 
 Exposes a `/health` endpoint and signature-verification endpoints consumed by [`helium-entity-manager`](../../programs/helium-entity-manager) issuance flows.
 
+## Configuration
+
+| Variable | Default | Use |
+| --- | --- | --- |
+| `ANCHOR_WALLET` | `keypair.json` | Path of the verifier keypair. |
+| `EXTRA_LOOKUP_TABLES` | unset | Comma-separated lookup tables to accept besides the two mainnet common tables. A data-only issue may load the HNT dao from entry 28 of any of them. Set it only where clients use another table, such as devnet (`FnqYkQ6ZKnVKdkvYCGsEeiP5qgGqVbcFUkGduy2ta4gA`). An invalid key stops the server at start. |
+
 ## Deployments
 
 Image: `public.ecr.aws/v0j6k5v6/ecc-verifier`

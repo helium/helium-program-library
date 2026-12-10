@@ -2,13 +2,16 @@ use anchor_lang::{
   prelude::*,
   solana_program::sysvar::instructions::{get_instruction_relative, ID as IX_ID},
 };
-use anchor_spl::token::{self, Token, TokenAccount, Transfer};
+use anchor_spl::{
+  associated_token::get_associated_token_address,
+  token::{self, Token, TokenAccount, Transfer},
+};
 use shared_utils::try_from;
 use tuktuk_program::{
   tuktuk, RunTaskReturnV0, TaskQueueV0, TaskReturnV0, TransactionSourceV0, TriggerV0,
 };
 
-use crate::{errors::ErrorCode, get_next_time, get_task_ix, state::*};
+use crate::{errors::ErrorCode, get_task_ix, next_time_after, state::*};
 
 const DUST_PRECISION: u128 = 1_000_000_000_000;
 
@@ -51,7 +54,11 @@ impl Share {
   }
 }
 
-pub fn verify_running_in_tuktuk(instruction_sysvar: AccountInfo, task_id: Pubkey) -> Result<()> {
+/// Returns the accounts of the tuktuk `run_task_v0` instruction that runs this task.
+pub fn verify_running_in_tuktuk(
+  instruction_sysvar: AccountInfo,
+  task_id: Pubkey,
+) -> Result<Vec<AccountMeta>> {
   // Validate that this instruction is being called via CPI from tuktuk for the next_task
   let current_ix = get_instruction_relative(0, &instruction_sysvar)
     .map_err(|_| error!(ErrorCode::InvalidCpiContext))?;
@@ -74,29 +81,34 @@ pub fn verify_running_in_tuktuk(instruction_sysvar: AccountInfo, task_id: Pubkey
 
   // Verify that the next_task account matches the task being executed
   // The first account in the instruction should be the task account
-  require!(
-    !current_ix.accounts.is_empty(),
-    ErrorCode::InvalidCpiContext
-  );
+  require!(current_ix.accounts.len() > 3, ErrorCode::InvalidCpiContext);
   require_eq!(
     current_ix.accounts[3].pubkey,
     task_id,
     ErrorCode::InvalidCpiContext
   );
 
-  Ok(())
+  Ok(current_ix.accounts)
 }
 
 pub fn handler<'info>(
   ctx: Context<'_, '_, '_, 'info, DistributeV0<'info>>,
 ) -> Result<RunTaskReturnV0> {
-  verify_running_in_tuktuk(
+  let run_task_accounts = verify_running_in_tuktuk(
     ctx.accounts.instruction_sysvar.to_account_info(),
     ctx.accounts.mini_fanout.next_task,
   )?;
 
   let mini_fanout = &mut ctx.accounts.mini_fanout;
   let token_account = &ctx.accounts.token_account;
+
+  let now = Clock::get()?.unix_timestamp;
+  let next_time = next_time_after(&mini_fanout.schedule, now)?;
+  // A stored value above `next_time` cannot come from a past run. It is stale tail bytes or an
+  // old schedule. Ignore it.
+  if mini_fanout.next_distribution_at <= next_time {
+    require_gte!(now, mini_fanout.next_distribution_at, ErrorCode::TaskNotDue);
+  }
 
   // 1. Calculate total fixed payout and collect indices
   let mut total_fixed: u128 = 0;
@@ -207,8 +219,15 @@ pub fn handler<'info>(
     .collect::<Vec<_>>();
   let seeds_refs: Vec<&[u8]> = seeds_vec.iter().map(|v| v.as_slice()).collect();
   let seeds_slice: &[&[u8]] = &seeds_refs;
+  let mint = mini_fanout.mint;
   for (i, share) in mini_fanout.shares.iter_mut().enumerate() {
     let to_token_account = &mut ctx.remaining_accounts[i].to_account_info();
+    // An empty account at this address means only that the destination has no token account yet.
+    require_keys_eq!(
+      to_token_account.key(),
+      get_associated_token_address(&share.destination(), &mint),
+      ErrorCode::InvalidRecipient
+    );
     if payouts[i] > 0 {
       if to_token_account.data_is_empty() {
         share.total_owed += payouts[i];
@@ -234,6 +253,7 @@ pub fn handler<'info>(
     }
     share.total_dust = new_dusts[i] as u64;
   }
+  mini_fanout.next_distribution_at = next_time;
 
   // Pay min crank reward to task_queue from mini_fanout, if available
   let min_rent_exempt = Rent::get()?.minimum_balance(mini_fanout_info.data_len());
@@ -245,11 +265,13 @@ pub fn handler<'info>(
     min_rent_exempt,
     ErrorCode::BelowRentExempt
   );
+  let pre_task = mini_fanout.pre_task_to_queue()?;
+  // One crank reward for the next distribution, and a second only when it queues a pre task.
   let crank_rewards = ctx
     .accounts
     .task_queue
     .min_crank_reward
-    .checked_mul(2)
+    .checked_mul(if pre_task.is_some() { 2 } else { 1 })
     .ok_or(ErrorCode::ArithmeticError)?;
   if mini_fanout_info.lamports() - min_rent_exempt >= crank_rewards {
     mini_fanout.sub_lamports(crank_rewards)?;
@@ -272,8 +294,22 @@ pub fn handler<'info>(
   // one it accepted. The pre task slot is recorded only when a pre task takes it; the
   // fanout's own key is the sentinel for there being no next pre task.
   let self_key = mini_fanout.key();
-  let pre_task = mini_fanout.pre_task_to_queue()?;
   let free_task_base = mini_fanout.shares.len();
+  // tuktuk passes its free task accounts last, to `run_task_v0` and to each instruction the
+  // task runs. The accounts after the share accounts must be those accounts, in order.
+  let free_tasks = &ctx.remaining_accounts[free_task_base..];
+  require!(
+    !free_tasks.is_empty() && free_tasks.len() <= run_task_accounts.len(),
+    ErrorCode::InvalidCpiContext
+  );
+  let passed_free_tasks = &run_task_accounts[run_task_accounts.len() - free_tasks.len()..];
+  require!(
+    free_tasks
+      .iter()
+      .zip(passed_free_tasks)
+      .all(|(free_task, passed)| free_task.key() == passed.pubkey),
+    ErrorCode::InvalidCpiContext
+  );
   let free_task_at = |offset: usize| -> Result<Pubkey> {
     Ok(
       ctx
@@ -291,7 +327,6 @@ pub fn handler<'info>(
   };
 
   // Schedule next task via tuktuk CPI if funds available, else set next_task = Pubkey::default()
-  let next_time = get_next_time(mini_fanout)?;
   let compiled_tx = get_task_ix(mini_fanout)?;
   let mut tasks = vec![TaskReturnV0 {
     trigger: TriggerV0::Timestamp(next_time),
@@ -315,4 +350,57 @@ pub fn handler<'info>(
     tasks,
     accounts: vec![],
   })
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// `verify_running_in_tuktuk` in a transaction whose one instruction is a tuktuk
+  /// `run_task_v0` with these accounts. The bytes follow the layout of the instructions sysvar.
+  fn verify(accounts: &[Pubkey], task_id: Pubkey) -> Result<()> {
+    let mut data = vec![];
+    // One instruction, which starts after this count and its offset.
+    data.extend(1u16.to_le_bytes());
+    data.extend(4u16.to_le_bytes());
+    data.extend((accounts.len() as u16).to_le_bytes());
+    for account in accounts {
+      // Writable, not a signer.
+      data.push(0b10);
+      data.extend(account.to_bytes());
+    }
+    data.extend(tuktuk::ID.to_bytes());
+    data.extend(8u16.to_le_bytes());
+    data.extend([0x34, 0xb8, 0x27, 0x81, 0x7e, 0xf5, 0xb0, 0xed]);
+    // The index of the current instruction.
+    data.extend(0u16.to_le_bytes());
+
+    let mut lamports = 0;
+    let owner = Pubkey::default();
+    let instruction_sysvar = AccountInfo::new(
+      &IX_ID,
+      false,
+      false,
+      &mut lamports,
+      &mut data,
+      &owner,
+      false,
+      0,
+    );
+
+    verify_running_in_tuktuk(instruction_sysvar, task_id).map(|_| ())
+  }
+
+  #[test]
+  fn a_run_task_instruction_too_short_to_name_its_task_is_refused() {
+    let accounts: Vec<Pubkey> = (0..4).map(|_| Pubkey::new_unique()).collect();
+    verify(&accounts, accounts[3]).expect("the task is the fourth account");
+
+    for len in 0..4 {
+      assert_eq!(
+        verify(&accounts[..len], accounts[3]).unwrap_err(),
+        error!(ErrorCode::InvalidCpiContext)
+      );
+    }
+  }
 }

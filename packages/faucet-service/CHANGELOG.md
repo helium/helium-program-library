@@ -1,5 +1,15 @@
 # Change Log
 
+## 0.11.23
+
+### Patch Changes
+
+- Updated dependencies [5848f74]
+- Updated dependencies [982493b]
+- Updated dependencies [5383b18]
+  - @helium/idls@0.13.0
+  - @helium/spl-utils@0.16.1
+
 ## 0.11.22
 
 ### Patch Changes

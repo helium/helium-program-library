@@ -7,7 +7,7 @@ use lazy_distributor::{
   SetCurrentRewardsArgsV0,
 };
 
-use crate::SetCurrentRewardsWrapperArgsV1;
+use crate::{error::ErrorCode, SetCurrentRewardsWrapperArgsV1};
 
 #[derive(Accounts)]
 #[instruction(args: SetCurrentRewardsWrapperArgsV1)]
@@ -25,6 +25,7 @@ pub struct SetCurrentRewardsWrapperV2<'info> {
   // This endpoint then verifies the connection of that key_to_asset to the recipient asset.
   #[account(
     constraint = key_to_asset.asset == recipient.asset,
+    constraint = key_to_asset.dao == crate::HELIUM_DAO @ ErrorCode::InvalidDao,
   )]
   pub key_to_asset: Box<Account<'info, KeyToAssetV0>>,
 

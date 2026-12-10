@@ -23,7 +23,8 @@ export interface Database {
   getRewardableEntities(
     wallet: PublicKey,
     limit: number,
-    batchNumber?: number
+    batchNumber?: number,
+    createIfMissing?: boolean
   ): Promise<{
     entities: Pick<RewardableEntity, "keyToAsset">[];
     nextBatchNumber: number;
@@ -31,12 +32,25 @@ export interface Database {
   getRewardableEntitiesByDestination(
     destination: PublicKey,
     limit: number,
-    batchNumber?: number
+    batchNumber?: number,
+    createIfMissing?: boolean
   ): Promise<{
     entities: Pick<RewardableEntity, "keyToAsset">[];
     nextBatchNumber: number;
   }>;
+  getKeyToAsset(
+    address: PublicKey,
+    dao: PublicKey
+  ): Promise<KeyToAssetRecord | null>;
 }
+
+export type KeyToAssetRecord = {
+  address: string;
+  dao: string;
+  asset: string;
+  entityKey: Buffer;
+  encodedEntityKey: string | null;
+};
 
 export type KeyToAssetV0 =
   anchor.IdlAccounts<HeliumEntityManager>["keyToAssetV0"] & {

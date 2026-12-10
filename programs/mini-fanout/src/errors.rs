@@ -34,4 +34,6 @@ pub enum ErrorCode {
   RentRefundAccountMissing,
   #[msg("The rent refund of the task is not writable")]
   RentRefundAccountNotWritable,
+  #[msg("Recipient is not the associated token account of the share destination")]
+  InvalidRecipient,
 }

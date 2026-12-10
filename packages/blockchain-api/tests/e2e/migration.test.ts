@@ -863,9 +863,8 @@ describe("migration", () => {
 
     // Hotspot with split: fee payer acts as namespace signer (signed server-side),
     // source wallet signs as cNFT owner and old fanout owner. No destination
-    // signing needed. The new-fanout group (init + fund + schedule) is fee
-    // payer only, but the batcher packs groups greedily, so whether it lands
-    // in its own tx depends on instruction sizes.
+    // signing needed. The new-fanout group (init + fund + schedule) also
+    // needs the source signature, so every tx needs the source.
     const migrationTxs = result.transactionData.transactions.filter(
       (t: any) => t.metadata?.type !== "jito_tip"
     );
@@ -873,9 +872,8 @@ describe("migration", () => {
     // Pin each tx's signer set rather than an aggregate. An existential over
     // the batch still passes when a regression drops "source" from the cNFT
     // transfer, as long as some other tx in the batch still requires it.
-    // Every tx here is either source-signed or fee-payer-only, so assert
-    // exactly that. Joined to a string because chai's oneOf does not
-    // deep-compare arrays.
+    // Every tx here needs exactly the source signature, so assert that.
+    // Joined to a string because the signer lists are arrays.
     const signerSets = migrationTxs.map((t: any) =>
       (t.metadata?.signers ?? []).join(",")
     );
@@ -883,9 +881,8 @@ describe("migration", () => {
       expect(t.metadata?.type).to.equal("migration");
     }
     for (const s of signerSets) {
-      expect(s).to.be.oneOf(["source", ""]);
+      expect(s).to.equal("source");
     }
-    expect(signerSets).to.include("source");
 
     // Sign and submit — fee payer already signed server-side
     await signAndSubmitTransactionData(

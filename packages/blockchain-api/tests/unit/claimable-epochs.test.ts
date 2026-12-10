@@ -3,6 +3,7 @@ import BN from "bn.js";
 import { expect } from "chai";
 import { describe, it } from "mocha";
 import {
+  epochUnclaimableReason,
   getClaimableEpochRange,
   isEpochInfoIssued,
   summarizeClaimableEpochs,
@@ -235,10 +236,7 @@ describe("isEpochInfoIssued", () => {
 
   it("waits for the DAO to finish issuing on HNT-era epochs", () => {
     // #given this sub-DAO issued but the other has not, so the DAO is not done
-    const halfway = {
-      doneIssuingRewards: false,
-      delegationRewardsIssued: new BN(1),
-    };
+    const halfway = { doneIssuingRewards: false };
     // #then claim_rewards_v1 would fail with EpochNotClosed, so not issued
     expect(
       isEpochInfoIssued({ subDaoEpochInfo: issuedSubDao, daoEpochInfo: halfway })
@@ -271,5 +269,54 @@ describe("isEpochInfoIssued", () => {
     expect(
       isEpochInfoIssued({ subDaoEpochInfo: null, daoEpochInfo: null })
     ).to.eq(false);
+  });
+});
+
+describe("epochUnclaimableReason", () => {
+  const issuedSubDao = {
+    rewardsIssuedAt: new BN(UNIX_NOW),
+    hntRewardsIssued: new BN(1),
+  };
+
+  it("gives no reason for an HNT-era epoch done issuing with no delegation rewards", () => {
+    // #given the DAO is done issuing the epoch with no delegation rewards
+    const noDelegationRewards = {
+      doneIssuingRewards: true,
+      delegationRewardsIssued: new BN(0),
+    };
+    // #then claim_rewards_v1 marks it claimed and pays nothing
+    expect(
+      epochUnclaimableReason({
+        subDaoEpochInfo: issuedSubDao,
+        daoEpochInfo: noDelegationRewards,
+      })
+    ).to.eq(null);
+    expect(
+      isEpochInfoIssued({
+        subDaoEpochInfo: issuedSubDao,
+        daoEpochInfo: noDelegationRewards,
+      })
+    ).to.eq(true);
+  });
+
+  it("names an epoch the DAO is not done issuing as unissued", () => {
+    expect(
+      epochUnclaimableReason({
+        subDaoEpochInfo: issuedSubDao,
+        daoEpochInfo: { doneIssuingRewards: false },
+      })
+    ).to.eq("unissued");
+    expect(
+      epochUnclaimableReason({ subDaoEpochInfo: null, daoEpochInfo: null })
+    ).to.eq("unissued");
+  });
+
+  it("gives no reason for an epoch a claim can pass", () => {
+    expect(
+      epochUnclaimableReason({
+        subDaoEpochInfo: issuedSubDao,
+        daoEpochInfo: { doneIssuingRewards: true },
+      })
+    ).to.eq(null);
   });
 });

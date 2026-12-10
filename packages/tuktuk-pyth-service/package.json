@@ -6,7 +6,7 @@
     "registry": "https://registry.npmjs.org/"
   },
   "license": "Apache-2.0",
-  "version": "0.11.26",
+  "version": "0.11.27",
   "description": "API for helium vote",
   "repository": {
     "type": "git",
@@ -29,7 +29,8 @@
     "precommit": "npx git-format-staged -f 'prettier --ignore-unknown --stdin --stdin-filepath \"{}\"' .",
     "build": "tsc -p tsconfig.build.json",
     "start": "node lib/esm/index.js",
-    "dev": "ts-node-dev --respawn --project tsconfig.cjs.json src/index.ts"
+    "dev": "ts-node-dev --respawn --project tsconfig.cjs.json src/index.ts",
+    "test": "mocha \"tests/**/*.test.ts\""
   },
   "dependencies": {
     "@anchor-lang/core": "^0.31.2",
@@ -38,8 +39,8 @@
     "@helium/hpl-crons-sdk": "workspace:^",
     "@helium/idls": "workspace:^",
     "@helium/spl-utils": "workspace:^",
-    "@helium/tuktuk-idls": "^0.1.1",
-    "@helium/tuktuk-sdk": "^0.1.1",
+    "@helium/tuktuk-idls": "^0.1.2",
+    "@helium/tuktuk-sdk": "^0.1.2",
     "@pythnetwork/hermes-client": "^3.1.0",
     "@pythnetwork/price-service-sdk": "^1.9.0",
     "@pythnetwork/pyth-solana-receiver": "^0.14.0",
@@ -52,10 +53,16 @@
     "tweetnacl": "^1.0.3"
   },
   "devDependencies": {
+    "@swc-node/register": "^1.11.1",
+    "@swc/core": "^1.13.5",
     "@types/bn.js": "^5.1.1",
+    "@types/chai": "^4.3.0",
     "@types/lodash": "^4.17.6",
+    "@types/mocha": "^9.0.0",
     "@types/pg": "^8.15.5",
+    "chai": "^4.3.4",
     "git-format-staged": "^2.1.3",
+    "mocha": "^9.0.3",
     "ts-loader": "^9.2.3",
     "ts-node": "^10.9.1",
     "ts-node-dev": "^2.0.0",

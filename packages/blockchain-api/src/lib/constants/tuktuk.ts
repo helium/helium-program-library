@@ -1,4 +1,8 @@
-import { env } from "@/lib/env";
+import { getCluster } from "@/lib/solana";
+import {
+  HNT_REWARDS_ORACLE_URL,
+  HNT_REWARDS_ORACLE_URL_DEVNET,
+} from "@helium/hpl-crons-sdk";
 import { PublicKey } from "@solana/web3.js";
 
 export const TASK_QUEUE_ID = new PublicKey(
@@ -8,4 +12,8 @@ export const TASK_QUEUE_ID = new PublicKey(
 
 /** Remote pre-task URL a mini fanout queues; its length sizes the fanout and its pre task. */
 export const preTaskUrl = (assetId: string) =>
-  `${env.ORACLE_URL}/v1/tuktuk/asset/${assetId}`;
+  `${
+    getCluster() === "devnet"
+      ? HNT_REWARDS_ORACLE_URL_DEVNET
+      : HNT_REWARDS_ORACLE_URL
+  }/v1/tuktuk/asset/${assetId}`;

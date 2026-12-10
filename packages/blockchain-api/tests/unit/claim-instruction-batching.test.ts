@@ -50,7 +50,7 @@ const makeCountingConnection = () => {
   return { connection, state };
 };
 
-const stubHsdProgram = () =>
+const stubHsdProgram = (claimedEpochs: number[] = []) =>
   ({
     account: {
       subDaoV0: {
@@ -76,18 +76,30 @@ const stubHsdProgram = () =>
       },
     },
     methods: {
-      claimRewardsV0: () => ({
-        accountsStrict: () => ({
-          instruction: async () =>
-            new TransactionInstruction({
-              programId: NOOP_PROGRAM,
-              keys: [],
-              data: Buffer.alloc(0),
-            }),
-        }),
-      }),
+      claimRewardsV0: ({ epoch }: { epoch: BN }) => {
+        claimedEpochs.push(epoch.toNumber());
+        return {
+          accountsStrict: () => ({
+            instruction: async () =>
+              new TransactionInstruction({
+                programId: NOOP_PROGRAM,
+                keys: [],
+                data: Buffer.alloc(0),
+              }),
+          }),
+        };
+      },
     },
   }) as unknown as Parameters<typeof buildClaimInstructions>[0]["hsdProgram"];
+
+const stubVsrProgram = (timeOffset: BN = new BN(0)) =>
+  ({
+    account: {
+      registrar: {
+        fetch: async () => ({ timeOffset }),
+      },
+    },
+  }) as unknown as Parameters<typeof buildClaimInstructions>[0]["vsrProgram"];
 
 /**
  * A delegated position whose whole bitmap window is unclaimed, so it
@@ -128,6 +140,7 @@ describe("buildClaimInstructions epoch-info fetching", () => {
       walletPubkey: WALLET,
       connection,
       hsdProgram: stubHsdProgram(),
+      vsrProgram: stubVsrProgram(),
     });
 
     // #then the epochs span more than one batch, and every epoch-info read was
@@ -138,5 +151,30 @@ describe("buildClaimInstructions epoch-info fetching", () => {
       state.maxInFlight,
       "epoch-info chunks were fetched one after another",
     ).to.equal(state.calls);
+  });
+});
+
+describe("buildClaimInstructions registrar clock", () => {
+  it("claims up to the epoch before the registrar clock, not the cluster clock", async () => {
+    // #given a cluster clock at epoch N and a registrar that is k epochs ahead
+    const OFFSET_EPOCHS = 4;
+    const claimedEpochs: number[] = [];
+    const position = positionWithFullWindow(Keypair.generate().publicKey);
+    position.delegatedPosition.lastClaimedEpoch = new BN(CURRENT_EPOCH - 3);
+    const { connection } = makeCountingConnection();
+
+    // #when the claim instructions are built
+    await buildClaimInstructions({
+      positions: [position],
+      walletPubkey: WALLET,
+      connection,
+      hsdProgram: stubHsdProgram(claimedEpochs),
+      vsrProgram: stubVsrProgram(new BN(OFFSET_EPOCHS * EPOCH_LENGTH)),
+    });
+
+    // #then the claims run through epoch N+k-1
+    expect(Math.max(...claimedEpochs)).to.equal(
+      CURRENT_EPOCH + OFFSET_EPOCHS - 1,
+    );
   });
 });

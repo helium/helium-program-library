@@ -72,6 +72,27 @@ export const issueDataOnlyHotspot =
       } catch {
         throw errors.BAD_REQUEST({ message: "Invalid gateway public key" });
       }
+      // The hotspot is issued to the wallet, so the add-gateway the gateway
+      // signed has to name that wallet as its owner.
+      if (!addGateway.owner?.length) {
+        throw errors.BAD_REQUEST({
+          message: "Add-gateway transaction is missing the owner",
+        });
+      }
+      let addGatewayOwner: string;
+      try {
+        addGatewayOwner = bs58.encode(
+          Address.fromBin(Buffer.from(addGateway.owner)).publicKey
+        );
+      } catch {
+        throw errors.BAD_REQUEST({ message: "Invalid add-gateway owner" });
+      }
+      if (addGatewayOwner !== walletAddress) {
+        throw errors.BAD_REQUEST({
+          message:
+            "Add-gateway owner does not match wallet. Create a new add-gateway transaction with this wallet as its owner.",
+        });
+      }
 
       const program = await init(provider);
       const dao = daoKey(HNT_MINT)[0];

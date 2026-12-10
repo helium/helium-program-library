@@ -1,20 +1,14 @@
 import cors from "@fastify/cors";
 import fastifyStatic from "@fastify/static";
-import { organizationKey } from "@helium/organization-sdk";
-import { createMemoInstruction } from "@solana/spl-memo";
 import { DuneClient } from "@duneanalytics/client-sdk";
 import {
   createAtaAndTransferInstructions,
-  HNT_MINT,
   IOT_MINT,
   MOBILE_MINT,
 } from "@helium/spl-utils";
 import {
   getPositionKeysForOwner,
   init,
-  positionKey,
-  proxyVoteMarkerKey,
-  voteMarkerKey,
 } from "@helium/voter-stake-registry-sdk";
 import Fastify, { FastifyInstance } from "fastify";
 import fs from "fs";
@@ -27,19 +21,14 @@ import {
   Proxy,
   ProxyAssignment,
   ProxyRegistrar,
+  ProxyVoteCount,
   VoteMarker,
   Registrar,
   sequelize,
   setRelations,
 } from "./model";
 import { cloneRepo, readProxiesAndUpsert } from "./repo";
-import { Connection, PublicKey, TransactionInstruction } from "@solana/web3.js";
-import {
-  compileTransaction,
-  customSignerKey,
-  RemoteTaskTransactionV0,
-} from "@helium/tuktuk-sdk";
-import { sign } from "tweetnacl";
+import { Connection, PublicKey } from "@solana/web3.js";
 import {
   getPrograms,
   provider,
@@ -52,15 +41,9 @@ import {
   stateControllerProgram,
 } from "./solana";
 import NodeCache from "node-cache";
-import BN from "bn.js";
-import { SystemProgram } from "@solana/web3.js";
 import { subDaoKey } from "@helium/helium-sub-daos-sdk";
-
-const ORG_IDS = {
-  [HNT_MINT.toBase58()]: organizationKey("Helium")[0].toBase58(),
-  [MOBILE_MINT.toBase58()]: organizationKey("Helium MOBILE")[0].toBase58(),
-  [IOT_MINT.toBase58()]: organizationKey("Helium IOT")[0].toBase58(),
-};
+import { allowedTaskQueues, urlOrigins } from "@helium/hpl-crons-sdk";
+import { ORG_IDS, registerProxyVote } from "./proxyVoteRoute";
 
 export const server: FastifyInstance = Fastify({
   logger: true,
@@ -550,206 +533,35 @@ server.get<{
   )[0].map(deepCamelCaseKeys);
 });
 
-const HNT_REGISTRAR = new PublicKey(
-  "BMnWRWZrWqb6JMKznaDqNxWaWAHoaTzVabM6Qwyh3WKz"
+// Origins of the proxy vote task URLs. start() fails when none is set.
+const PROXY_VOTE_URL_ORIGINS = urlOrigins(
+  process.env.PROXY_VOTE_URL_ORIGINS,
+  "PROXY_VOTE_URL_ORIGINS"
 );
-const HELIUM_PROXY_CONFIG = new PublicKey(
-  "ADWefNt1foP9YJamZFjcUwuMUanw29bEhtsHBEbfKpWZ"
+// The most vote changes this service counts for one position on one proposal.
+// start() fails when it is not an integer of 1 or more.
+const MAX_PROXY_COUNTS_PER_POSITION = Number(
+  process.env.MAX_PROXY_COUNTS_PER_POSITION || 3
 );
-const MAX_VOTES_PER_TASK = 1;
-const MARKERS_TO_CHECK = 10;
-
-server.post<{
-  Params: { proposal: string; wallet: string };
-  Body: { task_queue: string; task: string; task_queued_at: number };
-}>("/v1/proposals/:proposal/proxy-vote/:wallet", async (request, reply) => {
-  const proposal = new PublicKey(request.params.proposal);
-  const wallet = new PublicKey(request.params.wallet);
-  await getPrograms();
-
-  const taskQueue = new PublicKey(request.body.task_queue);
-  const task = new PublicKey(request.body.task);
-  const taskQueuedAt = new BN(request.body.task_queued_at);
-  const taskQueueAcc = await tuktukProgram.account.taskQueueV0.fetch(taskQueue);
-  const proxyVoteMarker = proxyVoteMarkerKey(wallet, proposal)[0];
-  const choices = (
-    await voterStakeRegistryProgram.account.proxyMarkerV0.fetch(proxyVoteMarker)
-  ).choices;
-  const proposalAccount = await proposalProgram.account.proposalV0.fetch(
-    proposal
-  );
-  const proposalConfig = await proposalProgram.account.proposalConfigV0.fetch(
-    proposalAccount.proposalConfig
-  );
-  const resolutionSettingsAccount =
-    await stateControllerProgram.account.resolutionSettingsV0.fetch(
-      proposalConfig.stateController
-    );
-  const endTs = proposalAccount.state.resolved
-    ? new BN(proposalAccount.state.resolved.endTs)
-    : new BN(proposalAccount.state.voting!.startTs).add(
-        resolutionSettingsAccount.settings.nodes.find(
-          (node) => typeof node.offsetFromStartTs !== "undefined"
-        )?.offsetFromStartTs?.offset ?? new BN(0)
-      );
-  try {
-    const needsVoteRaw = (
-      await sequelize.query(`
-            SELECT
-              pa.asset,
-              pa.address as proxy_assignment,
-              dp.address as delegated_position
-            FROM proxy_assignments pa
-            JOIN positions p ON p.mint = pa.asset AND p.registrar = '${HNT_REGISTRAR.toBase58()}'
-            LEFT OUTER JOIN vote_markers vm ON vm.mint = pa.asset AND (
-              vm.registrar = '${HNT_REGISTRAR.toBase58()}' AND vm.proposal = '${proposal.toBase58()}'
-            )
-            LEFT OUTER JOIN delegated_positions dp ON dp.mint = pa.asset
-            WHERE pa.proxy_config = '${HELIUM_PROXY_CONFIG.toBase58()}' AND pa.voter = '${wallet.toBase58()}' AND pa.index > 0 AND pa.expiration_time > FLOOR(EXTRACT(EPOCH FROM CURRENT_TIMESTAMP)) AND (
-              vm is NULL
-              OR (
-                vm.proxy_index >= pa.index AND
-                (
-                  NOT vm.choices <@ ARRAY[${choices.join(",")}]::integer[] OR
-                  NOT vm.choices @> ARRAY[${choices.join(",")}]::integer[]
-                )
-              )
-            )
-            LIMIT ${MARKERS_TO_CHECK}
-          `)
-    )[0].map(deepCamelCaseKeys);
-
-    // Check against the RPC as it's more up-to-date
-    let needsVote: any[] = [];
-    for (const vote of needsVoteRaw) {
-      if (needsVote.length >= MAX_VOTES_PER_TASK) {
-        break;
-      }
-      const marker = voteMarkerKey(new PublicKey(vote.asset), proposal)[0];
-      const markerAccount =
-        await voterStakeRegistryProgram.account.voteMarkerV0.fetchNullable(
-          marker
-        );
-      if (!markerAccount || !arrayEquals(markerAccount.choices, choices)) {
-        needsVote.push(vote);
-      }
-    }
-
-    if (needsVote.length === 0 && needsVoteRaw.length === MARKERS_TO_CHECK) {
-      reply.code(503).send({
-        error: "Service Unavailable",
-        message:
-          "Indexer is still processing recent transactions, please retry later",
-      });
-      return;
-    }
-
-    const [pdaWallet, bump] = customSignerKey(taskQueue, [
-      Buffer.from("vote_payer"),
-      wallet.toBuffer(),
-    ]);
-    const bumpBuffer = Buffer.alloc(1);
-    bumpBuffer.writeUint8(bump);
-    let instructions: TransactionInstruction[] = [];
-    // Done end the task chain.
-    if (needsVote.length === 0) {
-      instructions.push(
-        createMemoInstruction(
-          `Voting done for voter ${wallet.toBase58()} proposal ${proposal.toBase58()}`,
-          [pdaWallet]
-        )
-      );
-    } else {
-      instructions.push(
-        // Fund the next crank turn
-        SystemProgram.transfer({
-          fromPubkey: pdaWallet,
-          toPubkey: task,
-          lamports:
-            2 * taskQueueAcc.minCrankReward.toNumber() * needsVote.length,
-        }),
-        // Count as many votes as possible
-        ...(
-          await Promise.all(
-            needsVote.map(async (vote) => {
-              const instructions: TransactionInstruction[] = [];
-              const {
-                instruction: countIx,
-                pubkeys: { marker, position },
-              } = await voterStakeRegistryProgram.methods
-                .countProxyVoteV0()
-                .accountsPartial({
-                  payer: pdaWallet,
-                  proxyMarker: proxyVoteMarker,
-                  voter: wallet,
-                  proxyAssignment: new PublicKey(vote.proxyAssignment),
-                  registrar: HNT_REGISTRAR,
-                  position: positionKey(new PublicKey(vote.asset))[0],
-                  proposal,
-                  proposalConfig: proposalAccount.proposalConfig,
-                  stateController: proposalConfig.stateController,
-                  onVoteHook: proposalConfig.onVoteHook,
-                })
-                .prepare();
-              instructions.push(countIx);
-              const closeIx = await hplCronsProgram.methods
-                .requeueRelinquishExpiredVoteMarkerV0({
-                  triggerTs: endTs,
-                })
-                .accounts({
-                  marker: marker!,
-                  position: position!,
-                })
-                .instruction();
-              instructions.push(closeIx);
-              return instructions;
-            })
-          )
-        ).flat(),
-        // Requeue ourselves
-        await hplCronsProgram.methods
-          .requeueProxyVoteV0()
-          .accountsPartial({
-            marker: proxyVoteMarker,
-          })
-          .instruction()
-      );
-    }
-
-    const { transaction, remainingAccounts } = await compileTransaction(
-      instructions,
-      [[Buffer.from("vote_payer"), wallet.toBuffer(), bumpBuffer]]
-    );
-    const remoteTx = new RemoteTaskTransactionV0({
-      task,
-      taskQueuedAt,
-      transaction: {
-        ...transaction,
-        accounts: remainingAccounts.map((acc) => acc.pubkey),
-      },
-    });
-    const serialized = await RemoteTaskTransactionV0.serialize(
-      tuktukProgram.coder.accounts,
-      remoteTx
-    );
-    const resp = {
-      transaction: serialized.toString("base64"),
-      signature: Buffer.from(
-        sign.detached(Uint8Array.from(serialized), keypair.secretKey)
-      ).toString("base64"),
-      remaining_accounts: remainingAccounts.map((acc) => ({
-        pubkey: acc.pubkey.toBase58(),
-        is_signer: acc.isSigner,
-        is_writable: acc.isWritable,
-      })),
+registerProxyVote(server, {
+  getPrograms: async () => {
+    await getPrograms();
+    return {
+      tuktukProgram,
+      proposalProgram,
+      voterStakeRegistryProgram,
+      hplCronsProgram,
+      stateControllerProgram,
     };
-    reply.status(200).send(resp);
-  } catch (err) {
-    console.error(err);
-    reply.status(500).send({
-      message: "Request failed",
-    });
-  }
+  },
+  keypair,
+  sequelize,
+  allowedQueues: allowedTaskQueues(process.env.PROXY_VOTE_TASK_QUEUES),
+  allowedOrigins: PROXY_VOTE_URL_ORIGINS,
+  maxVotingPeriodSecs: Number(
+    process.env.MAX_VOTING_PERIOD_SECS || 30 * 24 * 60 * 60
+  ),
+  maxProxyCountsPerPosition: MAX_PROXY_COUNTS_PER_POSITION,
 });
 
 function deepCamelCaseKeys(obj: any): any {
@@ -773,8 +585,20 @@ function deepCamelCaseKeys(obj: any): any {
 const MODIFY_DB = (process.env.MODIFY_DB || "true") === "true";
 const start = async () => {
   try {
+    if (PROXY_VOTE_URL_ORIGINS.length === 0) {
+      throw new Error("PROXY_VOTE_URL_ORIGINS is not set");
+    }
+    if (
+      !Number.isInteger(MAX_PROXY_COUNTS_PER_POSITION) ||
+      MAX_PROXY_COUNTS_PER_POSITION < 1
+    ) {
+      throw new Error(
+        "MAX_PROXY_COUNTS_PER_POSITION must be an integer of 1 or more"
+      );
+    }
     await ProxyRegistrar.sync({ alter: MODIFY_DB });
     await Proxy.sync({ alter: MODIFY_DB });
+    await ProxyVoteCount.sync();
     const port = process.env.PORT ? Number(process.env.PORT) : 8081;
     await server.listen({
       port,
@@ -808,19 +632,4 @@ const start = async () => {
 // port, cloning the proxies repo, or reaching Solana.
 if (process.env.NODE_ENV !== "test") {
   start();
-}
-
-function arrayEquals(choices: number[], choices1: number[]) {
-  if (choices.length !== choices1.length) return false;
-
-  // Sort both arrays to normalize order
-  const sorted1 = [...choices].sort((a, b) => a - b);
-  const sorted2 = [...choices1].sort((a, b) => a - b);
-
-  // Compare sorted arrays
-  for (let i = 0; i < sorted1.length; i++) {
-    if (sorted1[i] !== sorted2[i]) return false;
-  }
-
-  return true;
 }

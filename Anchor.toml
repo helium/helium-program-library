@@ -71,6 +71,12 @@ startup_wait = 20000
 address = "tuktukUrfhXT6ZT77QTU8RQtvgL967uRuVagWF57zVA"  # tuktuk
 program = "accounts/tuktukUrfhXT6ZT77QTU8RQtvgL967uRuVagWF57zVA.so"
 
+# The cron program of the tuktuk repo (programs/cron). The dump is the mainnet build
+# of cron 0.3.3 (deployed 2026-10-22, slot 460133337).
+[[test.genesis]]
+address = "cronAjRZnJn3MTP3B9kE62NWDrjSuAPVXf9c4hu4grM"  # cron
+program = "accounts/cronAjRZnJn3MTP3B9kE62NWDrjSuAPVXf9c4hu4grM.so"
+
 [[test.genesis]]
 address = "metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s"  # token-metadata
 program = "accounts/metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s.so"
@@ -124,7 +130,7 @@ bind_address = "127.0.0.1"
 
 [[test.validator.account]]
 address = "HGBovqKte26DbEMBma3T1TvvdmAFYSSgjncRoKECqfXq"  # tuktuk config
-filename = "accounts/HGBovqKte26DbEMBma3T1TvvdmAFYSSgjncRoKECqfXq.json"
+filename = "tests/fixtures/tuktuk-config-next-queue-14.json"
 
 [[test.validator.account]]
 address = "GkUxZMcw2RbwZ64VL3MvBtYNV8zim3y7UfzabFTybAUJ"  # tuktuk-idl

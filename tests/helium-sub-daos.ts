@@ -8,15 +8,17 @@ import {
   toNumber,
 } from "@helium/spl-utils";
 import { getMint } from "@solana/spl-token";
-import { ComputeBudgetProgram, Keypair } from "@solana/web3.js";
+import { ComputeBudgetProgram, Keypair, PublicKey } from "@solana/web3.js";
 import { BN } from "bn.js";
 import { expect } from "chai";
 import { notEmittedKey, notEmittedCounterKey } from "@helium/no-emit-sdk";
 import {
   currentEpoch,
+  delegatedPositionKey,
   subDaoEpochInfoKey,
 } from "../packages/helium-sub-daos-sdk/src";
 import { initTestDao, initTestSubdao } from "./utils/daos";
+import { burnDataCredits } from "./utils/data-credits";
 import {
   EPOCH_REWARDS,
   EPOCH_REWARDS_PLUS_NET_EMISSIONS,
@@ -206,6 +208,178 @@ describe("helium-sub-daos", () => {
       expect(firstEpoch.daoEpochInfoAcc.currentHntSupply.toString()).to.eq(
         new BN(supply.toString()).add(new BN(expectedRewards)).toString(),
       );
+    });
+
+    it("issues rewards for an epoch with no delegated veHNT", async () => {
+      const { subDao: otherSubDao } = await initTestSubdao({
+        hsdProgram: ctx.program,
+        provider,
+        authority: me,
+        dao: ctx.dao,
+      });
+      const subDaos = [ctx.subDao, otherSubDao];
+      const epoch = currentEpoch(
+        new BN(Number(await getUnixTimestamp(provider))),
+      );
+
+      for (const subDao of subDaos) {
+        await ctx.program.methods
+          .calculateUtilityScoreV0({ epoch })
+          .preInstructions([
+            ComputeBudgetProgram.setComputeUnitLimit({ units: 400000 }),
+          ])
+          .accountsPartial({ subDao, dao: ctx.dao, hntPriceOracle: null })
+          .rpc({ skipPreflight: true });
+      }
+
+      for (const subDao of subDaos) {
+        const method = ctx.program.methods
+          .issueRewardsV0({ epoch })
+          .accountsPartial({
+            subDao,
+            supplementVault: null,
+            councilVault: null,
+          });
+        const { subDaoEpochInfo, prevSubDaoEpochInfo } = await method.pubkeys();
+        await method.rpc({ skipPreflight: true });
+
+        const { previousPercentage } =
+          await ctx.program.account.subDaoEpochInfoV0.fetch(subDaoEpochInfo!);
+        const prev = await ctx.program.account.subDaoEpochInfoV0.fetch(
+          prevSubDaoEpochInfo!,
+        );
+        // Each of the two sub-DAOs starts with half of u32::MAX.
+        expect(prev.previousPercentage).to.eq(2147483647);
+        expect(previousPercentage).to.eq(prev.previousPercentage);
+      }
+    });
+
+    it("claims an epoch with no delegation rewards, then changes the delegation", async () => {
+      const { position } = await createPosition(
+        ctx.vsrProgram,
+        provider,
+        ctx.registrar,
+        ctx.hntMint,
+        { lockupPeriods: 183, lockupAmount: 100 },
+        ctx.positionAuthorityKp,
+      );
+      await ctx.program.methods
+        .delegateV0()
+        .accountsPartial({
+          position,
+          subDao: ctx.subDao,
+          positionAuthority: ctx.positionAuthorityKp.publicKey,
+        })
+        .signers([ctx.positionAuthorityKp])
+        .rpc({ skipPreflight: true });
+      await ctx.program.methods
+        .updateDaoV0({
+          authority: null,
+          emissionSchedule: null,
+          hstEmissionSchedule: null,
+          hstPool: null,
+          netEmissionsCap: null,
+          proposalNamespace: null,
+          delegatorRewardsPercent: new BN(0),
+          rewardsEscrow: null,
+        })
+        .accountsPartial({ dao: ctx.dao })
+        .rpc({ skipPreflight: true });
+
+      // The epoch after the delegation is scored and issued with no delegation rewards.
+      const epoch = currentEpoch(
+        new BN(Number(await getUnixTimestamp(provider))),
+      ).add(new BN(1));
+      await ctx.vsrProgram.methods
+        .setTimeOffsetV0(new BN(EPOCH_LENGTH))
+        .accountsPartial({ registrar: ctx.registrar })
+        .rpc({ skipPreflight: true });
+      await ctx.program.methods
+        .calculateUtilityScoreV0({ epoch })
+        .preInstructions([
+          ComputeBudgetProgram.setComputeUnitLimit({ units: 400000 }),
+        ])
+        .accountsPartial({
+          subDao: ctx.subDao,
+          dao: ctx.dao,
+          hntPriceOracle: null,
+        })
+        .rpc({ skipPreflight: true });
+      await ctx.program.methods
+        .issueRewardsV0({ epoch })
+        .accountsPartial({
+          subDao: ctx.subDao,
+          supplementVault: null,
+          councilVault: null,
+        })
+        .rpc({ skipPreflight: true });
+
+      // Once that epoch is over, the position must claim it to change its delegation.
+      await ctx.vsrProgram.methods
+        .setTimeOffsetV0(new BN(EPOCH_LENGTH * 2))
+        .accountsPartial({ registrar: ctx.registrar })
+        .rpc({ skipPreflight: true });
+      const { subDao: newSubDao } = await initTestSubdao({
+        hsdProgram: ctx.program,
+        provider,
+        authority: me,
+        dao: ctx.dao,
+        epochRewards: 100,
+        numTokens: new BN(0),
+      });
+      const changeDelegation = () =>
+        ctx.program.methods
+          .changeDelegationV0()
+          .accountsPartial({
+            position,
+            oldSubDao: ctx.subDao,
+            subDao: newSubDao,
+            positionAuthority: ctx.positionAuthorityKp.publicKey,
+          })
+          .signers([ctx.positionAuthorityKp])
+          .rpc();
+      await expect(changeDelegation()).to.eventually.be.rejectedWith(
+        "Error Code: ClaimBeforeChangeDelegation",
+      );
+
+      const claim = ctx.program.methods
+        .claimRewardsV1({ epoch })
+        .accountsPartial({
+          position,
+          subDao: ctx.subDao,
+          payer: ctx.positionAuthorityKp.publicKey,
+          positionAuthority: ctx.positionAuthorityKp.publicKey,
+        })
+        .signers([ctx.positionAuthorityKp]);
+      const { daoEpochInfo, delegatorAta, delegatedPosition } =
+        await claim.pubkeys();
+      const daoEpochInfoAcc = await ctx.program.account.daoEpochInfoV0.fetch(
+        daoEpochInfo!,
+      );
+      expect(daoEpochInfoAcc.delegationRewardsIssued.toNumber()).to.eq(0);
+      expect(daoEpochInfoAcc.doneIssuingRewards).to.be.true;
+      const { value: before } =
+        await provider.connection.getTokenAccountBalance(delegatorAta!);
+      await claim.rpc({ skipPreflight: true });
+
+      const { value: after } = await provider.connection.getTokenAccountBalance(
+        delegatorAta!,
+      );
+      expect(after.amount).to.eq(before.amount);
+      const delegatedPositionAcc =
+        await ctx.program.account.delegatedPositionV0.fetch(delegatedPosition!);
+      expect(delegatedPositionAcc.lastClaimedEpoch.toString()).to.eq(
+        epoch.toString(),
+      );
+
+      await changeDelegation();
+      expect(
+        (
+          await ctx.program.account.delegatedPositionV0.fetch(
+            delegatedPosition!,
+          )
+        ).subDao.toBase58(),
+      ).to.eq(newSubDao.toBase58());
     });
 
     describe("backstop ceiling", () => {
@@ -732,6 +906,621 @@ describe("helium-sub-daos", () => {
         expect(genesisEndEpoch.vehntInClosingPositions.toNumber()).to.eq(0);
       });
 
+      it("does not extend a delegation in its old closing epoch", async () => {
+        const { proxyConfig } = await ctx.vsrProgram.account.registrar.fetch(
+          ctx.registrar,
+        );
+        const setSeasonEnd = async (end: BN) => {
+          await ctx.proxyProgram.methods
+            .updateProxyConfigV0({
+              maxProxyTime: null,
+              seasons: [
+                {
+                  start: new BN(0),
+                  end,
+                },
+              ],
+            })
+            .accountsPartial({
+              proxyConfig,
+              authority: me,
+            })
+            .rpc({ skipPreflight: true });
+        };
+
+        // The season ends at the middle of an epoch, so the delegation expires inside its closing epoch.
+        const startTs = Number(await getUnixTimestamp(provider));
+        const closingEpochStart =
+          (Math.floor(startTs / EPOCH_LENGTH) + 3) * EPOCH_LENGTH;
+        const seasonEnd = new BN(closingEpochStart + EPOCH_LENGTH / 2);
+        await setSeasonEnd(seasonEnd);
+
+        const { position } = await createPosition(
+          ctx.vsrProgram,
+          provider,
+          ctx.registrar,
+          ctx.hntMint,
+          // The lockup ends after the season end
+          {
+            lockupPeriods: 1460,
+            lockupAmount: 100,
+            kind: { cliff: {} },
+          },
+          ctx.positionAuthorityKp,
+        );
+        await ctx.program.methods
+          .delegateV0()
+          .accountsPartial({
+            position,
+            subDao: ctx.subDao,
+            positionAuthority: ctx.positionAuthorityKp.publicKey,
+          })
+          .signers([ctx.positionAuthorityKp])
+          .rpc({ skipPreflight: true });
+
+        // One hour into the old closing epoch, before the delegation expires.
+        await ctx.vsrProgram.methods
+          .setTimeOffsetV0(
+            new BN(
+              closingEpochStart +
+                60 * 60 -
+                Number(await getUnixTimestamp(provider)),
+            ),
+          )
+          .accountsPartial({ registrar: ctx.registrar })
+          .rpc({ skipPreflight: true });
+        const laterSeasonEnd = seasonEnd.add(new BN(EPOCH_LENGTH * 5));
+        await setSeasonEnd(laterSeasonEnd);
+
+        await expect(
+          ctx.program.methods
+            .extendExpirationTsV0()
+            .accountsPartial({
+              position,
+              subDao: ctx.subDao,
+              oldClosingTimeSubDaoEpochInfo: subDaoEpochInfoKey(
+                ctx.subDao,
+                seasonEnd,
+              )[0],
+              closingTimeSubDaoEpochInfo: subDaoEpochInfoKey(
+                ctx.subDao,
+                laterSeasonEnd,
+              )[0],
+              authority: ctx.positionAuthorityKp.publicKey,
+            })
+            .signers([ctx.positionAuthorityKp])
+            .rpc(),
+        ).to.eventually.be.rejectedWith(
+          "Error Code: NoDelegateEndingPosition",
+        );
+      });
+
+      it("does not extend a delegation to a season end inside the current epoch", async () => {
+        const { proxyConfig } = await ctx.vsrProgram.account.registrar.fetch(
+          ctx.registrar,
+        );
+        const setSeasonEnd = async (end: BN) => {
+          await ctx.proxyProgram.methods
+            .updateProxyConfigV0({
+              maxProxyTime: null,
+              seasons: [
+                {
+                  start: new BN(0),
+                  end,
+                },
+              ],
+            })
+            .accountsPartial({
+              proxyConfig,
+              authority: me,
+            })
+            .rpc({ skipPreflight: true });
+        };
+
+        const startTs = Number(await getUnixTimestamp(provider));
+        const closingEpochStart =
+          (Math.floor(startTs / EPOCH_LENGTH) + 3) * EPOCH_LENGTH;
+        const seasonEnd = new BN(closingEpochStart + EPOCH_LENGTH / 2);
+        await setSeasonEnd(seasonEnd);
+
+        const { position } = await createPosition(
+          ctx.vsrProgram,
+          provider,
+          ctx.registrar,
+          ctx.hntMint,
+          // The lockup ends after the season end
+          {
+            lockupPeriods: 1460,
+            lockupAmount: 100,
+            kind: { cliff: {} },
+          },
+          ctx.positionAuthorityKp,
+        );
+        await ctx.program.methods
+          .delegateV0()
+          .accountsPartial({
+            position,
+            subDao: ctx.subDao,
+            positionAuthority: ctx.positionAuthorityKp.publicKey,
+          })
+          .signers([ctx.positionAuthorityKp])
+          .rpc({ skipPreflight: true });
+
+        // One hour into the next epoch, before the delegation expires.
+        const currentEpochStart =
+          (Math.floor(startTs / EPOCH_LENGTH) + 1) * EPOCH_LENGTH;
+        await ctx.vsrProgram.methods
+          .setTimeOffsetV0(
+            new BN(
+              currentEpochStart +
+                60 * 60 -
+                Number(await getUnixTimestamp(provider)),
+            ),
+          )
+          .accountsPartial({ registrar: ctx.registrar })
+          .rpc({ skipPreflight: true });
+        // The new season ends later in the current epoch.
+        const currentEpochSeasonEnd = new BN(currentEpochStart + 2 * 60 * 60);
+        await setSeasonEnd(currentEpochSeasonEnd);
+
+        await expect(
+          ctx.program.methods
+            .extendExpirationTsV0()
+            .accountsPartial({
+              position,
+              subDao: ctx.subDao,
+              oldClosingTimeSubDaoEpochInfo: subDaoEpochInfoKey(
+                ctx.subDao,
+                seasonEnd,
+              )[0],
+              closingTimeSubDaoEpochInfo: subDaoEpochInfoKey(
+                ctx.subDao,
+                currentEpochSeasonEnd,
+              )[0],
+              authority: ctx.positionAuthorityKp.publicKey,
+            })
+            .signers([ctx.positionAuthorityKp])
+            .rpc(),
+        ).to.eventually.be.rejectedWith(
+          "Error Code: NoDelegateEndingPosition",
+        );
+      });
+
+      it("keeps sub dao vehnt and fall rate when a position delegates and closes in its genesis end epoch", async () => {
+        const setTimeOffset = async (offset: number) => {
+          await ctx.vsrProgram.methods
+            .setTimeOffsetV0(new BN(offset))
+            .accountsPartial({ registrar: ctx.registrar })
+            .rpc({ skipPreflight: true });
+        };
+
+        // Start at the middle of an epoch, so that genesis end falls at the middle of its epoch.
+        const startTs = Number(await getUnixTimestamp(provider));
+        let offset =
+          ((EPOCH_LENGTH * 3) / 2 - (startTs % EPOCH_LENGTH)) % EPOCH_LENGTH;
+        await setTimeOffset(offset);
+
+        // A constant position gives the sub dao a vehnt baseline that does not fall.
+        const { position: baselinePosition } = await createPosition(
+          ctx.vsrProgram,
+          provider,
+          ctx.registrar,
+          ctx.hntMint,
+          {
+            lockupPeriods: 1460,
+            lockupAmount: 100,
+            kind: { constant: {} },
+          },
+          ctx.positionAuthorityKp,
+        );
+        await ctx.program.methods
+          .delegateV0()
+          .accountsPartial({
+            position: baselinePosition,
+            subDao: ctx.subDao,
+            positionAuthority: ctx.positionAuthorityKp.publicKey,
+          })
+          .signers([ctx.positionAuthorityKp])
+          .rpc({ skipPreflight: true });
+
+        const { position } = await createPosition(
+          ctx.vsrProgram,
+          provider,
+          ctx.registrar,
+          ctx.hntMint,
+          {
+            lockupPeriods: 30,
+            lockupAmount: 100,
+            kind: { cliff: {} },
+          },
+          ctx.positionAuthorityKp,
+        );
+
+        // After the genesis window, a longer lockup keeps genesis end and moves the lockup end past it.
+        offset += EPOCH_LENGTH * 8;
+        await setTimeOffset(offset);
+        await ctx.program.methods
+          .resetLockupV0({
+            kind: { cliff: {} },
+            periods: 1460,
+          })
+          .accountsPartial({
+            dao: ctx.dao,
+            position,
+            positionAuthority: ctx.positionAuthorityKp.publicKey,
+          })
+          .signers([ctx.positionAuthorityKp])
+          .rpc({ skipPreflight: true });
+        const positionAcc =
+          await ctx.vsrProgram.account.positionV0.fetch(position);
+        const genesisEnd = positionAcc.genesisEnd.toNumber();
+        expect(genesisEnd).to.be.lt(positionAcc.lockup.endTs.toNumber());
+
+        // One hour into the genesis end epoch, before genesis end.
+        const genesisEndEpochStart =
+          Math.floor(genesisEnd / EPOCH_LENGTH) * EPOCH_LENGTH;
+        const delegateTs = genesisEndEpochStart + 60 * 60;
+        expect(delegateTs).to.be.lt(genesisEnd - 60 * 60);
+        await setTimeOffset(
+          delegateTs - Number(await getUnixTimestamp(provider)),
+        );
+        // Burn dc to bring the sub dao vehnt forward to this epoch
+        await ctx.burnDc(1);
+        const subDaoBefore = await ctx.program.account.subDaoV0.fetch(
+          ctx.subDao,
+        );
+        expect(subDaoBefore.vehntDelegated.gt(new BN(0))).to.be.true;
+
+        for (let i = 0; i < 3; i++) {
+          await ctx.program.methods
+            .delegateV0()
+            .accountsPartial({
+              position,
+              subDao: ctx.subDao,
+              positionAuthority: ctx.positionAuthorityKp.publicKey,
+            })
+            .signers([ctx.positionAuthorityKp])
+            .rpc({ skipPreflight: true });
+          await ctx.program.methods
+            .closeDelegationV0()
+            .accountsPartial({
+              position,
+              subDao: ctx.subDao,
+              positionAuthority: ctx.positionAuthorityKp.publicKey,
+            })
+            .signers([ctx.positionAuthorityKp])
+            .rpc({ skipPreflight: true });
+        }
+
+        const subDaoAfter = await ctx.program.account.subDaoV0.fetch(
+          ctx.subDao,
+        );
+        expect(subDaoAfter.vehntFallRate.toString()).to.eq(
+          subDaoBefore.vehntFallRate.toString(),
+        );
+        // vehnt_delegated has 12 extra decimals. Less than one base unit of vehnt is rounding dust.
+        const vehntDifference = subDaoAfter.vehntDelegated
+          .sub(subDaoBefore.vehntDelegated)
+          .abs();
+        expect(vehntDifference.lt(new BN(1_000_000_000_000))).to.be.true;
+      });
+
+      // Delegates a landrush cliff position one hour into the epoch before its genesis end epoch,
+      // then moves the clock one hour into the genesis end epoch. The lockup of the position ends
+      // after its genesis end.
+      const delegateAndEnterGenesisEndEpoch = async () => {
+        const setClock = async (ts: number) => {
+          await ctx.vsrProgram.methods
+            .setTimeOffsetV0(
+              new BN(ts - Number(await getUnixTimestamp(provider))),
+            )
+            .accountsPartial({ registrar: ctx.registrar })
+            .rpc({ skipPreflight: true });
+        };
+
+        // Start at the middle of an epoch, so that genesis end falls at the middle of its epoch.
+        const now = Number(await getUnixTimestamp(provider));
+        const startTs =
+          now +
+          (((EPOCH_LENGTH * 3) / 2 - (now % EPOCH_LENGTH)) % EPOCH_LENGTH);
+        await setClock(startTs);
+
+        // A constant position gives the sub dao a vehnt baseline that does not fall.
+        const { position: baselinePosition } = await createPosition(
+          ctx.vsrProgram,
+          provider,
+          ctx.registrar,
+          ctx.hntMint,
+          {
+            lockupPeriods: 1460,
+            lockupAmount: 100,
+            kind: { constant: {} },
+          },
+          ctx.positionAuthorityKp,
+        );
+        await ctx.program.methods
+          .delegateV0()
+          .accountsPartial({
+            position: baselinePosition,
+            subDao: ctx.subDao,
+            positionAuthority: ctx.positionAuthorityKp.publicKey,
+          })
+          .signers([ctx.positionAuthorityKp])
+          .rpc({ skipPreflight: true });
+
+        const { position } = await createPosition(
+          ctx.vsrProgram,
+          provider,
+          ctx.registrar,
+          ctx.hntMint,
+          {
+            lockupPeriods: 30,
+            lockupAmount: 100,
+            kind: { cliff: {} },
+          },
+          ctx.positionAuthorityKp,
+        );
+
+        // After the genesis window, a longer lockup keeps genesis end and moves the lockup end past it.
+        await setClock(startTs + EPOCH_LENGTH * 8);
+        await ctx.program.methods
+          .resetLockupV0({
+            kind: { cliff: {} },
+            periods: 1460,
+          })
+          .accountsPartial({
+            dao: ctx.dao,
+            position,
+            positionAuthority: ctx.positionAuthorityKp.publicKey,
+          })
+          .signers([ctx.positionAuthorityKp])
+          .rpc({ skipPreflight: true });
+        const positionAcc =
+          await ctx.vsrProgram.account.positionV0.fetch(position);
+        const genesisEnd = positionAcc.genesisEnd.toNumber();
+        expect(genesisEnd).to.be.lt(positionAcc.lockup.endTs.toNumber());
+
+        const genesisEndEpochStart =
+          Math.floor(genesisEnd / EPOCH_LENGTH) * EPOCH_LENGTH;
+        await setClock(genesisEndEpochStart - EPOCH_LENGTH + 60 * 60);
+        // Burn dc to bring the sub dao vehnt forward to this epoch
+        await ctx.burnDc(1);
+        const subDaoBefore = await ctx.program.account.subDaoV0.fetch(
+          ctx.subDao,
+        );
+        expect(subDaoBefore.vehntDelegated.gt(new BN(0))).to.be.true;
+        await ctx.program.methods
+          .delegateV0()
+          .accountsPartial({
+            position,
+            subDao: ctx.subDao,
+            positionAuthority: ctx.positionAuthorityKp.publicKey,
+          })
+          .signers([ctx.positionAuthorityKp])
+          .rpc({ skipPreflight: true });
+
+        // One hour into the genesis end epoch, before genesis end.
+        const genesisEndEpochTs = genesisEndEpochStart + 60 * 60;
+        expect(genesisEndEpochTs).to.be.lt(genesisEnd - 60 * 60);
+        await setClock(genesisEndEpochTs);
+
+        return { position, subDaoBefore };
+      };
+
+      const expectSubDaoVehntRestored = async (
+        subDao: PublicKey,
+        before: { vehntDelegated: BN; vehntFallRate: BN },
+      ) => {
+        const after = await ctx.program.account.subDaoV0.fetch(subDao);
+        expect(after.vehntFallRate.toString()).to.eq(
+          before.vehntFallRate.toString(),
+        );
+        // vehnt_delegated has 12 extra decimals. Less than one base unit of vehnt is rounding dust.
+        const vehntDifference = after.vehntDelegated
+          .sub(before.vehntDelegated)
+          .abs();
+        expect(vehntDifference.lt(new BN(1_000_000_000_000))).to.be.true;
+      };
+
+      it("keeps sub dao vehnt and fall rate when a position delegated before its genesis end epoch closes in that epoch", async () => {
+        const { position, subDaoBefore } =
+          await delegateAndEnterGenesisEndEpoch();
+
+        await ctx.program.methods
+          .closeDelegationV0()
+          .accountsPartial({
+            position,
+            subDao: ctx.subDao,
+            positionAuthority: ctx.positionAuthorityKp.publicKey,
+          })
+          .signers([ctx.positionAuthorityKp])
+          .rpc({ skipPreflight: true });
+
+        await expectSubDaoVehntRestored(ctx.subDao, subDaoBefore);
+      });
+
+      it("keeps the vehnt and fall rate of both sub daos when a position delegated before its genesis end epoch changes delegation and closes in that epoch", async () => {
+        const newSubDaoInfo = await initTestSubdao({
+          hsdProgram: ctx.program,
+          provider,
+          authority: provider.wallet.publicKey,
+          dao: ctx.dao,
+          epochRewards: 100,
+          numTokens: new BN(0),
+        });
+        const { position, subDaoBefore } =
+          await delegateAndEnterGenesisEndEpoch();
+        // Burn dc in the new sub dao, so that its epoch info of this epoch exists before the change.
+        await burnDataCredits({
+          program: ctx.dcProgram,
+          subDao: newSubDaoInfo.subDao,
+          amount: 1,
+        });
+        const newSubDaoBefore = await ctx.program.account.subDaoV0.fetch(
+          newSubDaoInfo.subDao,
+        );
+
+        await ctx.program.methods
+          .changeDelegationV0()
+          .accountsPartial({
+            position,
+            oldSubDao: ctx.subDao,
+            subDao: newSubDaoInfo.subDao,
+            positionAuthority: ctx.positionAuthorityKp.publicKey,
+          })
+          .signers([ctx.positionAuthorityKp])
+          .rpc({ skipPreflight: true });
+        await ctx.program.methods
+          .closeDelegationV0()
+          .accountsPartial({
+            position,
+            subDao: newSubDaoInfo.subDao,
+            positionAuthority: ctx.positionAuthorityKp.publicKey,
+          })
+          .signers([ctx.positionAuthorityKp])
+          .rpc({ skipPreflight: true });
+
+        await expectSubDaoVehntRestored(ctx.subDao, subDaoBefore);
+        await expectSubDaoVehntRestored(newSubDaoInfo.subDao, newSubDaoBefore);
+      });
+
+      const initNewSubDao = async () =>
+        (
+          await initTestSubdao({
+            hsdProgram: ctx.program,
+            provider,
+            authority: provider.wallet.publicKey,
+            dao: ctx.dao,
+            epochRewards: 100,
+            numTokens: new BN(0),
+          })
+        ).subDao;
+
+      const fetchGenesisEndEpochInfo = async (
+        subDao: PublicKey,
+        position: PublicKey,
+      ) => {
+        const { genesisEnd } =
+          await ctx.vsrProgram.account.positionV0.fetch(position);
+        return provider.connection.getAccountInfo(
+          subDaoEpochInfoKey(subDao, genesisEnd)[0],
+        );
+      };
+
+      // The vehnt and fall rate that the position of delegateAndEnterGenesisEndEpoch adds to a sub dao
+      // when it delegates with no genesis boost: 100 HNT, no baseline, 100x at 4 years of lockup.
+      const expectedVehntWithoutGenesis = async (position: PublicKey) => {
+        const { lockup } =
+          await ctx.vsrProgram.account.positionV0.fetch(position);
+        const delegatedPosition =
+          await ctx.program.account.delegatedPositionV0.fetch(
+            delegatedPositionKey(position)[0],
+          );
+        // The proxy season ends after the lockup, so the delegation ends at the lockup end.
+        expect(delegatedPosition.expirationTs.toString()).to.eq(
+          lockup.endTs.toString(),
+        );
+        const secondsLeft = lockup.endTs.sub(delegatedPosition.startTs);
+        // vehnt_delegated has 12 extra decimals.
+        const vehntDelegated = toBN(100, 8)
+          .mul(new BN(100))
+          .mul(secondsLeft)
+          .mul(new BN(1_000_000_000_000))
+          .div(new BN(EPOCH_LENGTH * 365 * 4));
+        return {
+          vehntDelegated,
+          vehntFallRate: vehntDelegated.div(secondsLeft),
+        };
+      };
+
+      const expectSubDaoVehnt = async (
+        subDao: PublicKey,
+        expected: { vehntDelegated: BN; vehntFallRate: BN },
+      ) => {
+        const acc = await ctx.program.account.subDaoV0.fetch(subDao);
+        expect(acc.vehntDelegated.toString()).to.eq(
+          expected.vehntDelegated.toString(),
+        );
+        expect(acc.vehntFallRate.toString()).to.eq(
+          expected.vehntFallRate.toString(),
+        );
+      };
+
+      // Closes the delegation of the position in its genesis end epoch, then delegates it into a
+      // new sub dao in that epoch.
+      const expectDelegateInGenesisEndEpoch = async (
+        newSubDaoEpochInfo: "missing" | "existing",
+      ) => {
+        const newSubDao = await initNewSubDao();
+        const { position } = await delegateAndEnterGenesisEndEpoch();
+        await ctx.program.methods
+          .closeDelegationV0()
+          .accountsPartial({
+            position,
+            subDao: ctx.subDao,
+            positionAuthority: ctx.positionAuthorityKp.publicKey,
+          })
+          .signers([ctx.positionAuthorityKp])
+          .rpc({ skipPreflight: true });
+        if (newSubDaoEpochInfo === "existing") {
+          await burnDataCredits({
+            program: ctx.dcProgram,
+            subDao: newSubDao,
+            amount: 1,
+          });
+        }
+        expect(
+          (await fetchGenesisEndEpochInfo(newSubDao, position)) === null,
+        ).to.eq(newSubDaoEpochInfo === "missing");
+
+        await ctx.program.methods
+          .delegateV0()
+          .accountsPartial({
+            position,
+            subDao: newSubDao,
+            positionAuthority: ctx.positionAuthorityKp.publicKey,
+          })
+          .signers([ctx.positionAuthorityKp])
+          .rpc({ skipPreflight: true });
+
+        await expectSubDaoVehnt(
+          newSubDao,
+          await expectedVehntWithoutGenesis(position),
+        );
+      };
+
+      it("delegates a position in its genesis end epoch into a sub dao that has no epoch info for that epoch", async () => {
+        await expectDelegateInGenesisEndEpoch("missing");
+      });
+
+      it("delegates a position in its genesis end epoch into a sub dao that has epoch info for that epoch", async () => {
+        await expectDelegateInGenesisEndEpoch("existing");
+      });
+
+      it("changes the delegation of a position in its genesis end epoch into a sub dao that has no epoch info for that epoch", async () => {
+        const newSubDao = await initNewSubDao();
+        const { position, subDaoBefore } =
+          await delegateAndEnterGenesisEndEpoch();
+        expect(await fetchGenesisEndEpochInfo(newSubDao, position)).to.be.null;
+
+        await ctx.program.methods
+          .changeDelegationV0()
+          .accountsPartial({
+            position,
+            oldSubDao: ctx.subDao,
+            subDao: newSubDao,
+            positionAuthority: ctx.positionAuthorityKp.publicKey,
+          })
+          .signers([ctx.positionAuthorityKp])
+          .rpc({ skipPreflight: true });
+
+        await expectSubDaoVehntRestored(ctx.subDao, subDaoBefore);
+        await expectSubDaoVehnt(
+          newSubDao,
+          await expectedVehntWithoutGenesis(position),
+        );
+      });
+
       describe("with proxy season that ends before genesis end", () => {
         before(async () => {
           // 15 days from now
@@ -926,6 +1715,283 @@ describe("helium-sub-daos", () => {
             0,
             0.0000001,
           );
+        });
+
+        it("keeps the epoch snapshot when a delegation closes after its expiration", async () => {
+          const options = {
+            lockupPeriods: 1460,
+            lockupAmount: 100,
+            kind: { constant: {} },
+          };
+          const { position: lapsedPosition } = await createPosition(
+            ctx.vsrProgram,
+            provider,
+            ctx.registrar,
+            ctx.hntMint,
+            options,
+            ctx.positionAuthorityKp,
+          );
+          const {
+            pubkeys: { delegatedPosition },
+          } = await ctx.program.methods
+            .delegateV0()
+            .accountsPartial({
+              position: lapsedPosition,
+              subDao: ctx.subDao,
+              positionAuthority: ctx.positionAuthorityKp.publicKey,
+            })
+            .signers([ctx.positionAuthorityKp])
+            .rpcAndKeys({ skipPreflight: true });
+          const { expirationTs } =
+            await ctx.program.account.delegatedPositionV0.fetch(
+              delegatedPosition!,
+            );
+
+          // A next season, so that a position can delegate after the first season ends.
+          const nextSeasonEnd = ctx.proxySeasonEnd.add(
+            new BN(EPOCH_LENGTH * 365),
+          );
+          const { proxyConfig } = await ctx.vsrProgram.account.registrar.fetch(
+            ctx.registrar,
+          );
+          await ctx.proxyProgram.methods
+            .updateProxyConfigV0({
+              maxProxyTime: null,
+              seasons: [
+                {
+                  start: new BN(0),
+                  end: ctx.proxySeasonEnd,
+                },
+                {
+                  start: ctx.proxySeasonEnd,
+                  end: nextSeasonEnd,
+                },
+              ],
+            })
+            .accountsPartial({
+              proxyConfig,
+              authority: me,
+            })
+            .rpc({ skipPreflight: true });
+
+          // Move just past the expiration. This delegate updates the sub dao in the closing epoch,
+          // so the lapsed delegation leaves the sub dao total.
+          const lapseOffset =
+            expirationTs.toNumber() -
+            Number(await getUnixTimestamp(provider)) +
+            60;
+          await ctx.vsrProgram.methods
+            .setTimeOffsetV0(new BN(lapseOffset))
+            .accountsPartial({ registrar: ctx.registrar })
+            .rpc({ skipPreflight: true });
+          const { position: livePosition } = await createPosition(
+            ctx.vsrProgram,
+            provider,
+            ctx.registrar,
+            ctx.hntMint,
+            options,
+            ctx.positionAuthorityKp,
+          );
+          await ctx.program.methods
+            .delegateV0()
+            .accountsPartial({
+              position: livePosition,
+              subDao: ctx.subDao,
+              positionAuthority: ctx.positionAuthorityKp.publicKey,
+              // The account resolver does not apply the test time offset to pick the season.
+              closingTimeSubDaoEpochInfo: subDaoEpochInfoKey(
+                ctx.subDao,
+                nextSeasonEnd,
+              )[0],
+            })
+            .signers([ctx.positionAuthorityKp])
+            .rpc({ skipPreflight: true });
+
+          await ctx.vsrProgram.methods
+            .setTimeOffsetV0(new BN(lapseOffset + EPOCH_LENGTH * 2))
+            .accountsPartial({ registrar: ctx.registrar })
+            .rpc({ skipPreflight: true });
+          const { subDaoEpochInfo } = await ctx.burnDc(1);
+          // Only the live position is in the snapshot.
+          expect(
+            toNumber(
+              (
+                await ctx.program.account.subDaoEpochInfoV0.fetch(
+                  subDaoEpochInfo,
+                )
+              ).vehntAtEpochStart,
+              8,
+            ),
+          ).to.eq(100 * 100);
+
+          await ctx.program.methods
+            .closeDelegationV0()
+            .accountsPartial({
+              position: lapsedPosition,
+              subDao: ctx.subDao,
+              positionAuthority: ctx.positionAuthorityKp.publicKey,
+            })
+            .signers([ctx.positionAuthorityKp])
+            .rpc({ skipPreflight: true });
+
+          expect(
+            toNumber(
+              (
+                await ctx.program.account.subDaoEpochInfoV0.fetch(
+                  subDaoEpochInfo,
+                )
+              ).vehntAtEpochStart,
+              8,
+            ),
+          ).to.eq(100 * 100);
+        });
+
+        it("marks the epoch info initialized when a close is the first update of its closing epoch", async () => {
+          const options = {
+            lockupPeriods: 1460,
+            lockupAmount: 100,
+            kind: { constant: {} },
+          };
+          const setClock = async (ts: number) => {
+            await ctx.vsrProgram.methods
+              .setTimeOffsetV0(
+                new BN(ts - Number(await getUnixTimestamp(provider))),
+              )
+              .accountsPartial({ registrar: ctx.registrar })
+              .rpc({ skipPreflight: true });
+          };
+          const delegateNewPosition = async (seasonEnd: BN) => {
+            const { position } = await createPosition(
+              ctx.vsrProgram,
+              provider,
+              ctx.registrar,
+              ctx.hntMint,
+              options,
+              ctx.positionAuthorityKp,
+            );
+            await ctx.program.methods
+              .delegateV0()
+              .accountsPartial({
+                position,
+                subDao: ctx.subDao,
+                positionAuthority: ctx.positionAuthorityKp.publicKey,
+                // The account resolver does not apply the test time offset to pick the season.
+                closingTimeSubDaoEpochInfo: subDaoEpochInfoKey(
+                  ctx.subDao,
+                  seasonEnd,
+                )[0],
+              })
+              .signers([ctx.positionAuthorityKp])
+              .rpc({ skipPreflight: true });
+            return position;
+          };
+          // Closes one of two delegations one minute into the epoch where both end. The other
+          // delegation stays in the snapshot of that epoch.
+          const closeAsFirstUpdateOfClosingEpoch = async (
+            position: PublicKey,
+            seasonEnd: BN,
+            expectedVehntAtEpochStart: number,
+          ) => {
+            const closingEpochInfo = subDaoEpochInfoKey(
+              ctx.subDao,
+              seasonEnd,
+            )[0];
+            await setClock(
+              seasonEnd.toNumber() - (seasonEnd.toNumber() % EPOCH_LENGTH) + 60,
+            );
+            expect(
+              (
+                await ctx.program.account.subDaoEpochInfoV0.fetch(
+                  closingEpochInfo,
+                )
+              ).initialized,
+            ).to.be.false;
+
+            const {
+              pubkeys: { genesisEndSubDaoEpochInfo },
+            } = await ctx.program.methods
+              .closeDelegationV0()
+              .accountsPartial({
+                position,
+                subDao: ctx.subDao,
+                positionAuthority: ctx.positionAuthorityKp.publicKey,
+              })
+              .signers([ctx.positionAuthorityKp])
+              .rpcAndKeys({ skipPreflight: true });
+
+            const afterClose =
+              await ctx.program.account.subDaoEpochInfoV0.fetch(
+                closingEpochInfo,
+              );
+            expect(afterClose.initialized).to.be.true;
+            expect(toNumber(afterClose.vehntAtEpochStart, 8)).to.eq(
+              expectedVehntAtEpochStart,
+            );
+
+            // A second update in the same epoch does not take the snapshot again.
+            await ctx.burnDc(1);
+            expect(
+              (
+                await ctx.program.account.subDaoEpochInfoV0.fetch(
+                  closingEpochInfo,
+                )
+              ).vehntAtEpochStart.toString(),
+            ).to.eq(afterClose.vehntAtEpochStart.toString());
+
+            return genesisEndSubDaoEpochInfo!.equals(closingEpochInfo);
+          };
+
+          // A next season, so that a position can delegate after the genesis window.
+          const nextSeasonEnd = ctx.proxySeasonEnd.add(
+            new BN(EPOCH_LENGTH * 365),
+          );
+          const { proxyConfig } = await ctx.vsrProgram.account.registrar.fetch(
+            ctx.registrar,
+          );
+          await ctx.proxyProgram.methods
+            .updateProxyConfigV0({
+              maxProxyTime: null,
+              seasons: [
+                {
+                  start: new BN(0),
+                  end: ctx.proxySeasonEnd,
+                },
+                {
+                  start: ctx.proxySeasonEnd,
+                  end: nextSeasonEnd,
+                },
+              ],
+            })
+            .accountsPartial({
+              proxyConfig,
+              authority: me,
+            })
+            .rpc({ skipPreflight: true });
+
+          // Genesis positions: the genesis end epoch info is a separate account from the
+          // closing epoch info.
+          const genesisPosition = await delegateNewPosition(ctx.proxySeasonEnd);
+          await delegateNewPosition(ctx.proxySeasonEnd);
+          expect(
+            await closeAsFirstUpdateOfClosingEpoch(
+              genesisPosition,
+              ctx.proxySeasonEnd,
+              300 * 100,
+            ),
+          ).to.be.false;
+
+          // Positions made after the genesis window: the genesis end epoch info is the closing
+          // epoch info.
+          await setClock(ctx.proxySeasonEnd.toNumber() + 60);
+          const plainPosition = await delegateNewPosition(nextSeasonEnd);
+          await delegateNewPosition(nextSeasonEnd);
+          expect(
+            await closeAsFirstUpdateOfClosingEpoch(
+              plainPosition,
+              nextSeasonEnd,
+              100 * 100,
+            ),
+          ).to.be.true;
         });
       });
     });

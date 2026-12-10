@@ -7,6 +7,8 @@ use lazy_distributor::{
   SetCurrentRewardsArgsV0,
 };
 
+use crate::error::ErrorCode;
+
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Default)]
 pub struct SetCurrentRewardsWrapperArgsV1 {
   pub oracle_index: u16,
@@ -30,6 +32,7 @@ pub struct SetCurrentRewardsWrapperV1<'info> {
   // This endpoint then verifies the connection of that key_to_asset to the recipient asset.
   #[account(
     constraint = key_to_asset.asset == recipient.asset,
+    constraint = key_to_asset.dao == crate::HELIUM_DAO @ ErrorCode::InvalidDao,
   )]
   pub key_to_asset: Box<Account<'info, KeyToAssetV0>>,
 

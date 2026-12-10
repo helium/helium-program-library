@@ -280,7 +280,7 @@ export const buildAutomationSetup = async ({
 
     instructions.push(
       await hplCronsProgram.methods
-        .requeueEntityClaimCronV0()
+        .requeueEntityClaimCronV1()
         .accounts({
           taskQueue: TASK_QUEUE_ID,
           cronJob,
@@ -289,6 +289,7 @@ export const buildAutomationSetup = async ({
             authority,
             ENTITY_CLAIM_CRON_NAME
           )[0],
+          nextScheduleTask: cronJobAccount!.nextScheduleTask,
         })
         .instruction()
     );

@@ -8,6 +8,8 @@ If you are looking for a quick start guide, check out the [Getting Started](/doc
 
 ### close_auto_top_off_v0
 
+Deprecated. It closes only a top off whose DC account is empty, and fails with DcBalanceRequiresV1 otherwise. Use `close_auto_top_off_v1`.
+
 #### Accounts
 
 | Name                       | Mutability | Signer | Docs |
@@ -38,7 +40,39 @@ If you are looking for a quick start guide, check out the [Getting Started](/doc
 | Name | Type | Docs |
 | ---- | ---- | ---- |
 
-### close_legacy_auto_top_off
+### close_auto_top_off_v1
+
+#### Accounts
+
+| Name                       | Mutability | Signer | Docs |
+| -------------------------- | ---------- | ------ | ---- |
+| authority                  | immut      | no     |      |
+| auto_top_off               | immut      | no     |      |
+| queue_authority            | immut      | no     |      |
+| task_queue_authority       | immut      | no     |      |
+| rent_refund                | immut      | no     |      |
+| task_queue                 | immut      | no     |      |
+| next_task                  | immut      | no     |      |
+| dao                        | immut      | no     |      |
+| hnt_mint                   | immut      | no     |      |
+| dca_mint                   | immut      | no     |      |
+| hnt_account                | immut      | no     |      |
+| authority_hnt_account      | immut      | no     |      |
+| dc_account                 | immut      | no     |      |
+| dca_mint_account           | immut      | no     |      |
+| authority_dca_mint_account | immut      | no     |      |
+| next_hnt_task              | immut      | no     |      |
+| associated_token_program   | immut      | no     |      |
+| token_program              | immut      | no     |      |
+| tuktuk_program             | immut      | no     |      |
+| system_program             | immut      | no     |      |
+
+#### Args
+
+| Name | Type | Docs |
+| ---- | ---- | ---- |
+
+### close_legacy_auto_top_off_v1
 
 #### Accounts
 

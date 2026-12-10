@@ -20,4 +20,6 @@ pub enum ErrorCode {
   InvalidSchedule,
   #[msg("Claim approval expires too far out")]
   ClaimApprovalTooLong,
+  #[msg("The instruction is deprecated")]
+  Deprecated,
 }

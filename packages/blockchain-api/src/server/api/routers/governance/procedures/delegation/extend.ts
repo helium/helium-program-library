@@ -26,6 +26,8 @@ import BN from "bn.js";
 import {
   requirePositionOwnership,
   extendExpirationAccounts,
+  extendClosesInCurrentEpoch,
+  DELEGATION_CLOSES_THIS_EPOCH,
   getCurrentSeasonEnd,
   lockupEffectiveEndTs,
   getLockupKind,
@@ -127,6 +129,18 @@ export const extend = publicProcedure.governance.extendDelegation.handler(
           NATIVE_MINT.toBase58()
         ),
       };
+    }
+
+    if (
+      extendClosesInCurrentEpoch({
+        expirationTs: delegatedPositionAcc.expirationTs,
+        newExpirationTs,
+        now,
+      })
+    ) {
+      throw errors.BAD_REQUEST({
+        message: DELEGATION_CLOSES_THIS_EPOCH,
+      });
     }
 
     const subDaoAcc = await hsdProgram.account.subDaoV0.fetch(

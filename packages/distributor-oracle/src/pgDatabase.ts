@@ -14,9 +14,14 @@ import {
   searchAssets,
 } from "@helium/spl-utils";
 import { PublicKey } from "@solana/web3.js";
-import { Op, QueryTypes } from "sequelize";
+import { Op, QueryTypes, Transaction } from "sequelize";
 import { DAO } from "./constants";
-import { Database, DeviceType, RewardableEntity } from "./database";
+import {
+  Database,
+  DeviceType,
+  KeyToAssetRecord,
+  RewardableEntity,
+} from "./database";
 import { KeyToAsset, Reward, WalletClaimJob, sequelize } from "./model";
 
 const ENTITY_CREATOR = entityCreatorKey(DAO)[0];
@@ -38,19 +43,38 @@ export class PgDatabase implements Database {
     ) => Promise<Asset[]> = searchAssets
   ) {}
 
+  // Runs `fn` in a transaction that holds the claim job lock of `wallet`. Two requests for one
+  // wallet then replace its claim job one after the other.
+  private withWalletClaimJobLock<T>(
+    wallet: PublicKey,
+    fn: (transaction: Transaction) => Promise<T>
+  ): Promise<T> {
+    return sequelize.transaction(async (transaction) => {
+      await sequelize.query("SELECT pg_advisory_xact_lock(hashtext(:wallet))", {
+        replacements: { wallet: wallet.toBase58() },
+        transaction,
+      });
+      return fn(transaction);
+    });
+  }
+
   private async getOrCreateWalletClaimJobForOwner(
     wallet: PublicKey,
-    batchNumber?: number
+    transaction: Transaction,
+    batchNumber?: number,
+    createIfMissing: boolean = true
   ) {
     if (!batchNumber) {
       await WalletClaimJob.destroy({
         where: { wallet: wallet.toBase58() },
+        transaction,
       });
     }
     let job = await WalletClaimJob.findOne({
       where: { wallet: wallet.toBase58() },
+      transaction,
     });
-    if (!job) {
+    if (!job && createIfMissing) {
       const results = await sequelize.query<{
         kta_address: string;
         lifetime: string;
@@ -68,13 +92,16 @@ export class PgDatabase implements Database {
             ON kta.asset = rec.asset
             AND rec.lazy_distributor = :lazyDistributor
           WHERE ao.owner = :wallet
+            AND kta.dao = :dao
         `,
         {
           replacements: {
             wallet: wallet.toBase58(),
+            dao: DAO.toBase58(),
             lazyDistributor: this.lazyDistributor.toBase58(),
           },
           type: QueryTypes.SELECT,
+          transaction,
         }
       );
       const allKtas = results
@@ -85,28 +112,35 @@ export class PgDatabase implements Database {
         })
         .map((row) => row.kta_address);
 
-      job = await WalletClaimJob.create({
-        wallet: wallet.toBase58(),
-        remainingKtas: allKtas,
-      });
-      await job.save();
+      job = await WalletClaimJob.create(
+        {
+          wallet: wallet.toBase58(),
+          remainingKtas: allKtas,
+        },
+        { transaction }
+      );
+      await job.save({ transaction });
     }
     return job;
   }
 
   private async getOrCreateWalletClaimJobForDestination(
     destination: PublicKey,
-    batchNumber?: number
+    transaction: Transaction,
+    batchNumber?: number,
+    createIfMissing: boolean = true
   ) {
     if (!batchNumber) {
       await WalletClaimJob.destroy({
         where: { wallet: destination.toBase58() },
+        transaction,
       });
     }
     let job = await WalletClaimJob.findOne({
       where: { wallet: destination.toBase58() },
+      transaction,
     });
-    if (!job) {
+    if (!job && createIfMissing) {
       const results = await sequelize.query<{
         kta_address: string;
         lifetime: string;
@@ -123,13 +157,16 @@ export class PgDatabase implements Database {
             ON kta.asset = rec.asset
             AND rec.lazy_distributor = :lazyDistributor
           WHERE rec.destination = :wallet
+            AND kta.dao = :dao
         `,
         {
           replacements: {
             wallet: destination.toBase58(),
+            dao: DAO.toBase58(),
             lazyDistributor: this.lazyDistributor.toBase58(),
           },
           type: QueryTypes.SELECT,
+          transaction,
         }
       );
       const allKtas = results
@@ -140,11 +177,14 @@ export class PgDatabase implements Database {
         })
         .map((row) => row.kta_address);
 
-      job = await WalletClaimJob.create({
-        wallet: destination.toBase58(),
-        remainingKtas: allKtas,
-      });
-      await job.save();
+      job = await WalletClaimJob.create(
+        {
+          wallet: destination.toBase58(),
+          remainingKtas: allKtas,
+        },
+        { transaction }
+      );
+      await job.save({ transaction });
     }
     return job;
   }
@@ -152,17 +192,22 @@ export class PgDatabase implements Database {
   async getRewardableEntities(
     wallet: PublicKey,
     limit: number,
-    batchNumber: number = 0
+    batchNumber: number = 0,
+    createIfMissing: boolean = true
   ): Promise<{
     entities: Pick<RewardableEntity, "keyToAsset">[];
     nextBatchNumber: number;
   }> {
-    const job = await this.getOrCreateWalletClaimJobForOwner(
-      wallet,
-      batchNumber
+    const job = await this.withWalletClaimJobLock(wallet, (transaction) =>
+      this.getOrCreateWalletClaimJobForOwner(
+        wallet,
+        transaction,
+        batchNumber,
+        createIfMissing
+      )
     );
     let nextBatchNumber = batchNumber || 0;
-    const remainingKtas = job.remainingKtas.slice(
+    const remainingKtas = (job?.remainingKtas || []).slice(
       nextBatchNumber * limit,
       (nextBatchNumber + 1) * limit
     );
@@ -182,17 +227,22 @@ export class PgDatabase implements Database {
   async getRewardableEntitiesByDestination(
     destination: PublicKey,
     limit: number,
-    batchNumber: number = 0
+    batchNumber: number = 0,
+    createIfMissing: boolean = true
   ): Promise<{
     entities: Pick<RewardableEntity, "keyToAsset">[];
     nextBatchNumber: number;
   }> {
-    const job = await this.getOrCreateWalletClaimJobForDestination(
-      destination,
-      batchNumber
+    const job = await this.withWalletClaimJobLock(destination, (transaction) =>
+      this.getOrCreateWalletClaimJobForDestination(
+        destination,
+        transaction,
+        batchNumber,
+        createIfMissing
+      )
     );
     let nextBatchNumber = batchNumber || 0;
-    const remainingKtas = job.remainingKtas.slice(
+    const remainingKtas = (job?.remainingKtas || []).slice(
       nextBatchNumber * limit,
       (nextBatchNumber + 1) * limit
     );
@@ -308,6 +358,28 @@ export class PgDatabase implements Database {
     }
 
     return this.getCurrentRewardsByEntity(entityKey);
+  }
+
+  async getKeyToAsset(
+    address: PublicKey,
+    dao: PublicKey
+  ): Promise<KeyToAssetRecord | null> {
+    const keyToAsset = await KeyToAsset.findOne({
+      where: {
+        address: address.toBase58(),
+        dao: dao.toBase58(),
+      },
+    });
+    if (!keyToAsset) {
+      return null;
+    }
+    return {
+      address: keyToAsset.address,
+      dao: keyToAsset.dao!,
+      asset: keyToAsset.asset!,
+      entityKey: keyToAsset.entityKey!,
+      encodedEntityKey: keyToAsset.encodedEntityKey,
+    };
   }
 
   async getCurrentRewardsByEntity(entityKeyStr: string) {

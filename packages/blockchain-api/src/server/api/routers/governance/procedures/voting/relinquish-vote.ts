@@ -30,6 +30,9 @@ import {
   TASK_QUEUE,
   validatePositionOwnershipBatch,
   buildBatchedTransactions,
+  isForeignProposal,
+  relinquishForeignVoteInstruction,
+  requirePositionRegistrars,
 } from "../helpers";
 import type { InstructionGroup } from "../helpers";
 
@@ -71,49 +74,33 @@ export const relinquishVote = publicProcedure.governance.relinquishVote.handler(
 
     // Batched ownership + proxy-assignment resolution (see vote.ts): one
     // getMultipleAccounts per 100 instead of ~2 sequential RPCs per position, so
-    // a large proxied relinquish doesn't exceed the gateway timeout.
-    const isOwnerByIndex = await validatePositionOwnershipBatch(
+    // a large proxied relinquish doesn't exceed the gateway timeout. Owned
+    // positions need their registrar too, for its proposal namespace.
+    const ownershipByIndex = await validatePositionOwnershipBatch(
       connection,
       positionMintPubkeys,
       walletPubkey,
     );
 
-    const registrarKeySet = new Set<string>();
-    positionAccounts.forEach(
-      (acc: (typeof positionAccounts)[number], i: number) => {
-        if (acc && !isOwnerByIndex[i]) {
-          registrarKeySet.add(acc.registrar.toBase58());
-        }
-      },
-    );
-    const registrarKeysToFetch: string[] = Array.from(registrarKeySet);
-    const registrarAccounts = registrarKeysToFetch.length
-      ? await vsrProgram.account.registrar.fetchMultiple(
-          registrarKeysToFetch.map((k: string) => new PublicKey(k)),
-        )
-      : [];
-    const registrarByKey = new Map<string, (typeof registrarAccounts)[number]>(
-      registrarKeysToFetch.map(
-        (k: string, i: number) => [k, registrarAccounts[i]] as const,
-      ),
+    const positions = await requirePositionRegistrars(
+      vsrProgram,
+      positionMints,
+      positionAccounts,
+      errors,
     );
 
     const proxyAssignmentIndexes: number[] = [];
     const proxyAssignmentKeys: PublicKey[] = [];
     for (let i = 0; i < positionMints.length; i++) {
-      const acc = positionAccounts[i];
-      if (acc && !isOwnerByIndex[i]) {
-        const registrar = registrarByKey.get(acc.registrar.toBase58());
-        if (registrar) {
-          proxyAssignmentIndexes.push(i);
-          proxyAssignmentKeys.push(
-            proxyAssignmentKey(
-              registrar.proxyConfig,
-              positionMintPubkeys[i],
-              walletPubkey,
-            )[0],
-          );
-        }
+      if (!ownershipByIndex[i].isOwner) {
+        proxyAssignmentIndexes.push(i);
+        proxyAssignmentKeys.push(
+          proxyAssignmentKey(
+            positions[i].registrar.proxyConfig,
+            positionMintPubkeys[i],
+            walletPubkey,
+          )[0],
+        );
       }
     }
     const proxyAssignmentAccounts = proxyAssignmentKeys.length
@@ -133,21 +120,17 @@ export const relinquishVote = publicProcedure.governance.relinquishVote.handler(
     let hasProxies = false;
 
     for (let i = 0; i < positionMints.length; i++) {
-      const positionAcc = positionAccounts[i];
+      const { registrar } = positions[i];
 
-      if (!positionAcc) {
-        throw errors.NOT_FOUND({
-          message: `Position ${positionMints[i]} not found`,
-        });
-      }
-
-      if (!isOwnerByIndex[i]) {
+      if (!ownershipByIndex[i].isOwner) {
         const proxyAssignment = proxyAssignmentByIndex.get(i);
         if (!proxyAssignment) {
           throw errors.BAD_REQUEST({
             message: `Wallet does not own or have proxy for position ${positionMints[i]}`,
           });
         }
+        // proxiedRelinquishVoteV1 changes only the wallet's proxy marker, which
+        // no registrar namespace binds, so it also applies to a foreign proposal.
         hasProxies = true;
         continue;
       }
@@ -155,6 +138,24 @@ export const relinquishVote = publicProcedure.governance.relinquishVote.handler(
       const marker = markerAccounts[i];
 
       if (!marker || !marker.choices.includes(choice)) {
+        continue;
+      }
+
+      if (isForeignProposal(registrar, proposalAcc)) {
+        groups.push({
+          instructions: [
+            await relinquishForeignVoteInstruction(vsrProgram, {
+              position: positionPubkeys[i],
+              tokenAccount: ownershipByIndex[i].tokenAccount,
+              owner: walletPubkey,
+              proposal: proposalPubkey,
+            }),
+          ],
+          metadata: {
+            type: "voting_relinquish",
+            description: `Relinquish every choice on proposal ${proposalKey}`,
+          },
+        });
         continue;
       }
 
@@ -191,12 +192,21 @@ export const relinquishVote = publicProcedure.governance.relinquishVote.handler(
         const taskQueueAcc =
           await tuktukProgram.account.taskQueueV0.fetch(TASK_QUEUE);
 
-        const task1 = nextAvailableTaskIds(
-          taskQueueAcc.taskBitmap,
-          1,
-          false,
-          taskQueueAcc.capacity,
-        )[0];
+        // nextAvailableTaskIds throws when the queue holds fewer free ids than asked.
+        let task1: number;
+        try {
+          task1 = nextAvailableTaskIds(
+            taskQueueAcc.taskBitmap,
+            1,
+            false,
+            taskQueueAcc.capacity,
+          )[0];
+        } catch {
+          throw errors.BAD_REQUEST({
+            message:
+              "The automation task queue does not have enough free slots. Try again later.",
+          });
+        }
         const queueAuthority = PublicKey.findProgramAddressSync(
           [Buffer.from("queue_authority")],
           hplCronsProgram.programId,

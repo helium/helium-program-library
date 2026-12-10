@@ -7,6 +7,8 @@ import { PROGRAM_ID } from "./constants";
 
 export * from "./constants";
 export * from "./pdas";
+export * from "./remoteTask";
+export * from "./relinquishTask";
 export * from "./taskRentRefund";
 
 export { nextAvailableTaskIds } from "@helium/tuktuk-sdk";

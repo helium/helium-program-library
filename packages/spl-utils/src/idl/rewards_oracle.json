@@ -2,7 +2,7 @@
   "address": "rorcfdX4h9m9swCKgcypaHJ8NGYVANBpmV9EHn3cYrF",
   "metadata": {
     "name": "rewards_oracle",
-    "version": "0.2.3",
+    "version": "0.2.12",
     "spec": "0.1.0",
     "description": "Created with Anchor"
   },
@@ -284,6 +284,13 @@
         154,
         50
       ]
+    }
+  ],
+  "errors": [
+    {
+      "code": 6000,
+      "name": "InvalidDao",
+      "msg": "The key to asset is not from the Helium DAO"
     }
   ],
   "types": [

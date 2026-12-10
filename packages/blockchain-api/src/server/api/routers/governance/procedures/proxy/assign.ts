@@ -8,6 +8,8 @@ import {
   validatePositionOwnershipBatch,
   buildBatchedTransactions,
   TASK_QUEUE,
+  isForeignProposal,
+  requirePositionRegistrars,
 } from "../helpers";
 import type { InstructionGroup } from "../helpers";
 import { delegatedPositionKey } from "@helium/helium-sub-daos-sdk";
@@ -65,6 +67,7 @@ export const assign = publicProcedure.governance.assignProxies.handler(
     type ProposalVoteData = {
       proposalPubkey: PublicKey;
       proxyMarkerPubkey: PublicKey;
+      namespace: PublicKey;
     };
 
     const activeProxyVotes: ProposalVoteData[] = [];
@@ -100,6 +103,7 @@ export const assign = publicProcedure.governance.assignProxies.handler(
           activeProxyVotes.push({
             proposalPubkey: proposals[i].pubkey,
             proxyMarkerPubkey: proxyVoteKeys[i],
+            namespace: proposals[i].account.namespace,
           });
         }
       }
@@ -115,24 +119,23 @@ export const assign = publicProcedure.governance.assignProxies.handler(
     // proxy-chain walk that only runs when a position is being reassigned.
     const positionAccounts =
       await vsrProgram.account.positionV0.fetchMultiple(positionPubkeys);
-    positionAccounts.forEach(
-      (acc: (typeof positionAccounts)[number], i: number) => {
-        if (!acc) {
-          throw errors.NOT_FOUND({
-            message: `Position ${positionMints[i]} not found`,
-          });
-        }
-      },
+    // Each position's registrar (→ proxyConfig, proposal namespace) in one
+    // batched fetch.
+    const positions = await requirePositionRegistrars(
+      vsrProgram,
+      positionMints,
+      positionAccounts,
+      errors,
     );
 
     // Ownership for every position in one batched call instead of one
     // getAccountInfo per position. Assigning a proxy requires owning each one.
-    const isOwnerByIndex = await validatePositionOwnershipBatch(
+    const ownershipByIndex = await validatePositionOwnershipBatch(
       connection,
       positionMintPubkeys,
       walletPubkey,
     );
-    isOwnerByIndex.forEach((isOwner, i) => {
+    ownershipByIndex.forEach(({ isOwner }, i) => {
       if (!isOwner) {
         throw errors.BAD_REQUEST({
           message: `Wallet does not own position ${positionMints[i]}`,
@@ -140,26 +143,8 @@ export const assign = publicProcedure.governance.assignProxies.handler(
       }
     });
 
-    // Resolve each position's registrar (→ proxyConfig) in one batched fetch.
-    const registrarKeys: string[] = Array.from(
-      new Set(
-        positionAccounts.map(
-          (acc: (typeof positionAccounts)[number]) =>
-            acc!.registrar.toBase58() as string,
-        ),
-      ),
-    );
-    const registrarAccounts = await vsrProgram.account.registrar.fetchMultiple(
-      registrarKeys.map((k: string) => new PublicKey(k)),
-    );
-    const registrarByKey = new Map(
-      registrarKeys.map(
-        (k: string, i: number) => [k, registrarAccounts[i]!] as const,
-      ),
-    );
-    const proxyConfigByIndex = positionAccounts.map(
-      (acc: (typeof positionAccounts)[number]) =>
-        registrarByKey.get(acc!.registrar.toBase58())!.proxyConfig,
+    const proxyConfigByIndex = positions.map(
+      ({ registrar }) => registrar.proxyConfig,
     );
 
     // Each position's own proxy assignment (voter = default), batched.
@@ -191,10 +176,15 @@ export const assign = publicProcedure.governance.assignProxies.handler(
 
     const allInstructions: TransactionInstruction[][] = [];
 
-    // Whether any position being assigned is delegated. The proxy's votes can
-    // only be propagated to delegated positions, so we only kick the proxy-vote
-    // cron when at least one delegated position is in this assignment.
-    let hasDelegatedAssignment = false;
+    // The proxy's votes can only be propagated to delegated positions whose
+    // registrar accepts the proposal, so we only kick the proxy-vote cron for a
+    // proposal when at least one such position is in this assignment.
+    const proxyVotesToQueue = activeProxyVotes.filter((vote) =>
+      positions.some(
+        ({ registrar }, i) =>
+          delegatedExistsByIndex[i] && !isForeignProposal(registrar, vote),
+      ),
+    );
 
     for (let i = 0; i < positionMints.length; i++) {
       const positionMintPubkey = positionMintPubkeys[i];
@@ -268,10 +258,6 @@ export const assign = publicProcedure.governance.assignProxies.handler(
 
       instructions.push(assignInstruction);
 
-      if (activeProxyVotes.length > 0 && delegatedExistsByIndex[i]) {
-        hasDelegatedAssignment = true;
-      }
-
       allInstructions.push(instructions);
     }
 
@@ -280,12 +266,12 @@ export const assign = publicProcedure.governance.assignProxies.handler(
     // positions aren't covered. Queueing a proxy-vote task lets the
     // vote-service cron count the votes for them and schedule each marker's
     // relinquish via the task-queue PDA (the only signer authorized to do so).
-    if (hasDelegatedAssignment && activeProxyVotes.length > 0) {
+    if (proxyVotesToQueue.length > 0) {
       const taskQueueAcc =
         await tuktukProgram.account.taskQueueV0.fetch(TASK_QUEUE);
       const nextAvailable = nextAvailableTaskIds(
         taskQueueAcc.taskBitmap,
-        activeProxyVotes.length,
+        proxyVotesToQueue.length,
         false,
         taskQueueAcc.capacity,
       );
@@ -295,7 +281,7 @@ export const assign = publicProcedure.governance.assignProxies.handler(
       )[0];
 
       const proxyVoteTaskInstructions: TransactionInstruction[] = [];
-      for (const vote of activeProxyVotes) {
+      for (const vote of proxyVotesToQueue) {
         if (nextAvailable.length === 0) {
           throw errors.BAD_REQUEST({ message: "No available task IDs" });
         }

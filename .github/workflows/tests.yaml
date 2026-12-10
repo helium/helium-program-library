@@ -50,7 +50,7 @@ jobs:
       # or_fun_call is on because `ok_or(error!(..))` builds the error on the success path too,
       # and an AnchorError owns two Strings. The heap a program gets is a bump allocator that
       # never frees, so errors that are never returned still consume it.
-      - run: cargo clippy --all-targets -- -D warnings -D clippy::or_fun_call -A clippy::result_large_err -A clippy::too_many_arguments -A clippy::uninlined-format-args -A clippy::manual_is_multiple_of -A ambiguous_glob_reexports -A unexpected-cfgs
+      - run: cargo clippy --all-targets -- -D warnings -D clippy::or_fun_call -A clippy::result_large_err -A clippy::too_many_arguments -A clippy::uninlined-format-args -A clippy::manual_is_multiple_of -A clippy::manual_checked_ops -A ambiguous_glob_reexports -A unexpected-cfgs
 
   check-release-bumps:
     name: Check Version Bumps and Changesets
@@ -64,7 +64,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - run: scripts/check-release-bumps.sh ${{ github.event.pull_request.base.sha }}
+      # The checkout is the PR merge commit, so HEAD^1 is the develop tip it was merged onto.
+      # `pull_request.base.sha` is not used: it can be older than that tip, and then the diff
+      # takes in develop's own changes, whose changesets a Version Packages PR already consumed.
+      - run: scripts/check-release-bumps.sh HEAD^1
 
   backstop:
     name: Release Declaration
@@ -213,8 +216,12 @@ jobs:
   # These suites fake every RPC, so they need no chain and no anchor build.
   # setup-ts would build @helium/idls, which needs target/types; the filtered
   # turbo run builds only the four packages the suites import. automation-hooks
-  # and voter-stake-registry-hooks run their suites directly: their dependency
-  # graphs need an anchor build, and their tests load only source through swc.
+  # runs its suite directly: its dependency graph needs an anchor build, and its
+  # tests load only source through swc. Suites that load a built workspace SDK
+  # run in test-sdk-unit instead.
+  # tuktuk-dca-service and tokens-to-rent-service run their suites directly too.
+  # The tokens-to-rent-service modules import @helium/spl-utils, which the
+  # turbo run below builds first (test depends on build).
   test-ts-unit:
     name: spl-utils, sus, account-fetch-cache and automation-hooks Unit Tests
     if: ${{ !(github.event_name == 'push' && github.ref_name == 'develop') }}
@@ -242,7 +249,8 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm turbo run test --filter=@helium/spl-utils --filter=@helium/sus --filter=@helium/account-fetch-cache
       - run: pnpm --filter @helium/automation-hooks test
-      - run: pnpm --filter @helium/voter-stake-registry-hooks test
+      - run: pnpm --filter @helium/tuktuk-dca-service test
+      - run: pnpm --filter @helium/tokens-to-rent-service test
 
   test-testing-guard:
     name: TESTING Build Guard
@@ -348,6 +356,29 @@ jobs:
         env:
           DATABASE_URL: postgres://test:test@localhost:5432/atomic_test
 
+  # The release and devnet deploys ship the solana-verify container build, not the `build-anchor`
+  # one, and they run only on a tag or a develop push. This builds one program the same way on
+  # every PR, so a broken image pin or arch fails here first.
+  verified-build:
+    name: Verified Build (SBPFv3)
+    if: ${{ !(github.event_name == 'push' && github.ref_name == 'develop') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-verified/
+        with:
+          program: circuit_breaker
+          program-id: circAbx64bbsscPbQzZAUvuXpHqrCe6fLMzc2uKXz9g
+      - name: The build is SBPFv3
+        run: |
+          E_FLAGS=$(od -An -tu4 -j 48 -N 4 target/deploy/circuit_breaker.so | tr -d ' ')
+          echo "circuit_breaker.so e_flags: ${E_FLAGS}"
+          if [ "$E_FLAGS" != "3" ]; then
+            echo "::error::the verified build is not SBPFv3 (e_flags ${E_FLAGS})"
+            exit 1
+          fi
+
   build:
     name: Build Anchor
     runs-on: ubuntu-latest
@@ -438,6 +469,43 @@ jobs:
           target-artifact: anchor-build
       - uses: ./.github/actions/setup-ts/
       - run: pnpm --filter @helium/helium-vote-service test
+
+  test-tuktuk-pyth-service:
+    needs: [build, build-ts]
+    name: Test Tuktuk Pyth Service
+    if: ${{ !(github.event_name == 'push' && github.ref_name == 'develop') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v3
+      - uses: ./.github/actions/build-anchor/
+        with:
+          testing: true
+          target-artifact: anchor-build
+      - uses: ./.github/actions/setup-ts/
+      - run: pnpm --filter @helium/tuktuk-pyth-service test
+
+  # These suites fake every RPC, but they load built workspace SDKs (helium-sub-daos-sdk and
+  # others), and those compile @helium/idls from the anchor build.
+  test-sdk-unit:
+    needs: [build, build-ts]
+    name: Test voter-stake-registry-hooks and helium-admin-cli Unit
+    if: ${{ !(github.event_name == 'push' && github.ref_name == 'develop') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/build-anchor/
+        with:
+          testing: true
+          target-artifact: anchor-build
+      - uses: ./.github/actions/setup-ts/
+      - run: pnpm --filter @helium/voter-stake-registry-hooks test
+      - run: pnpm --filter @helium/helium-admin-cli test
+      - run: pnpm --filter @helium/hpl-crons-sdk test
+      - run: pnpm --filter @helium/distributor-oracle test
 
   test-blockchain-api-unit:
     needs: [build, build-ts]
@@ -600,7 +668,6 @@ jobs:
           - tests/helium-sub-daos-vehnt-cases-4-5.ts
           - tests/hexboosting.ts
           - tests/hpl-crons.ts
-          - tests/hpl-crons-backfill-bankrun.ts
           - tests/lazy-distributor.ts
           - tests/lazy-transactions.ts
           - tests/treasury-management.ts
@@ -622,6 +689,19 @@ jobs:
         with:
           testing: true
           target-artifact: anchor-build
+      # solana-bankrun cannot load SBPFv3, and no web3.js 1.x litesvm can. The bankrun suites run
+      # test-only v0 builds of the workspace programs they load, over the v3 ones from the artifact.
+      # The localnet suites keep the v3 runtime coverage. Removed with the kit port to litesvm.
+      - name: Build v0 programs for bankrun
+        if: endsWith(matrix.test, '-bankrun.ts')
+        run: |
+          set -euo pipefail
+          for P in mini_fanout dc_auto_top tuktuk_dca data_credits circuit_breaker; do
+            ~/.cargo/bin/anchor build --no-idl -p "$P" -- --arch v0
+          done
+        env:
+          TESTING: true
+          HELIUM_TEST_BUILD: true
       - uses: ./.github/actions/setup-ts/
       - uses: ./.github/actions/localnet-accounts/
       - uses: ./.github/actions/start-localnet/

@@ -21,7 +21,13 @@ import {
   TransactionInstruction,
 } from "@solana/web3.js";
 import BN from "bn.js";
-import { requirePositionOwnership, buildBatchedTransactions } from "../helpers";
+import {
+  requirePositionOwnership,
+  buildBatchedTransactions,
+  isForeignProposal,
+  relinquishForeignVoteInstruction,
+  requirePositionRegistrars,
+} from "../helpers";
 import type { InstructionGroup } from "../helpers";
 
 export const relinquishPositionVotes =
@@ -46,7 +52,7 @@ export const relinquishPositionVotes =
         throw errors.NOT_FOUND({ message: "Position not found" });
       }
 
-      await requirePositionOwnership(
+      const tokenAccount = await requirePositionOwnership(
         connection,
         positionMintPubkey,
         walletPubkey,
@@ -67,6 +73,13 @@ export const relinquishPositionVotes =
       if (!organizationAcc) {
         throw errors.NOT_FOUND({ message: "Organization not found" });
       }
+
+      const [{ registrar }] = await requirePositionRegistrars(
+        vsrProgram,
+        [positionMint],
+        [positionAcc],
+        errors,
+      );
 
       const proposalKeys = Array(organizationAcc.numProposals)
         .fill(0)
@@ -117,7 +130,16 @@ export const relinquishPositionVotes =
       } of markersWithChoices) {
         const instructions: TransactionInstruction[] = [];
 
-        if (typeof account.state.voting !== "undefined") {
+        if (isForeignProposal(registrar, account)) {
+          instructions.push(
+            await relinquishForeignVoteInstruction(vsrProgram, {
+              position: positionPubkey,
+              tokenAccount,
+              owner: walletPubkey,
+              proposal: pubkey,
+            }),
+          );
+        } else if (typeof account.state.voting !== "undefined") {
           for (const choice of marker.choices) {
             instructions.push(
               await vsrProgram.methods

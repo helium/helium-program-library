@@ -3,7 +3,12 @@ import {
   createMint,
   sendInstructions,
 } from "@helium/spl-utils";
-import { SystemProgram, PublicKey, Keypair } from "@solana/web3.js";
+import {
+  SystemProgram,
+  PublicKey,
+  Keypair,
+  LAMPORTS_PER_SOL,
+} from "@solana/web3.js";
 import * as anchor from "@anchor-lang/core";
 import { Program } from "@anchor-lang/core";
 import { expect } from "chai";
@@ -24,6 +29,8 @@ import {
   getCanopySize,
   getBitmapLen,
   ixToBin,
+  blockKey,
+  isExecuted,
 } from "../packages/lazy-transactions-sdk/src";
 import { LazyTransactions } from "../target/types/lazy_transactions";
 import { random } from "./utils/string";
@@ -255,6 +262,115 @@ describe("lazy-transactions", () => {
       .closeCanopyV0()
       .accountsPartial({ lazyTransactions, refund: provider.wallet.publicKey })
       .rpc({ skipPreflight: true });
+  });
+
+  it("executes a transaction whose block address holds lamports", async () => {
+    const name = random(10);
+    const lazySigner = lazySignerKey(name)[0];
+    const lazyTransactions = lazyTransactionsKey(name)[0];
+    const dest = Keypair.generate().publicKey;
+
+    const transfer = () =>
+      SystemProgram.transfer({
+        fromPubkey: lazySigner,
+        toPubkey: dest,
+        lamports: 1000000,
+      });
+    const { merkleTree, compiledTransactions } = compile(lazySigner, [
+      { instructions: [transfer()], signerSeeds: [] },
+      { instructions: [transfer(), transfer()], signerSeeds: [] },
+    ]);
+    const compiled = compiledTransactions[0];
+
+    await sendInstructions(provider, [
+      SystemProgram.transfer({
+        fromPubkey: me,
+        toPubkey: lazySigner,
+        lamports: 100000000,
+      }),
+      SystemProgram.transfer({
+        fromPubkey: me,
+        toPubkey: blockKey(lazyTransactions, compiled.index)[0],
+        lamports: LAMPORTS_PER_SOL,
+      }),
+    ]);
+
+    const canopy = Keypair.generate();
+    const executedTransactions = Keypair.generate();
+    const canopySize = getCanopySize(merkleTree.depth - 1);
+    const canopyRent =
+      await provider.connection.getMinimumBalanceForRentExemption(canopySize);
+    const executedTransactionsSize = 1 + getBitmapLen(merkleTree.depth - 1);
+    const executedTransactionsRent =
+      await provider.connection.getMinimumBalanceForRentExemption(
+        executedTransactionsSize
+      );
+    await program.methods
+      .initializeLazyTransactionsV0({
+        root: merkleTree.getRoot().toJSON().data,
+        name,
+        authority: me,
+        maxDepth: merkleTree.depth - 1,
+      })
+      .accountsPartial({
+        canopy: canopy.publicKey,
+        executedTransactions: executedTransactions.publicKey,
+      })
+      .preInstructions([
+        SystemProgram.createAccount({
+          fromPubkey: me,
+          newAccountPubkey: canopy.publicKey,
+          space: canopySize,
+          lamports: canopyRent,
+          programId: program.programId,
+        }),
+        SystemProgram.createAccount({
+          fromPubkey: me,
+          newAccountPubkey: executedTransactions.publicKey,
+          space: executedTransactionsSize,
+          lamports: executedTransactionsRent,
+          programId: program.programId,
+        }),
+      ])
+      .signers([canopy, executedTransactions])
+      .rpc({ skipPreflight: true });
+
+    await fillCanopy({
+      program,
+      lazyTransactions,
+      merkleTree,
+      cacheDepth: merkleTree.depth - 1,
+    });
+    await sleep(2000);
+
+    const execute = (skipPreflight: boolean) =>
+      program.methods
+        .executeTransactionV0({
+          instructions: compiled.instructions,
+          index: compiled.index,
+          signerSeeds: compiled.signerSeeds,
+        })
+        .accountsPartial({ lazyTransactions })
+        .remainingAccounts(compiled.accounts)
+        .rpc({ skipPreflight });
+
+    await execute(true);
+    expect(await provider.connection.getBalance(dest)).to.eq(1000000);
+    const executed = await provider.connection.getAccountInfo(
+      executedTransactions.publicKey
+    );
+    expect(isExecuted(executed!.data.subarray(1), compiled.index)).to.eq(true);
+
+    // The executed bitmap alone refuses the second run.
+    let replayErr: any;
+    try {
+      await execute(false);
+    } catch (e: any) {
+      replayErr = e;
+    }
+
+    expect(replayErr, "a transaction executed twice").to.not.eq(undefined);
+    expect(replayErr.error?.errorCode?.code).to.eq("TransactionAlreadyExecuted");
   });
 
   it("rejects trailing instructions re-labelled as signer seeds", async () => {

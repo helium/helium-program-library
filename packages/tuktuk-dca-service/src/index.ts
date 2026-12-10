@@ -7,19 +7,24 @@ import {
   init,
   RemoteTaskTransactionV0,
 } from "@helium/tuktuk-sdk";
-import {
-  Connection,
-  Keypair,
-  PublicKey,
-  TransactionInstruction,
-  VersionedTransaction,
-  Transaction,
-} from "@solana/web3.js";
+import { Connection, PublicKey } from "@solana/web3.js";
 import Fastify, { FastifyInstance } from "fastify";
 import { sign } from "tweetnacl";
 import { init as initTuktukDca } from "@helium/tuktuk-dca-sdk";
-import { dcaTaskBindingError } from "./binding";
+import { crankSizer } from "./crank";
+import { runTaskBuilder } from "./run-task";
+import {
+  answerDcaRequest,
+  BuildDcaTask,
+  DcaRequestBody,
+  DcaRequestDeps,
+} from "./dca-request";
 import { wrapRoute } from "./wrap";
+import {
+  buildJupiterSwap,
+  dcaSwapRequest,
+  refuseSetupCreationsOnChain,
+} from "./jupiter";
 import {
   DCA_SIGNER,
   JUPITER_API_KEY,
@@ -56,232 +61,115 @@ function getTuktukProgram() {
   return tuktukProgram;
 }
 
-// Jupiter Lite API types
-interface JupiterQuoteResponse {
-  inputMint: string;
-  inAmount: string;
-  outputMint: string;
-  outAmount: string;
-  otherAmountThreshold: string;
-  swapMode: string;
-  slippageBps: number;
-  platformFee?: {
-    amount: string;
-    feeBps: number;
-  };
-  priceImpactPct: string;
-  routePlan: Array<{
-    swapInfo: {
-      ammKey: string;
-      label: string;
-      inputMint: string;
-      inAmount: string;
-      outputMint: string;
-      outAmount: string;
-      notEnoughLiquidity: boolean;
-      minInAmount: string;
-      minOutAmount: string;
-      priceImpactPct: string;
-    };
-    percent: number;
-  }>;
-  contextSlot: number;
-  timeTaken: number;
-}
+type DcaProgram = Awaited<ReturnType<typeof initTuktukDca>>;
+type DcaAccount = Awaited<ReturnType<DcaProgram["account"]["dcaV0"]["fetch"]>>;
 
-interface JupiterSwapInstructionsResponse {
-  otherInstructions: TransactionInstruction[];
-  computeBudgetInstructions: TransactionInstruction[];
-  setupInstructions: TransactionInstruction[];
-  swapInstruction: TransactionInstruction;
-  cleanupInstruction?: TransactionInstruction;
-  addressLookupTableAddresses: string[];
-}
-
-// Get quote from Jupiter Lite API
-async function getJupiterQuote(
-  inputMint: string,
-  outputMint: string,
-  amount: string,
-  slippageBps: number
-): Promise<JupiterQuoteResponse> {
-  const params = new URLSearchParams({
-    inputMint,
-    outputMint,
-    amount,
-    slippageBps: slippageBps.toString(),
-    swapMode: "ExactIn",
-    onlyDirectRoutes: "true",
-  });
-
-  const response = await fetch(`${JUPITER_API_URL}/swap/v1/quote?${params}`, {
-    headers: {
-      "x-api-key": JUPITER_API_KEY!,
-    },
-  });
-  if (!response.ok) {
-    throw new Error(
-      `Jupiter Lite API error: ${response.status} ${response.statusText}`
-    );
+let dcaProgram: Promise<DcaProgram> | null = null;
+function getDcaProgram() {
+  if (!dcaProgram) {
+    dcaProgram = initTuktukDca(provider);
   }
-
-  return response.json();
+  return dcaProgram;
 }
 
-// Get swap instructions from Jupiter Lite API
-async function getJupiterSwapInstructions(
-  quoteResponse: JupiterQuoteResponse,
-  sourcePublicKey: string,
-  destinationTokenAccount: string
-): Promise<JupiterSwapInstructionsResponse> {
-  const jupUrl = `${JUPITER_API_URL}/swap/v1/swap-instructions`;
-  console.log("Jupiter URL", jupUrl);
-  const response = await fetch(jupUrl, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "x-api-key": JUPITER_API_KEY!,
-    },
-    body: JSON.stringify({
-      userPublicKey: sourcePublicKey,
-      destinationTokenAccount,
-      quoteResponse,
-      dynamicComputeUnitLimit: true,
-    }),
+/** The task builder for one order of the DCA `dca`, swapping `swapAmount`. */
+const prepareTask = async (
+  dca: PublicKey,
+  dcaAccount: DcaAccount,
+  swapAmount: BN
+): Promise<BuildDcaTask> => {
+  const tuktukProgram = await getTuktukProgram();
+  const dcaProgram = await getDcaProgram();
+  // answerDcaRequest checked that the request names these.
+  const task = dcaAccount.nextTask;
+  const taskQueue = dcaAccount.taskQueue;
+  const taskQueuedAt = dcaAccount.queuedAt;
+
+  // Get swap payer PDA
+  const [swapPayer, bump] = customSignerKey(dcaAccount.taskQueue, [
+    Buffer.from("dca_swap_payer"),
+  ]);
+  const bumpBuffer = Buffer.alloc(1);
+  bumpBuffer.writeUint8(bump);
+
+  console.log(
+    `DCA ${dca.toBase58()}: Swapping ${swapAmount.toString()} tokens`
+  );
+  console.log(`Input mint: ${dcaAccount.inputMint.toBase58()}`);
+  console.log(`Output mint: ${dcaAccount.outputMint.toBase58()}`);
+  console.log("Swap payer", swapPayer.toBase58());
+
+  // Create lend instruction to transfer input tokens
+  const lendIx = await dcaProgram.methods
+    .lendV0()
+    .accounts({
+      dca,
+      lendDestination: getAssociatedTokenAddressSync(
+        dcaAccount.inputMint,
+        swapPayer,
+        true
+      ),
+    })
+    .instruction();
+
+  // Create check repay instruction
+  const checkRepayIx = await dcaProgram.methods
+    .checkRepayV1({})
+    .accounts({ dca })
+    .instruction();
+
+  const taskAccount = await tuktukProgram.account.taskV0.fetch(task);
+  const taskQueueAccount =
+    await tuktukProgram.account.taskQueueV0.fetch(taskQueue);
+  const sizeCrank = await crankSizer({
+    taskAccount,
+    taskQueueAccount,
+    fetchLookupTables: async (keys) =>
+      (
+        await Promise.all(
+          keys.map((key) => provider.connection.getAddressLookupTable(key))
+        )
+      ).flatMap(({ value }) => (value ? [value] : [])),
+    runTask: runTaskBuilder(tuktukProgram, task, taskAccount),
   });
 
-  if (!response.ok) {
-    throw new Error(
-      `Jupiter Lite swap-instructions API error: ${response.status} ${response.statusText}`
-    );
-  }
-
-  return response.json();
-}
-
-// Convert Jupiter instruction format to Solana TransactionInstruction
-function convertJupiterInstruction(
-  jupiterInstruction: any
-): TransactionInstruction {
-  return {
-    programId: new PublicKey(jupiterInstruction.programId),
-    keys: jupiterInstruction.accounts.map((account: any) => ({
-      pubkey: new PublicKey(account.pubkey),
-      isSigner: account.isSigner,
-      isWritable: account.isWritable,
-    })),
-    data: Buffer.from(jupiterInstruction.data, "base64"),
-  };
-}
-
-server.post<{
-  Body: { task_queue: string; task: string; task_queued_at: string };
-  Params: { dcaKey: string };
-}>("/dca/:dcaKey", async (request, reply) => {
-  try {
-    const dca = new PublicKey(request.params.dcaKey);
-    const task = new PublicKey(request.body.task);
-    const taskQueue = new PublicKey(request.body.task_queue);
-    const taskQueuedAt = new BN(request.body.task_queued_at);
-
-    const tuktukProgram = await getTuktukProgram();
-    const dcaProgram = await initTuktukDca(provider);
-
-    // Fetch DCA account
-    const dcaAccount = await dcaProgram.account.dcaV0.fetch(dca);
-
-    const bindingError = dcaTaskBindingError(
-      { task, taskQueue, taskQueuedAt },
-      dcaAccount
-    );
-    if (bindingError) {
-      reply.status(400).send({ error: bindingError });
-      return;
-    }
-
-    // Get swap payer PDA
-    const [swapPayer, bump] = customSignerKey(dcaAccount.taskQueue, [
-      Buffer.from("dca_swap_payer"),
-    ]);
-    const bumpBuffer = Buffer.alloc(1);
-    bumpBuffer.writeUint8(bump);
-
-    // Get input account balance
-    const inputAccountInfo = await provider.connection.getAccountInfo(
-      dcaAccount.inputAccount
-    );
-    const inputBalance = new BN(inputAccountInfo!.data.slice(64, 72), "le");
-
-    // Calculate swap amount (use remaining balance for last order)
-    const swapAmount =
-      dcaAccount.numOrders === 1 ? inputBalance : dcaAccount.swapAmountPerOrder;
-
-    console.log(
-      `DCA ${dca.toBase58()}: Swapping ${swapAmount.toString()} tokens`
-    );
-    console.log(`Input mint: ${dcaAccount.inputMint.toBase58()}`);
-    console.log(`Output mint: ${dcaAccount.outputMint.toBase58()}`);
-    console.log("Swap payer", swapPayer.toBase58());
-
-    // Get quote from Jupiter
-    const quote = await getJupiterQuote(
-      dcaAccount.inputMint.toBase58(),
-      dcaAccount.outputMint.toBase58(),
-      swapAmount.toString(),
-      Number(SLIPPAGE_BPS)
-    );
-
-    console.log(`Jupiter quote: ${quote.outAmount} output tokens`);
-    console.log(`Price impact: ${quote.priceImpactPct}%`);
-
-    // Create lend instruction to transfer input tokens
-    const lendIx = await dcaProgram.methods
-      .lendV0()
-      .accounts({
-        dca,
-        lendDestination: getAssociatedTokenAddressSync(
-          dcaAccount.inputMint,
-          swapPayer,
-          true
-        ),
-      })
-      .instruction();
-
-    // Get Jupiter swap instructions
-    const swapInstructions = await getJupiterSwapInstructions(
-      quote,
-      swapPayer.toBase58(),
-      dcaAccount.destinationTokenAccount.toBase58()
+  return async (maxBytes: number) => {
+    // Build the swap through Jupiter, with the swap payer as the taker
+    const swap = await buildJupiterSwap(
+      dcaSwapRequest({
+        apiUrl: JUPITER_API_URL,
+        apiKey: JUPITER_API_KEY,
+        dcaAccount,
+        swapAmount: swapAmount.toString(),
+        swapPayer,
+        slippageBps: Number(SLIPPAGE_BPS),
+      }),
+      fetch,
+      maxBytes
     );
 
     console.log(
-      "Lookup table addresses",
-      swapInstructions.addressLookupTableAddresses
+      `Jupiter build (maxBytes ${maxBytes}): ${swap.outAmount} output tokens, at least ${
+        swap.otherAmountThreshold
+      }, via ${swap.routeLabels.join(", ")}`
     );
+    console.log("Lookup table addresses", swap.lookupTables);
 
-    // Convert Jupiter instructions to Solana TransactionInstructions
-    const jupiterInstructions = [
-      ...swapInstructions.setupInstructions.map(convertJupiterInstruction),
-      convertJupiterInstruction(swapInstructions.swapInstruction),
-      ...(swapInstructions.cleanupInstruction
-        ? [convertJupiterInstruction(swapInstructions.cleanupInstruction)]
-        : []),
-      ...swapInstructions.otherInstructions.map(convertJupiterInstruction),
-    ];
+    const jupiterInstructions = swap.instructions;
+
+    // Setup instructions run with the swap payer PDA as payer, so refuse any that create an account.
+    await refuseSetupCreationsOnChain(
+      provider.connection,
+      swap.setupInstructions
+    );
 
     console.log("Jupiter instructions", jupiterInstructions);
-
-    // Create check repay instruction
-    const checkRepayIx = await dcaProgram.methods
-      .checkRepayV0({})
-      .accounts({ dca })
-      .instruction();
 
     // Jupiter's route sets return data. `run_task_v0` reads the return data slot after each
     // instruction it invokes and, when the program it invoked is the one that set it, requires
     // the bytes to be a `RunTaskReturnV0` -- so a route invoked directly fails the whole run.
     // Routed through `swap_v0` the route is a child of tuktuk-dca, whose return data is ignored,
-    // and `check_repay_v0` remains the only return the run makes.
+    // and `check_repay_v1` remains the only return the run makes.
     const wrappedInstructions = await wrapRoute(
       dcaProgram,
       dca,
@@ -308,23 +196,56 @@ server.post<{
       tuktukProgram.coder.accounts,
       remoteTx
     );
+    const signature = Buffer.from(
+      sign.detached(Uint8Array.from(serialized), DCA_SIGNER.secretKey)
+    );
 
-    reply.status(200).send({
-      transaction: serialized.toString("base64"),
-      signature: Buffer.from(
-        sign.detached(Uint8Array.from(serialized), DCA_SIGNER.secretKey)
-      ).toString("base64"),
-      remaining_accounts: remainingAccounts.map((acc) => ({
-        pubkey: acc.pubkey.toBase58(),
-        is_signer: acc.isSigner,
-        is_writable: acc.isWritable,
-      })),
-      lookup_tables: swapInstructions.addressLookupTableAddresses,
+    const size = await sizeCrank({
+      remoteTask: {
+        signer: DCA_SIGNER.publicKey,
+        message: serialized,
+        signature,
+      },
+      remainingAccounts,
+      swapLookupTables: swap.lookupTables,
     });
-  } catch (err: any) {
-    console.error("DCA swap error:", err);
-    reply.status(500).send({ error: err.message });
-  }
+    console.log(
+      `DCA ${dca.toBase58()}: crank transaction ${size ?? "over limit"} bytes`
+    );
+
+    return {
+      task: {
+        serialized,
+        signature,
+        remainingAccounts,
+        lookupTables: swap.lookupTables,
+      },
+      size,
+    };
+  };
+};
+
+const dcaRequestDeps: DcaRequestDeps<DcaAccount> = {
+  fetchOrder: async (dca) => (await getDcaProgram()).account.dcaV0.fetch(dca),
+  fetchInputBalance: async (dcaAccount) => {
+    const inputAccountInfo = await provider.connection.getAccountInfo(
+      dcaAccount.inputAccount
+    );
+    return new BN(inputAccountInfo!.data.slice(64, 72), "le");
+  },
+  prepareTask,
+};
+
+server.post<{
+  Body: DcaRequestBody;
+  Params: { dcaKey: string };
+}>("/dca/:dcaKey", async (request, reply) => {
+  const { status, body } = await answerDcaRequest(
+    dcaRequestDeps,
+    request.params.dcaKey,
+    request.body
+  );
+  reply.status(status).send(body);
 });
 
 const start = async () => {

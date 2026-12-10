@@ -26,4 +26,7 @@ pub enum DataCreditsErrors {
 
   #[msg("Price oracle is not owned by a known Pyth receiver")]
   InvalidPriceOracleOwner,
+
+  #[msg("DAO is not the Helium DAO")]
+  InvalidDao,
 }

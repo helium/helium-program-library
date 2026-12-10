@@ -21,7 +21,7 @@ import {
   recipientKey,
   updateCompressionDestination,
 } from "@helium/lazy-distributor-sdk";
-import { init as initMiniFanout } from "@helium/mini-fanout-sdk";
+import { init as initMiniFanout, miniFanoutKey } from "@helium/mini-fanout-sdk";
 import { getAsset, getAssetProof } from "@helium/spl-utils";
 import { init as initTuktuk } from "@helium/tuktuk-sdk";
 import {
@@ -53,13 +53,15 @@ export const deleteMethod = publicProcedure.rewardContract.delete.handler(
     const wpProgram = await initWelcomePack(provider);
     const asset = await getAsset(assetEndpoint, assetPubkey);
 
-    if (asset) {
-      const assetOwner = new PublicKey(
+    const assetOwner =
+      asset &&
+      new PublicKey(
         typeof asset.ownership.owner === "string"
           ? asset.ownership.owner
           : asset.ownership.owner.toBase58()
       );
 
+    if (assetOwner) {
       // When asset is transferred to WelcomePack, assetOwner IS the pack address
       const directWelcomePack =
         await wpProgram.account.welcomePackV0.fetchNullable(assetOwner);
@@ -133,8 +135,10 @@ export const deleteMethod = publicProcedure.rewardContract.delete.handler(
       }
     }
 
-    // Step 2: Check for ACTIVE MiniFanout via recipient's destination
-    // The recipient account's destination field points to the mini fanout
+    // Step 2: Check for a MiniFanout. An ACTIVE one is the recipient's
+    // destination. A half-created one (the create's first transaction landed,
+    // its second did not) sits at the create address with no destination
+    // pointing to it.
     const mfProgram = await initMiniFanout(provider);
     const tuktukProgram = await initTuktuk(provider);
     const ldProgram = await initLd(provider);
@@ -145,79 +149,112 @@ export const deleteMethod = publicProcedure.rewardContract.delete.handler(
       recipientK
     );
 
-    if (recipientAcc && !recipientAcc.destination.equals(PublicKey.default)) {
-      const miniFanout = recipientAcc.destination;
-      // Wrap in try/catch because destination may point to a non-MiniFanout account
-      // which would cause a deserialization error rather than returning null
-      let miniFanoutAccount = null;
+    // A non-MiniFanout account throws on decode rather than returning null.
+    const fetchMiniFanout = async (key: PublicKey) => {
       try {
-        miniFanoutAccount = await mfProgram.account.miniFanoutV0.fetchNullable(
-          miniFanout
-        );
+        return await mfProgram.account.miniFanoutV0.fetchNullable(key);
       } catch {
-        // Destination exists but is not a MiniFanout account - treat as no contract
+        return null;
+      }
+    };
+
+    const destination =
+      recipientAcc && !recipientAcc.destination.equals(PublicKey.default)
+        ? recipientAcc.destination
+        : undefined;
+    const activeFanout = destination && (await fetchMiniFanout(destination));
+    const halfCreatedK =
+      assetOwner && miniFanoutKey(assetOwner, assetPubkey.toBuffer())[0];
+    const halfCreatedFanout =
+      !activeFanout && halfCreatedK && (await fetchMiniFanout(halfCreatedK));
+    const fanout = activeFanout
+      ? { kind: "active" as const, key: destination!, account: activeFanout }
+      : halfCreatedFanout
+        ? {
+            kind: "halfCreated" as const,
+            key: halfCreatedK!,
+            account: halfCreatedFanout,
+          }
+        : undefined;
+
+    if (fanout) {
+      const { key: miniFanout, account: miniFanoutAccount } = fanout;
+      if (miniFanoutAccount.owner.toBase58() !== signerWalletAddress) {
+        throw errors.UNAUTHORIZED({
+          message:
+            "Wallet is not the delegate of the reward contract for the specified entity.",
+        });
       }
 
-      if (miniFanoutAccount) {
-        if (miniFanoutAccount.owner.toBase58() !== signerWalletAddress) {
-          throw errors.UNAUTHORIZED({
-            message:
-              "Wallet is not the delegate of the reward contract for the specified entity.",
-          });
+      const task = miniFanoutAccount.nextTask.equals(miniFanout)
+        ? null
+        : await tuktukProgram.account.taskV0.fetchNullable(
+            miniFanoutAccount.nextTask
+          );
+      const preTask =
+        miniFanoutAccount.preTask &&
+        !miniFanoutAccount.nextPreTask.equals(miniFanout)
+          ? await tuktukProgram.account.taskV0.fetchNullable(
+              miniFanoutAccount.nextPreTask
+            )
+          : null;
+
+      const closeIx = await mfProgram.methods
+        .closeMiniFanoutV0()
+        .accountsPartial({
+          miniFanout: miniFanout,
+          taskRentRefund:
+            task?.rentRefund || new PublicKey(signerWalletAddress),
+        })
+        .remainingAccounts(
+          preTask
+            ? [
+                {
+                  pubkey: preTask.rentRefund,
+                  isWritable: true,
+                  isSigner: false,
+                },
+              ]
+            : []
+        )
+        .instruction();
+
+      switch (fanout.kind) {
+        case "active": {
+          const setRecipientIx = await (
+            await updateCompressionDestination({
+              program: ldProgram,
+              assetId: assetPubkey,
+              lazyDistributor,
+              destination: null,
+              getAssetFn: (_, id) => getAsset(assetEndpoint, id),
+              getAssetProofFn: (_, id) => getAssetProof(assetEndpoint, id),
+            })
+          ).instruction();
+
+          return buildDeleteTransaction(
+            [closeIx, setRecipientIx],
+            signerWalletAddress,
+            entityPubKey,
+            "Delete active reward contract",
+            connection,
+            errors
+          );
         }
-
-        const task = miniFanoutAccount.nextTask.equals(miniFanout)
-          ? null
-          : await tuktukProgram.account.taskV0.fetchNullable(
-              miniFanoutAccount.nextTask
-            );
-        const preTask =
-          miniFanoutAccount.preTask &&
-          !miniFanoutAccount.nextPreTask.equals(miniFanout)
-            ? await tuktukProgram.account.taskV0.fetchNullable(
-                miniFanoutAccount.nextPreTask
-              )
-            : null;
-
-        const closeIx = await mfProgram.methods
-          .closeMiniFanoutV0()
-          .accountsPartial({
-            miniFanout: miniFanout,
-            taskRentRefund:
-              task?.rentRefund || new PublicKey(signerWalletAddress),
-          })
-          .remainingAccounts(
-            preTask
-              ? [
-                  {
-                    pubkey: preTask.rentRefund,
-                    isWritable: true,
-                    isSigner: false,
-                  },
-                ]
-              : []
-          )
-          .instruction();
-
-        const setRecipientIx = await (
-          await updateCompressionDestination({
-            program: ldProgram,
-            assetId: assetPubkey,
-            lazyDistributor,
-            destination: null,
-            getAssetFn: (_, id) => getAsset(assetEndpoint, id),
-            getAssetProofFn: (_, id) => getAssetProof(assetEndpoint, id),
-          })
-        ).instruction();
-
-        return buildDeleteTransaction(
-          [closeIx, setRecipientIx],
-          signerWalletAddress,
-          entityPubKey,
-          "Delete active reward contract",
-          connection,
-          errors
-        );
+        case "halfCreated":
+          // No destination points to it, so only the fanout closes.
+          return buildDeleteTransaction(
+            [closeIx],
+            signerWalletAddress,
+            entityPubKey,
+            "Delete half-created reward contract",
+            connection,
+            errors
+          );
+        default: {
+          const unreachable: never = fanout;
+          return unreachable;
+        }
       }
     }
 

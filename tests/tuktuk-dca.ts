@@ -42,11 +42,13 @@ import {
   DCA_TEST_SIGNER,
   DCA_TEST_URL,
   runAllTasks as runAllTasksUtil,
+  setDcaServerExtraCheckRepayAccount,
   setDcaServerRepayBps,
   setDcaServerSkipLend,
 } from "./utils/dca-test-server";
 import { expectAnchorError } from "./utils/expectAnchorError";
 import { ensureTuktukDcaIdl } from "./utils/fixtures";
+import { expectDeprecated } from "./utils/deprecated";
 
 export const ANCHOR_PATH = "anchor";
 
@@ -101,7 +103,8 @@ describe("tuktuk-dca", () => {
     await tuktukProgram.methods
       .initializeTaskQueueV0({
         name: taskQueueName,
-        minCrankReward: new anchor.BN(1),
+        // More than a lamport, so a reward paid per order differs from a count of orders.
+        minCrankReward: new anchor.BN(7),
         capacity: 1000,
         lookupTables: [],
         staleTaskAge: 10000,
@@ -192,6 +195,10 @@ describe("tuktuk-dca", () => {
     }
   });
 
+  it("fails check_repay_v0 with Deprecated", async () => {
+    await expectDeprecated(provider, program.programId, "check_repay_v0", 9);
+  });
+
   describe("the pinned remote task", () => {
     const rejectedIndex = 9;
 
@@ -199,6 +206,10 @@ describe("tuktuk-dca", () => {
       dcaSigner?: PublicKey;
       dcaUrl?: string;
       slippageBpsFromOracle?: number;
+      intervalSeconds?: number;
+      numOrders?: number;
+      swapAmountPerOrder?: number;
+      instruction?: "initializeDcaV0" | "initializeDcaNestedV0";
     }) {
       const authority = Keypair.generate();
       await sendInstructions(provider, [
@@ -210,8 +221,14 @@ describe("tuktuk-dca", () => {
       ]);
       const destinationWallet = Keypair.generate().publicKey;
       await createAtaAndMint(provider, hntMint, new BN(0), destinationWallet);
-      const swapAmountPerOrder = new BN(1_000000);
-      await createAtaAndMint(provider, usdcMint, swapAmountPerOrder, me);
+      const numOrders = overrides.numOrders ?? 1;
+      const swapAmountPerOrder = new BN(overrides.swapAmountPerOrder ?? 1_000000);
+      await createAtaAndMint(
+        provider,
+        usdcMint,
+        swapAmountPerOrder.muln(numOrders),
+        me,
+      );
 
       const taskQueueAcc =
         await tuktukProgram.account.taskQueueV0.fetch(taskQueue);
@@ -222,37 +239,47 @@ describe("tuktuk-dca", () => {
         taskQueueAcc.capacity,
       );
 
-      return program.methods
-        .initializeDcaV0({
-          index: rejectedIndex,
-          numOrders: 1,
-          swapAmountPerOrder,
-          intervalSeconds: new anchor.BN(1),
-          slippageBpsFromOracle: overrides.slippageBpsFromOracle ?? 0,
-          taskId,
-          dcaSigner: overrides.dcaSigner ?? DCA_TEST_SIGNER.publicKey,
-          dcaUrl: overrides.dcaUrl ?? DCA_TEST_URL,
-        })
-        .accountsPartial({
-          core: {
-            rentPayer: me,
-            dcaPayer: me,
-            authority: authority.publicKey,
-            inputMint: usdcMint,
-            outputMint: hntMint,
-            inputPriceOracle: USDC_PRICE_FEED,
-            outputPriceOracle: HNT_PRICE_FEED,
-            destinationTokenAccount: getAssociatedTokenAddressSync(
-              hntMint,
-              destinationWallet,
-              true,
-            ),
-            taskQueue,
-          },
-          task: taskKey(taskQueue, taskId)[0],
-          queueAuthority,
-          taskQueueAuthority: taskQueueAuthorityKey(taskQueue, queueAuthority)[0],
-        })
+      const args = {
+        index: rejectedIndex,
+        numOrders,
+        swapAmountPerOrder,
+        intervalSeconds: new anchor.BN(overrides.intervalSeconds ?? 1),
+        slippageBpsFromOracle: overrides.slippageBpsFromOracle ?? 0,
+        taskId,
+        dcaSigner: overrides.dcaSigner ?? DCA_TEST_SIGNER.publicKey,
+        dcaUrl: overrides.dcaUrl ?? DCA_TEST_URL,
+      };
+      const accounts = {
+        core: {
+          rentPayer: me,
+          dcaPayer: me,
+          authority: authority.publicKey,
+          inputMint: usdcMint,
+          outputMint: hntMint,
+          inputPriceOracle: USDC_PRICE_FEED,
+          outputPriceOracle: HNT_PRICE_FEED,
+          destinationTokenAccount: getAssociatedTokenAddressSync(
+            hntMint,
+            destinationWallet,
+            true,
+          ),
+          taskQueue,
+        },
+        task: taskKey(taskQueue, taskId)[0],
+      };
+
+      return (
+        overrides.instruction === "initializeDcaNestedV0"
+          ? program.methods.initializeDcaNestedV0(args).accountsPartial(accounts)
+          : program.methods.initializeDcaV0(args).accountsPartial({
+              ...accounts,
+              queueAuthority,
+              taskQueueAuthority: taskQueueAuthorityKey(
+                taskQueue,
+                queueAuthority,
+              )[0],
+            })
+      )
         .signers([authority])
         .rpc({ skipPreflight: false });
     }
@@ -283,6 +310,34 @@ describe("tuktuk-dca", () => {
       await expectAnchorError(
         initializeWith({ slippageBpsFromOracle: 10000 }),
         "InvalidSlippage",
+      );
+    });
+
+    it("refuses an interval below the minimum", async () => {
+      await expectAnchorError(
+        initializeWith({ intervalSeconds: 0 }),
+        "InvalidInterval",
+      );
+    });
+
+    it("refuses more orders than the maximum", async () => {
+      await expectAnchorError(
+        initializeWith({ numOrders: 1001 }),
+        "InvalidNumOrders",
+      );
+    });
+
+    it("refuses a swap amount below the minimum", async () => {
+      await expectAnchorError(
+        initializeWith({ swapAmountPerOrder: 0 }),
+        "InvalidSwapAmount",
+      );
+    });
+
+    it("refuses initialize_dca_nested_v0 at top level", async () => {
+      await expectAnchorError(
+        initializeWith({ instruction: "initializeDcaNestedV0" }),
+        "InvalidCpiContext",
       );
     });
   });
@@ -611,6 +666,127 @@ describe("tuktuk-dca", () => {
       );
     };
 
+    const minCrankReward = async () =>
+      (
+        await tuktukProgram.account.taskQueueV0.fetch(taskQueue)
+      ).minCrankReward.toNumber();
+
+    const rentOf = async (account: PublicKey) =>
+      provider.connection.getMinimumBalanceForRentExemption(
+        (await provider.connection.getAccountInfo(account))!.data.length,
+      );
+
+    // The task the creation queues carries the first order's reward. Each later order's task
+    // is paid for out of the DCA.
+    it("funds the DCA with the crank rewards for later orders at creation", async () => {
+      expect(await lamportsOf(dca)).to.equal(
+        (await rentOf(dca)) + (numOrders - 1) * (await minCrankReward()),
+      );
+    });
+
+    // Runs one task and nothing else, where runAllTasks also runs what other tests left queued.
+    const runOnly = async (taskAddress: PublicKey) => {
+      const runTaskIxs = await runTask({
+        program: tuktukProgram,
+        task: taskAddress,
+        crankTurner: crankTurner.publicKey,
+      });
+      const tx = new Transaction().add(
+        ComputeBudgetProgram.setComputeUnitLimit({ units: 1400000 }),
+        ...runTaskIxs,
+      );
+      tx.recentBlockhash = (
+        await provider.connection.getLatestBlockhash("confirmed")
+      ).blockhash;
+      tx.feePayer = crankTurner.publicKey;
+      tx.sign(crankTurner);
+      const signature = await provider.connection.sendRawTransaction(
+        tx.serialize(),
+      );
+      await provider.connection.confirmTransaction(signature, "confirmed");
+      return signature;
+    };
+
+    const setMinCrankReward = (lamports: number) =>
+      tuktukProgram.methods
+        .updateTaskQueueV0({
+          minCrankReward: new BN(lamports),
+          capacity: null,
+          lookupTables: null,
+          updateAuthority: null,
+          staleTaskAge: null,
+        })
+        .accountsPartial({ payer: me, updateAuthority: me, taskQueue })
+        .rpc();
+
+    it("pays the next order's crank reward from the DCA", async () => {
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+      await runOnly(task);
+      // The second order runs from a task the first run returned. That task's rent moves on
+      // to the task after it, and the reward of the task after it is what is left to pay.
+      const { nextTask: secondTask } = await program.account.dcaV0.fetch(dca);
+      const reward = await minCrankReward();
+      const dcaBefore = await lamportsOf(dca);
+      const queueBefore = await lamportsOf(taskQueue);
+
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+      await runOnly(secondTask);
+
+      const { nextTask: thirdTask } = await program.account.dcaV0.fetch(dca);
+      expect(await lamportsOf(thirdTask)).to.equal(
+        await lamportsHeldBy(thirdTask),
+      );
+      expect(await lamportsOf(dca)).to.equal(dcaBefore - reward);
+      expect(await lamportsOf(taskQueue)).to.equal(queueBefore);
+    });
+
+    it("stops scheduling when the DCA cannot pay the next order", async () => {
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+      const reward = await minCrankReward();
+      const dcaBefore = await lamportsOf(dca);
+      const held = dcaBefore - (await rentOf(dca));
+
+      await setMinCrankReward(held + 1);
+      try {
+        await runOnly(task);
+      } finally {
+        await setMinCrankReward(reward);
+      }
+
+      // The order settled, and no task follows it: the DCA still names the task that ran.
+      const dcaAccount = await program.account.dcaV0.fetch(dca);
+      expect(dcaAccount.numOrders).to.equal(numOrders - 1);
+      expect(dcaAccount.isSwapping).to.equal(0);
+      expect(dcaAccount.nextTask.toBase58()).to.equal(task.toBase58());
+      expect(await provider.connection.getAccountInfo(task)).to.equal(null);
+      expect(await lamportsOf(dca)).to.equal(dcaBefore);
+
+      await program.methods
+        .closeDcaV0()
+        .accountsPartial({
+          dca,
+          authority: dcaAuthority.publicKey,
+        })
+        .signers([dcaAuthority])
+        .rpc({ skipPreflight: true });
+      expect(await program.account.dcaV0.fetchNullable(dca)).to.equal(null);
+    });
+
+    describe("when the run lists another account ahead of the free task", () => {
+      before(() => {
+        setDcaServerExtraCheckRepayAccount(Keypair.generate().publicKey);
+      });
+
+      after(() => {
+        setDcaServerExtraCheckRepayAccount(undefined);
+      });
+
+      it("refuses a next task key that is not the free task", async () => {
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        await expectAnchorError(runOnly(task), "InvalidCpiContext");
+      });
+    });
+
     // The wallet holds more lamports than a number carries exactly, so the payer here is a
     // keypair whose balance can be compared to the lamport.
     describe("with a rent payer other than the wallet", () => {
@@ -657,6 +833,30 @@ describe("tuktuk-dca", () => {
         expect(await program.account.dcaV0.fetchNullable(dca)).to.equal(null);
         expect(await lamportsOf(payer)).to.equal(before + closed);
         expect(await lamportsOf(taskQueue)).to.equal(queueBefore);
+      });
+
+      it("refunds unused crank funds on close", async () => {
+        const payer = rentPayer!.publicKey;
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        await runOnly(task);
+        // One order ran and paid for the task after it, so the rewards of the orders after
+        // that one remain in the DCA.
+        const unused = (numOrders - 2) * (await minCrankReward());
+        const closed =
+          (await rentOf(dca)) + unused + (await lamportsOf(inputAccount));
+        const before = await lamportsOf(payer);
+
+        await program.methods
+          .closeDcaV0()
+          .accountsPartial({
+            dca,
+            authority: dcaAuthority.publicKey,
+          })
+          .signers([dcaAuthority])
+          .rpc({ skipPreflight: true });
+
+        expect(await program.account.dcaV0.fetchNullable(dca)).to.equal(null);
+        expect(await lamportsOf(payer)).to.equal(before + closed);
       });
     });
 
@@ -713,7 +913,7 @@ describe("tuktuk-dca", () => {
     it("refuses a check_repay called outside the DCA's own task", async () => {
       await expectAnchorError(
         program.methods
-          .checkRepayV0({})
+          .checkRepayV1({})
           .accountsPartial({ dca })
           .rpc(),
         "InvalidCpiContext",
@@ -721,7 +921,7 @@ describe("tuktuk-dca", () => {
     });
 
     // swap_v0 runs only as a CPI from the DCA's own run_task_v0, the same binding
-    // check_repay_v0 carries. Called directly it must refuse on the binding, not on state.
+    // check_repay_v1 carries. Called directly it must refuse on the binding, not on state.
     it("refuses a swap called outside a tuktuk task run", async () => {
       await expectAnchorError(
         program.methods
@@ -733,8 +933,8 @@ describe("tuktuk-dca", () => {
     });
 
     // swap_v0 runs only in the window lend_v0 opens. The server leaves lend_v0 and
-    // check_repay_v0 out of this run, so the swap is alone in the task and swap_v0's own guard
-    // is the one that refuses it; with check_repay_v0 present its guard would refuse first.
+    // check_repay_v1 out of this run, so the swap is alone in the task and swap_v0's own guard
+    // is the one that refuses it; with check_repay_v1 present its guard would refuse first.
     describe("when the swap runs without a lend", () => {
       before(() => {
         setDcaServerSkipLend(true);

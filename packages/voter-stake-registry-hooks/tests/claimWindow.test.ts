@@ -1,15 +1,17 @@
 import { expect } from "chai";
+import { EPOCH_LENGTH, toClaimToEpoch } from "@helium/helium-sub-daos-sdk";
 import {
   ClaimDecision,
   EpochRewardsState,
   createClaimWindow,
+  throwForSkippedEpoch,
 } from "../src/utils/claimWindow";
 
 const lastClaimedEpoch = 20_000;
 
 const issued: EpochRewardsState = {
   subDaoEpochInfo: { rewardsIssued: true, hntRewardsIssued: true },
-  daoEpochInfo: { doneIssuingRewards: true, delegationRewardsIssued: true },
+  daoEpochInfo: { doneIssuingRewards: true },
 };
 
 // Decides epochs lastClaimedEpoch+1 .. lastClaimedEpoch+count in order.
@@ -64,32 +66,6 @@ describe("createClaimWindow", () => {
     );
   });
 
-  it("skips an epoch with no delegation rewards and applies the same window", () => {
-    const empty = lastClaimedEpoch + 5;
-    const { window, epochsWith } = run(200, (epoch) =>
-      epoch === empty
-        ? {
-            ...issued,
-            daoEpochInfo: {
-              doneIssuingRewards: true,
-              delegationRewardsIssued: false,
-            },
-          }
-        : issued,
-    );
-    const windowEnd = lastClaimedEpoch + 4 + 128;
-    expect(window.skipped).to.deep.equal([
-      { epoch: empty, reason: "no delegation rewards" },
-    ]);
-    expect(epochsWith("claim")).to.deep.equal([
-      ...range(lastClaimedEpoch + 1, empty - 1),
-      ...range(empty + 1, windowEnd),
-    ]);
-    expect(window.dropped).to.deep.equal(
-      range(windowEnd + 1, lastClaimedEpoch + 200),
-    );
-  });
-
   const unissuedArms: [string, EpochRewardsState][] = [
     ["no sub-DAO epoch info", { subDaoEpochInfo: null, daoEpochInfo: null }],
     [
@@ -104,10 +80,7 @@ describe("createClaimWindow", () => {
       "DAO epoch not done issuing rewards",
       {
         ...issued,
-        daoEpochInfo: {
-          doneIssuingRewards: false,
-          delegationRewardsIssued: true,
-        },
+        daoEpochInfo: { doneIssuingRewards: false },
       },
     ],
   ];
@@ -126,8 +99,8 @@ describe("createClaimWindow", () => {
   it("claims an epoch with no HNT rewards whatever the DAO epoch info holds", () => {
     const daoEpochInfos: EpochRewardsState["daoEpochInfo"][] = [
       null,
-      { doneIssuingRewards: false, delegationRewardsIssued: false },
-      { doneIssuingRewards: true, delegationRewardsIssued: false },
+      { doneIssuingRewards: false },
+      { doneIssuingRewards: true },
     ];
     for (const daoEpochInfo of daoEpochInfos) {
       const window = createClaimWindow();
@@ -149,5 +122,33 @@ describe("createClaimWindow", () => {
         daoEpochInfo: null,
       })),
     ).to.equal("skipped");
+  });
+});
+
+describe("toClaimToEpoch", () => {
+  const currTs = 100 * EPOCH_LENGTH + 5;
+
+  it("stops before the lockup end epoch for an ended cliff lockup", () => {
+    expect(toClaimToEpoch(currTs, 90 * EPOCH_LENGTH + 5, true, 0)).to.equal(89);
+  });
+
+  it("stops before the current epoch for an ended constant lockup", () => {
+    expect(toClaimToEpoch(currTs, 90 * EPOCH_LENGTH + 5, false, 0)).to.equal(
+      99,
+    );
+  });
+
+  it("stops at the epoch before the delegation expires", () => {
+    expect(
+      toClaimToEpoch(currTs, 200 * EPOCH_LENGTH, false, 95 * EPOCH_LENGTH),
+    ).to.equal(94);
+  });
+});
+
+describe("throwForSkippedEpoch", () => {
+  it("names an unissued epoch", () => {
+    expect(() => throwForSkippedEpoch({ epoch: 7, reason: "unissued" })).to.throw(
+      "Rewards for epoch 7 have not been issued yet, so the delegation cannot change or close yet.",
+    );
   });
 });

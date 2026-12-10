@@ -81,10 +81,11 @@ pub struct ClaimRewardsV1<'info> {
   pub hnt_mint: Box<Account<'info, Mint>>,
 
   #[account(
+    mut,
     seeds = ["dao_epoch_info".as_bytes(), dao.key().as_ref(), &args.epoch.to_le_bytes()],
     bump = dao_epoch_info.bump_seed,
     // Ensure that a pre HIP-138 claim can't accidentally be done.
-    constraint = dao_epoch_info.delegation_rewards_issued > 0,
+    constraint = args.epoch >= HNT_EPOCH @ ErrorCode::EpochTooEarly,
     constraint = dao_epoch_info.done_issuing_rewards @ ErrorCode::EpochNotClosed
   )]
   pub dao_epoch_info: Box<Account<'info, DaoEpochInfoV0>>,
@@ -186,6 +187,29 @@ pub fn handler(ctx: Context<ClaimRewardsV1>, args: ClaimRewardsArgsV0) -> Result
   )
   .unwrap();
 
+  // Cap each epoch's total claims at delegation_rewards_issued. Epochs claimed before this
+  // field existed read 0 claimed, so their cap is the full amount.
+  let unclaimed = ctx
+    .accounts
+    .dao_epoch_info
+    .delegation_rewards_issued
+    .saturating_sub(ctx.accounts.dao_epoch_info.delegation_rewards_claimed);
+  if rewards > unclaimed {
+    msg!(
+      "Delegation claim clamped: epoch {} rewards {} allowed {}",
+      args.epoch,
+      rewards,
+      unclaimed
+    );
+  }
+  let rewards = std::cmp::min(rewards, unclaimed);
+  ctx.accounts.dao_epoch_info.delegation_rewards_claimed = ctx
+    .accounts
+    .dao_epoch_info
+    .delegation_rewards_claimed
+    .checked_add(rewards)
+    .ok_or_else(|| error!(ErrorCode::ArithmeticError))?;
+
   delegated_position.set_claimed(args.epoch)?;
 
   let first_ts = ctx
@@ -263,6 +287,11 @@ pub fn handler(ctx: Context<ClaimRewardsV1>, args: ClaimRewardsArgsV0) -> Result
 
   let amount_left = ctx.accounts.delegator_pool.amount;
   let amount = std::cmp::min(rewards, amount_left);
+
+  // A zero amount still runs the circuit breaker window check, which can fail.
+  if amount == 0 {
+    return Ok(());
+  }
 
   if !not_four_proposals && eligible_count < 2 {
     burn_v0(

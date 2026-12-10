@@ -2,7 +2,7 @@
   "address": "hvsrNC3NKbcryqDs2DocYHZ9yPKEVzdSjQG6RVtK1s8",
   "metadata": {
     "name": "voter_stake_registry",
-    "version": "0.4.6",
+    "version": "0.4.12",
     "spec": "0.1.0",
     "description": "Heliums voter weight plugin for spl-governance"
   },
@@ -1878,20 +1878,14 @@
       "accounts": [
         {
           "name": "rent_refund",
-          "writable": true,
-          "relations": [
-            "marker"
-          ]
+          "writable": true
         },
         {
           "name": "marker",
           "writable": true
         },
         {
-          "name": "proposal",
-          "relations": [
-            "marker"
-          ]
+          "name": "proposal"
         },
         {
           "name": "system_program",
@@ -1927,6 +1921,87 @@
         },
         {
           "name": "proposal"
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "relinquish_foreign_vote_v0",
+      "discriminator": [
+        191,
+        193,
+        102,
+        121,
+        80,
+        48,
+        178,
+        77
+      ],
+      "accounts": [
+        {
+          "name": "registrar",
+          "writable": true,
+          "relations": [
+            "position"
+          ]
+        },
+        {
+          "name": "position",
+          "writable": true
+        },
+        {
+          "name": "mint",
+          "relations": [
+            "position"
+          ]
+        },
+        {
+          "name": "token_account"
+        },
+        {
+          "name": "owner",
+          "signer": true
+        },
+        {
+          "name": "marker",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  114
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "mint"
+              },
+              {
+                "kind": "account",
+                "path": "proposal"
+              }
+            ]
+          }
+        },
+        {
+          "name": "proposal"
+        },
+        {
+          "name": "rent_refund",
+          "writable": true,
+          "relations": [
+            "marker"
+          ]
         },
         {
           "name": "system_program",
@@ -2136,6 +2211,48 @@
       ]
     },
     {
+      "name": "repair_num_active_votes_v0",
+      "discriminator": [
+        156,
+        109,
+        178,
+        165,
+        36,
+        188,
+        196,
+        203
+      ],
+      "accounts": [
+        {
+          "name": "realm_authority",
+          "signer": true,
+          "relations": [
+            "registrar"
+          ]
+        },
+        {
+          "name": "registrar",
+          "relations": [
+            "position"
+          ]
+        },
+        {
+          "name": "position",
+          "writable": true
+        }
+      ],
+      "args": [
+        {
+          "name": "args",
+          "type": {
+            "defined": {
+              "name": "RepairNumActiveVotesArgsV0"
+            }
+          }
+        }
+      ]
+    },
+    {
       "name": "reset_lockup_v0",
       "discriminator": [
         163,
@@ -2239,31 +2356,6 @@
           "type": "i64"
         }
       ]
-    },
-    {
-      "name": "temp_release_position_v0",
-      "discriminator": [
-        18,
-        41,
-        232,
-        50,
-        253,
-        184,
-        27,
-        43
-      ],
-      "accounts": [
-        {
-          "name": "authority",
-          "signer": true,
-          "address": "hprdnjkbziK8NqhThmAn5Gu4XqrBbctX8du4PfJdgvW"
-        },
-        {
-          "name": "position",
-          "writable": true
-        }
-      ],
-      "args": []
     },
     {
       "name": "transfer_position_v0",
@@ -2499,8 +2591,7 @@
           "signer": true
         },
         {
-          "name": "to",
-          "signer": true
+          "name": "to"
         },
         {
           "name": "system_program",
@@ -2817,6 +2908,51 @@
           "type": {
             "defined": {
               "name": "UpdateRegistrarAuthorityArgsV0"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "update_registrar_namespace_v0",
+      "discriminator": [
+        19,
+        137,
+        50,
+        117,
+        185,
+        219,
+        10,
+        184
+      ],
+      "accounts": [
+        {
+          "name": "registrar",
+          "writable": true
+        },
+        {
+          "name": "realm_authority",
+          "signer": true,
+          "relations": [
+            "registrar"
+          ]
+        },
+        {
+          "name": "payer",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "args",
+          "type": {
+            "defined": {
+              "name": "UpdateRegistrarNamespaceArgsV0"
             }
           }
         }
@@ -3812,6 +3948,36 @@
       "code": 6060,
       "name": "NoChangesToCount",
       "msg": "No changes to count"
+    },
+    {
+      "code": 6061,
+      "name": "InvalidPosition",
+      "msg": "Position is not the position of the vote marker"
+    },
+    {
+      "code": 6062,
+      "name": "ArithmeticError",
+      "msg": "Error in arithmetic"
+    },
+    {
+      "code": 6063,
+      "name": "NumActiveVotesChanged",
+      "msg": "Position active vote count changed since the repair was prepared"
+    },
+    {
+      "code": 6064,
+      "name": "NumActiveVotesRaised",
+      "msg": "A repair can only lower the active vote count of a position"
+    },
+    {
+      "code": 6065,
+      "name": "ProposalNamespaceNotAllowed",
+      "msg": "Proposal namespace is not allowed by the registrar"
+    },
+    {
+      "code": 6066,
+      "name": "ProposalNamespaceNotForeign",
+      "msg": "Proposal is in the namespace of the registrar, or the registrar has no namespace"
     }
   ],
   "types": [
@@ -4378,6 +4544,10 @@
                 }
               }
             }
+          },
+          {
+            "name": "proposal_namespace",
+            "type": "pubkey"
           }
         ]
       }
@@ -4389,6 +4559,22 @@
         "fields": [
           {
             "name": "choice",
+            "type": "u16"
+          }
+        ]
+      }
+    },
+    {
+      "name": "RepairNumActiveVotesArgsV0",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "num_active_votes",
+            "type": "u16"
+          },
+          {
+            "name": "expected_num_active_votes",
             "type": "u16"
           }
         ]
@@ -4449,6 +4635,18 @@
         "fields": [
           {
             "name": "authority",
+            "type": "pubkey"
+          }
+        ]
+      }
+    },
+    {
+      "name": "UpdateRegistrarNamespaceArgsV0",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "proposal_namespace",
             "type": "pubkey"
           }
         ]

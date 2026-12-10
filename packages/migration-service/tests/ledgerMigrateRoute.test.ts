@@ -1,6 +1,7 @@
 import { Keypair, PublicKey } from "@solana/web3.js";
 import { expect } from "chai";
 import Fastify from "fastify";
+import { MigrateSimulationError } from "../src/ledger";
 import { ATTESTATION, registerLedgerMigrate } from "../src/ledgerMigrateRoute";
 
 describe("POST /ledger/migrate", () => {
@@ -8,14 +9,14 @@ describe("POST /ledger/migrate", () => {
   const from = Keypair.generate().publicKey;
   const to = Keypair.generate().publicKey;
 
-  const setup = () => {
+  const setup = (build: () => Promise<[]> = async () => []) => {
     const calls: [PublicKey, PublicKey][] = [];
     const server = Fastify();
     registerLedgerMigrate(server, {
       feePayer,
       getMigrateTransactions: async (f, t) => {
         calls.push([f, t]);
-        return [];
+        return build();
       },
     });
     return { server, calls };
@@ -81,5 +82,22 @@ describe("POST /ledger/migrate", () => {
     expect(res.statusCode).to.equal(400);
     expect(res.json().error).to.equal("Invalid destination wallet");
     expect(calls).to.have.length(0);
+  });
+
+  it("refuses with the simulation log when a transaction fails simulation", async () => {
+    const { server } = setup(async () => {
+      throw new MigrateSimulationError(
+        "Simulation failed: Program log: Error: insufficient funds"
+      );
+    });
+    const res = await post(server, {
+      from: from.toBase58(),
+      to: to.toBase58(),
+      attestation: ATTESTATION,
+    });
+    expect(res.statusCode).to.equal(400);
+    expect(res.json().error).to.equal(
+      "Simulation failed: Program log: Error: insufficient funds"
+    );
   });
 });

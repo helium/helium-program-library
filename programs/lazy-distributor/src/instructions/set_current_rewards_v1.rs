@@ -127,8 +127,8 @@ pub fn handler(ctx: Context<SetCurrentRewardsV1>, args: SetCurrentRewardsArgsV0)
     );
   } else if discriminator == RemoteTaskTransactionV0::DISCRIMINATOR {
     // The running task must be a RemoteV0 task signed by this oracle, and the signed message must
-    // bind that task's key, its `queued_at`, the hashed accounts, this recipient and this
-    // `(oracle_index, current_rewards)`. The reasons are on the two helpers below.
+    // bind that task's key, its `queued_at`, the hashed accounts, this lazy distributor, this
+    // recipient and this `(oracle_index, current_rewards)`. The reasons are on the two helpers below.
     let (task_key, task, run_task_ix) = running_remote_task(
       &ctx.accounts.sysvar_instructions,
       ctx.remaining_accounts,
@@ -140,6 +140,7 @@ pub fn handler(ctx: Context<SetCurrentRewardsV1>, args: SetCurrentRewardsArgsV0)
       task.queued_at,
       &data,
       &args,
+      ctx.accounts.lazy_distributor.key(),
       ctx.accounts.recipient.key(),
     )?;
   } else {
@@ -191,6 +192,15 @@ const RUN_TASK_TASK_ACCOUNT: usize = 3;
 /// Number of named accounts `run_task_v0` takes ahead of its remaining accounts.
 const RUN_TASK_HEADER_ACCOUNTS: usize = 6;
 
+/// The rewards oracle program. It depends on this crate, so its id is restated here.
+const REWARDS_ORACLE_ID: Pubkey = pubkey!("rorcfdX4h9m9swCKgcypaHJ8NGYVANBpmV9EHn3cYrF");
+/// sha256("global:set_current_rewards_wrapper_v2")[..8]
+const SET_CURRENT_REWARDS_WRAPPER_V2_DISC: [u8; 8] = [251, 147, 241, 180, 37, 151, 13, 127];
+/// Position of the lazy distributor in `set_current_rewards_wrapper_v2`'s account list.
+const WRAPPER_LAZY_DISTRIBUTOR_ACCOUNT: usize = 1;
+/// Position of the recipient in `set_current_rewards_wrapper_v2`'s account list.
+const WRAPPER_RECIPIENT_ACCOUNT: usize = 2;
+
 /// Finds the task `run_task_v0` is running among `remaining_accounts` and verifies it is a
 /// `RemoteV0` task signed by `signer`. Returns the task and the `run_task_v0` instruction.
 ///
@@ -233,16 +243,18 @@ fn running_remote_task(
 /// CompiledV0 gets no such check yet can leave its account reading as RemoteV0. This recomputes the
 /// same hash from the running task and requires it to equal the signed one, so a signature issued
 /// for any other task, or run over any other accounts, is rejected. It then requires the signed
-/// transaction to carry an instruction ending in this call's `(oracle_index, current_rewards)`, the
-/// trailing fields of every `set_current_rewards_wrapper_*` args, so the amount written is one the
-/// oracle signed rather than one the caller chose. That instruction must also reference the
-/// recipient this call writes, so the signed amount is bound to the account it is written to.
+/// transaction to carry the rewards oracle's `set_current_rewards_wrapper_v2` instruction for this
+/// call: that program, that discriminator and exactly this call's `(oracle_index, current_rewards)`
+/// as its data, with this call's lazy distributor and recipient at their positions in its account
+/// list. The amount written is then one the oracle signed for this recipient under this lazy
+/// distributor, and no other signed instruction can stand in for the wrapper.
 fn verify_remote_reward_binding(
   run_task_ix: &Instruction,
   task_key: Pubkey,
   task_queued_at: i64,
   message: &[u8],
   args: &SetCurrentRewardsArgsV0,
+  lazy_distributor: Pubkey,
   recipient: Pubkey,
 ) -> Result<()> {
   let remote_tx = RemoteTaskTransactionV0::try_deserialize(&mut &message[..])?;
@@ -296,16 +308,21 @@ fn verify_remote_reward_binding(
     ErrorCode::RemoteTaskHashMismatch
   );
 
-  let mut authorized_reward = [0u8; 10];
-  authorized_reward[..2].copy_from_slice(&args.oracle_index.to_le_bytes());
-  authorized_reward[2..].copy_from_slice(&args.current_rewards.to_le_bytes());
+  let mut wrapper_data = [0u8; 18];
+  wrapper_data[..8].copy_from_slice(&SET_CURRENT_REWARDS_WRAPPER_V2_DISC);
+  wrapper_data[8..10].copy_from_slice(&args.oracle_index.to_le_bytes());
+  wrapper_data[10..].copy_from_slice(&args.current_rewards.to_le_bytes());
+  let key_at = |index: Option<&u8>| {
+    index
+      .and_then(|&i| hashed_accounts.get(usize::from(i)))
+      .map(|meta| meta.pubkey)
+  };
   require!(
     tx.instructions.iter().any(|ix| {
-      ix.data.ends_with(&authorized_reward)
-        && ix
-          .accounts
-          .iter()
-          .any(|&idx| hashed_accounts.get(usize::from(idx)).map(|m| m.pubkey) == Some(recipient))
+      key_at(Some(&ix.program_id_index)) == Some(REWARDS_ORACLE_ID)
+        && ix.data == wrapper_data
+        && key_at(ix.accounts.get(WRAPPER_LAZY_DISTRIBUTOR_ACCOUNT)) == Some(lazy_distributor)
+        && key_at(ix.accounts.get(WRAPPER_RECIPIENT_ACCOUNT)) == Some(recipient)
     }),
     ErrorCode::RemoteRewardNotSigned
   );
@@ -328,10 +345,19 @@ mod tests {
   const ORACLE_INDEX: u16 = 0;
   const CURRENT_REWARDS: u64 = 5_000_000;
 
+  // Positions of the hashed accounts, in the compiled ordering: the writable signer, the writable
+  // account, then the read-only ones.
+  const PAYER: u8 = 0;
+  const RECIPIENT: u8 = 1;
+  const LAZY_DISTRIBUTOR: u8 = 2;
+  const REWARDS_ORACLE: u8 = 3;
+  // The wrapper's key to asset, and the program of any instruction that is not the wrapper.
+  const OTHER: u8 = 4;
+
   // A run_task_v0 instruction whose trailing accounts are the ones the reward task references. Only
   // the account list matters to the binding; verify_running_remote_task validates the program and
   // discriminator, which this unit exercises in isolation from.
-  fn run_task_ix(task: Pubkey, acc0: Pubkey, acc1: Pubkey) -> Instruction {
+  fn run_task_ix(task: Pubkey, hashed: &[Pubkey]) -> Instruction {
     let mut accounts: Vec<AccountMeta> = vec![
       AccountMeta::new(Pubkey::new_unique(), true), // crank_turner
       AccountMeta::new(Pubkey::new_unique(), false), // rent_refund
@@ -340,8 +366,11 @@ mod tests {
       AccountMeta::new_readonly(Pubkey::new_unique(), false), // system_program
       AccountMeta::new_readonly(IX_ID, false),      // sysvar_instructions
     ];
-    accounts.push(AccountMeta::new(acc0, false)); // writable, non-signer
-    accounts.push(AccountMeta::new_readonly(acc1, false)); // read-only
+    accounts.extend(
+      hashed
+        .iter()
+        .map(|key| AccountMeta::new_readonly(*key, false)),
+    );
     Instruction {
       program_id: Pubkey::new_unique(),
       accounts,
@@ -370,35 +399,44 @@ mod tests {
     data
   }
 
-  // The oracle-signed message: one instruction referencing accounts [0, 1], whose data ends in
-  // (oracle_index, current_rewards), and a verification hash independently derived here the way
-  // tuktuk's run_task_v0 derives it.
-  fn signed_message(task: Pubkey, queued_at: i64, acc0: Pubkey, acc1: Pubkey) -> Vec<u8> {
-    let mut reward_ix_data = vec![0u8; 8]; // wrapper discriminator (unread)
-    reward_ix_data.extend_from_slice(&ORACLE_INDEX.to_le_bytes());
-    reward_ix_data.extend_from_slice(&CURRENT_REWARDS.to_le_bytes());
+  // The instruction the oracle signs: set_current_rewards_wrapper_v2 over the accounts [payer,
+  // lazy_distributor, recipient, key_to_asset, ..], with args (oracle_index, current_rewards).
+  fn wrapper_ix() -> CompiledInstructionV0 {
+    let mut data = SET_CURRENT_REWARDS_WRAPPER_V2_DISC.to_vec();
+    data.extend_from_slice(&ORACLE_INDEX.to_le_bytes());
+    data.extend_from_slice(&CURRENT_REWARDS.to_le_bytes());
+    CompiledInstructionV0 {
+      program_id_index: REWARDS_ORACLE,
+      accounts: vec![PAYER, LAZY_DISTRIBUTOR, RECIPIENT, OTHER],
+      data,
+    }
+  }
 
+  // The oracle-signed message: `instructions`, which must reference all five hashed accounts, and a
+  // verification hash independently derived here the way tuktuk's run_task_v0 derives it.
+  fn signed_message(
+    task: Pubkey,
+    queued_at: i64,
+    hashed: &[Pubkey; 5],
+    instructions: Vec<CompiledInstructionV0>,
+  ) -> Vec<u8> {
     let mut preimage = Vec::new();
     preimage.extend_from_slice(task.as_ref());
     preimage.extend_from_slice(&queued_at.to_le_bytes());
-    // acc0 is in the writable region -> writable, acc1 is read-only. Neither is a signer.
-    preimage.extend_from_slice(acc0.as_ref());
-    preimage.extend_from_slice(&[1, 0]);
-    preimage.extend_from_slice(acc1.as_ref());
-    preimage.extend_from_slice(&[0, 0]);
+    // The payer and the recipient are writable, the rest are read-only. The signer byte is always 0.
+    for (key, writable) in hashed.iter().zip([1, 1, 0, 0, 0]) {
+      preimage.extend_from_slice(key.as_ref());
+      preimage.extend_from_slice(&[writable, 0]);
+    }
 
     let remote_tx = RemoteTaskTransactionV0 {
       verification_hash: hash(&preimage).to_bytes(),
       transaction: CompiledTransactionV0 {
-        num_rw_signers: 0,
+        num_rw_signers: 1,
         num_ro_signers: 0,
         num_rw: 1,
         accounts: vec![],
-        instructions: vec![CompiledInstructionV0 {
-          program_id_index: 0,
-          accounts: vec![0, 1],
-          data: reward_ix_data,
-        }],
+        instructions,
         signer_seeds: vec![],
       },
     };
@@ -412,9 +450,9 @@ mod tests {
   struct Case {
     task: Pubkey,
     queued_at: i64,
-    acc0: Pubkey,
-    acc1: Pubkey,
+    hashed: [Pubkey; 5],
     task_arg: Pubkey,
+    lazy_distributor: Pubkey,
     recipient: Pubkey,
     message: Vec<u8>,
     args: SetCurrentRewardsArgsV0,
@@ -422,19 +460,23 @@ mod tests {
 
   impl Case {
     fn valid() -> Self {
+      Self::signing(vec![wrapper_ix()])
+    }
+
+    // The valid call, over a signed transaction that carries `instructions`.
+    fn signing(instructions: Vec<CompiledInstructionV0>) -> Self {
       let task = Pubkey::new_unique();
       let queued_at = 42;
-      let acc0 = Pubkey::new_unique();
-      let acc1 = Pubkey::new_unique();
+      let mut hashed = [(); 5].map(|_| Pubkey::new_unique());
+      hashed[usize::from(REWARDS_ORACLE)] = REWARDS_ORACLE_ID;
       Case {
         task,
         queued_at,
-        acc0,
-        acc1,
+        hashed,
         task_arg: task,
-        // The signed instruction references accounts [0, 1]; the recipient is acc0.
-        recipient: acc0,
-        message: signed_message(task, queued_at, acc0, acc1),
+        lazy_distributor: hashed[usize::from(LAZY_DISTRIBUTOR)],
+        recipient: hashed[usize::from(RECIPIENT)],
+        message: signed_message(task, queued_at, &hashed, instructions),
         args: SetCurrentRewardsArgsV0 {
           oracle_index: ORACLE_INDEX,
           current_rewards: CURRENT_REWARDS,
@@ -443,13 +485,14 @@ mod tests {
     }
 
     fn run(self) -> Result<()> {
-      let ix = run_task_ix(self.task, self.acc0, self.acc1);
+      let ix = run_task_ix(self.task, &self.hashed);
       verify_remote_reward_binding(
         &ix,
         self.task_arg,
         self.queued_at,
         &self.message,
         &self.args,
+        self.lazy_distributor,
         self.recipient,
       )
     }
@@ -472,13 +515,14 @@ mod tests {
     let mut case = Case::valid();
     // The signature was issued for `case.task`; the task actually running is someone else's.
     case.task_arg = Pubkey::new_unique();
-    let ix = run_task_ix(case.task_arg, case.acc0, case.acc1);
+    let ix = run_task_ix(case.task_arg, &case.hashed);
     let err = verify_remote_reward_binding(
       &ix,
       case.task_arg,
       case.queued_at,
       &case.message,
       &case.args,
+      case.lazy_distributor,
       case.recipient,
     )
     .expect_err("must reject a foreign task");
@@ -491,8 +535,8 @@ mod tests {
   #[test]
   fn rejects_a_run_over_different_accounts() {
     let mut case = Case::valid();
-    // The reward's recipient (acc0) is swapped for an account the oracle never signed over.
-    case.acc0 = Pubkey::new_unique();
+    // The reward's recipient is swapped for an account the oracle never signed over.
+    case.hashed[usize::from(RECIPIENT)] = Pubkey::new_unique();
     let err = case.run().expect_err("must reject swapped accounts");
     assert_eq!(
       err_code(err),
@@ -515,13 +559,110 @@ mod tests {
   #[test]
   fn rejects_a_reward_written_to_an_unsigned_recipient() {
     let mut case = Case::valid();
-    // The signed instruction references acc0/acc1; writing to any other recipient is not authorized,
-    // even though the amount matches and the account hash is valid.
+    // The signed instruction names its own recipient; writing to any other recipient is not
+    // authorized, even though the amount matches and the account hash is valid.
     case.recipient = Pubkey::new_unique();
     let err = case.run().expect_err("must reject an unbound recipient");
     assert_eq!(
       err_code(err),
       ErrorCode::RemoteRewardNotSigned as u32 + 6000
+    );
+  }
+
+  fn expect_reward_not_signed(case: Case) {
+    let err = case.run().expect_err("must reject the signed transaction");
+    assert_eq!(
+      err_code(err),
+      ErrorCode::RemoteRewardNotSigned as u32 + 6000
+    );
+  }
+
+  #[test]
+  fn rejects_a_distribute_instruction_whose_data_ends_in_the_amount() {
+    // Another program's instruction over the same accounts, whose longer data ends in
+    // (oracle_index, current_rewards).
+    let mut data = vec![9u8; 100];
+    data.extend_from_slice(&ORACLE_INDEX.to_le_bytes());
+    data.extend_from_slice(&CURRENT_REWARDS.to_le_bytes());
+    expect_reward_not_signed(Case::signing(vec![CompiledInstructionV0 {
+      program_id_index: OTHER,
+      data,
+      ..wrapper_ix()
+    }]));
+  }
+
+  #[test]
+  fn rejects_wrapper_data_with_extra_bytes() {
+    // One more byte, ahead of the args or behind them: 19 bytes, not the wrapper's 18.
+    for extra_at in [8, 18] {
+      let mut data = wrapper_ix().data;
+      data.insert(extra_at, 0);
+      expect_reward_not_signed(Case::signing(vec![CompiledInstructionV0 {
+        data,
+        ..wrapper_ix()
+      }]));
+    }
+  }
+
+  #[test]
+  fn rejects_another_rewards_oracle_instruction_with_the_same_args() {
+    // set_current_rewards_wrapper_v1 takes the same args, under its own discriminator.
+    let mut data = wrapper_ix().data;
+    data[..8].copy_from_slice(&[162, 91, 235, 68, 36, 45, 155, 54]);
+    expect_reward_not_signed(Case::signing(vec![CompiledInstructionV0 {
+      data,
+      ..wrapper_ix()
+    }]));
+  }
+
+  #[test]
+  fn rejects_a_wrapper_for_another_lazy_distributor() {
+    let mut case = Case::valid();
+    // The oracle signed a reward under one lazy distributor; this call writes under another.
+    case.lazy_distributor = Pubkey::new_unique();
+    expect_reward_not_signed(case);
+  }
+
+  #[test]
+  fn rejects_recipient_in_a_slot_other_than_2() {
+    expect_reward_not_signed(Case::signing(vec![CompiledInstructionV0 {
+      accounts: vec![PAYER, LAZY_DISTRIBUTOR, OTHER, RECIPIENT],
+      ..wrapper_ix()
+    }]));
+  }
+
+  #[test]
+  fn rejects_a_wrapper_with_no_account_2() {
+    expect_reward_not_signed(Case::signing(vec![
+      CompiledInstructionV0 {
+        accounts: vec![RECIPIENT, LAZY_DISTRIBUTOR],
+        ..wrapper_ix()
+      },
+      CompiledInstructionV0 {
+        program_id_index: OTHER,
+        accounts: vec![],
+        data: vec![],
+      },
+    ]));
+  }
+
+  #[test]
+  fn rejects_another_program_with_the_wrapper_discriminator() {
+    expect_reward_not_signed(Case::signing(vec![CompiledInstructionV0 {
+      program_id_index: OTHER,
+      ..wrapper_ix()
+    }]));
+  }
+
+  // rewards-oracle depends on this crate, so its id and the wrapper's discriminator are restated
+  // here. This holds them to the rewards oracle's source and to the instruction's name.
+  #[test]
+  fn pins_rewards_oracle_id_and_discriminator() {
+    assert!(include_str!("../../../rewards-oracle/src/lib.rs")
+      .contains(&format!("declare_id!(\"{REWARDS_ORACLE_ID}\");")));
+    assert_eq!(
+      hash(b"global:set_current_rewards_wrapper_v2").to_bytes()[..8],
+      SET_CURRENT_REWARDS_WRAPPER_V2_DISC
     );
   }
 

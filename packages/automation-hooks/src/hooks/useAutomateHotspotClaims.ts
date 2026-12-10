@@ -372,7 +372,7 @@ export const useAutomateHotspotClaims = ({
         // If cron exists but was removed from queue due to insufficient SOL, requeue it
         instructions.push(
           await hplCronsProgram.methods
-            .requeueEntityClaimCronV0()
+            .requeueEntityClaimCronV1()
             .accounts({
               taskQueue: TASK_QUEUE,
               cronJob,
@@ -381,6 +381,7 @@ export const useAutomateHotspotClaims = ({
                 authority,
                 "entity_claim"
               )[0],
+              nextScheduleTask: cronJobAccount.nextScheduleTask,
             })
             .instruction()
         );

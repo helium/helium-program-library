@@ -1,5 +1,33 @@
 # Change Log
 
+## 0.12.2
+
+### Patch Changes
+
+- [#1399](https://github.com/helium/helium-program-library/pull/1399) [`9784253`](https://github.com/helium/helium-program-library/commit/97842537ba48331a253327e2568b30e29da9c809) Thanks [@bryzettler](https://github.com/bryzettler)! - Comments only: explain why the price lookup stays unbounded and why the fee transaction keeps no wallet guard reserve.
+
+## 0.12.1
+
+### Patch Changes
+
+- [#1397](https://github.com/helium/helium-program-library/pull/1397) [`72411b6`](https://github.com/helium/helium-program-library/commit/72411b6b09f42c88f1a22f577e06c7eade61c145) Thanks [@bryzettler](https://github.com/bryzettler)! - `/estimate`, `/estimates` and `/fees` work for IOT. Jupiter has no SOL to IOT route, so IOT is priced from its sale: the service builds the IOT to SOL swap of a 43,000 IOT probe, scales the amount to 0.020015 SOL (rounded up), and builds the scaled amount to verify it. A verify that pays out more than 105% of 0.020015 SOL is refused. A verify that pays out less is scaled once more, and `/fees` still refuses a build under 95%. An IOT `/fees` request makes up to three `/build` calls. The IOT fee-funding swap is bounded by `maxAccounts=20` only, because no IOT route fits both `maxAccounts=20` and `maxBytes=950`. Every `/fees` transaction over 1232 bytes is now refused before its simulation.
+
+  `/fees` signs one transaction for a wallet and token at a time. While the build is in flight, and for 90 seconds after it resolves, a request for the same wallet and token returns the same signed transaction. A request for another token builds its own transaction. Each instance of the service keeps this record in its own memory.
+
+  Each instance signs at most `FUND_FEES_MAX_PER_MINUTE` (default 20) new `/fees` transactions in any minute, over all wallets. Past the limit, `/fees` answers 429.
+
+  The service keeps each token's estimate for 15 seconds. `/estimate`, `/estimates` and `/fees` share it.
+
+  A failed request now answers `{ "error": "<message>" }` with HTTP 400 when the request is wrong (a missing or invalid `wallet` or `mint`, a mint the service does not swap, or the platform wallet as the user), 429 when the instance has signed its limit for the minute, 502 when the service refuses Jupiter's answer or Jupiter does not answer in 15 seconds, and 500 for any other failure. The service removes the RPC URL and the Jupiter API key from the message and from its logs, and no longer logs its RPC URL at start or in a failure to start.
+
+  The build targets ES2020.
+
+## 0.12.0
+
+### Minor Changes
+
+- [#1394](https://github.com/helium/helium-program-library/pull/1394) [`fdd3b91`](https://github.com/helium/helium-program-library/commit/fdd3b9113b6ad0300c317d57a67b67009932bf09) Thanks [@madninja](https://github.com/madninja)! - The tokens-to-rent service prices and builds its swaps through Jupiter's Swap V2 `GET /swap/v2/build` instead of `/v1/quote` and `POST /swap/v1/swap-instructions`, and no longer depends on `@jup-ag/api`. `JUPITER_URL` is replaced by `JUPITER_API_URL`, the API's base URL, which defaults to `https://api.jup.ag`; `JUPITER_API_KEY` is sent as `x-api-key`. The platform fee settings `JUPITER_FEE_BPS` and `JUPITER_FEE_ACCOUNT` are removed. The fee-funding swap is bounded with `maxAccounts=20` and `maxBytes=950`, a budget that aims to keep the transaction under 1232 bytes (an estimate from measured routes), in place of `onlyDirectRoutes`, which `/build` does not take. Every request excludes Jupiter RFQ v2. A `/build` answer that fails validation, swaps other mints or another amount than requested, routes through RFQ v2, or carries `otherInstructions` is refused. The transaction's compute unit limit is 20% over the units it uses in simulation, and a request whose transaction fails simulation is refused. The transaction drops the unit price `/build` returns, so the user repays the flat 10000 lamports as before. A `/fees` build whose setup creates a token account besides the user's wrapped SOL account is refused, since the loan covers the rent of that one account. `/fees` refuses the platform wallet as `wallet`, and refuses a build with any instruction that names the platform wallet, as its program or as an account with any flags. `/fees` also refuses a build that quotes less than 19,014,250 lamports of SOL, which is 95% of the 0.020015 SOL that `/estimate` prices. `/estimates` returns the mints that quote and answers 500 only when all of them fail. The package gains a `test` script for its unit tests.
+
 ## 0.11.23
 
 ### Patch Changes

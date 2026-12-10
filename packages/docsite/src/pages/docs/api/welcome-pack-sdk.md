@@ -6,28 +6,29 @@ If you are looking for a quick start guide, check out the [Getting Started](/doc
 
 ## Instructions
 
-### claim_welcome_pack_v0
+### claim_welcome_pack_v1
 
 #### Accounts
 
 | Name                     | Mutability | Signer | Docs |
 | ------------------------ | ---------- | ------ | ---- |
-| claimer                  | immut      | no     |      |
-| rent_refund              | immut      | no     |      |
+| claimer                  | mut        | yes    |      |
+| claim_approver           | immut      | yes    |      |
+| rent_refund              | mut        | no     |      |
 | asset_return_address     | immut      | no     |      |
 | owner                    | immut      | no     |      |
-| welcome_pack             | immut      | no     |      |
+| welcome_pack             | mut        | no     |      |
 | rewards_mint             | immut      | no     |      |
-| recipient                | immut      | no     |      |
-| rewards_recipient        | immut      | no     |      |
-| token_account            | immut      | no     |      |
+| recipient                | mut        | no     |      |
+| rewards_recipient        | mut        | no     |      |
+| token_account            | mut        | no     |      |
 | queue_authority          | immut      | no     |      |
-| task_queue               | immut      | no     |      |
+| task_queue               | mut        | no     |      |
 | task_queue_authority     | immut      | no     |      |
-| task                     | immut      | no     |      |
-| pre_task                 | immut      | no     |      |
+| task                     | mut        | no     |      |
+| pre_task                 | mut        | no     |      |
 | tree_authority           | immut      | no     |      |
-| merkle_tree              | immut      | no     |      |
+| merkle_tree              | mut        | no     |      |
 | log_wrapper              | immut      | no     |      |
 | compression_program      | immut      | no     |      |
 | system_program           | immut      | no     |      |
@@ -118,7 +119,7 @@ undefined
 
 ## Types
 
-### ClaimWelcomePackArgsV0
+### ClaimWelcomePackArgsV1
 
 | Field                         | Type            |
 | ----------------------------- | --------------- |

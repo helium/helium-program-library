@@ -284,6 +284,50 @@ ProxyRegistrar.init(
   }
 );
 
+// Proxy votes this service signed per position and proposal. Written with
+// raw SQL by the proxy vote route. count is the number of distinct vote
+// changes this service served for the position. A repeat of the last served
+// choices costs no count.
+export class ProxyVoteCount extends Model {
+  declare mint: string;
+  declare proposal: string;
+  declare count: number;
+  declare lastChoices: number[];
+  declare cleanupQueued: boolean;
+}
+ProxyVoteCount.init(
+  {
+    mint: {
+      type: DataTypes.STRING,
+      primaryKey: true,
+    },
+    proposal: {
+      type: DataTypes.STRING,
+      primaryKey: true,
+    },
+    count: {
+      type: DataTypes.INTEGER,
+      allowNull: false,
+    },
+    lastChoices: {
+      type: DataTypes.ARRAY(DataTypes.INTEGER),
+      allowNull: false,
+    },
+    cleanupQueued: {
+      type: DataTypes.BOOLEAN,
+      allowNull: false,
+    },
+  },
+  {
+    sequelize,
+    modelName: "proxy_vote_count",
+    tableName: "proxy_vote_counts",
+    underscored: true,
+    timestamps: true,
+    createdAt: false,
+  }
+);
+
 export class ProxyAssignment extends Model {
   declare address: string;
   declare voter: string;

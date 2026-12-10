@@ -1,6 +1,6 @@
 use anchor_lang::prelude::*;
 
-use crate::EpochTrackerV0;
+use crate::{error::ErrorCode, EpochTrackerV0, HELIUM_TASK_QUEUE};
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Default)]
 pub struct UpdateEpochTrackerArgs {
   pub epoch: Option<u64>,
@@ -23,6 +23,11 @@ pub fn handler(ctx: Context<UpdateEpochTracker>, args: UpdateEpochTrackerArgs) -
     ctx.accounts.epoch_tracker.authority = authority;
   }
   if let Some(task_queue) = args.task_queue {
+    // The default key names no queue, which stands the tracker down.
+    require!(
+      task_queue == HELIUM_TASK_QUEUE || task_queue == Pubkey::default(),
+      ErrorCode::InvalidTaskQueue
+    );
     ctx.accounts.epoch_tracker.task_queue = task_queue;
   }
 

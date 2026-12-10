@@ -6,8 +6,10 @@ import { sign } from "tweetnacl";
 import { PROGRAM_ID } from "./constants";
 import { welcomePackResolvers } from "./resolvers";
 
-export type ClaimApprovalV0 = {
-  uniqueId: Number;
+export type ClaimApprovalV1 = {
+  welcomePack: PublicKey;
+  uniqueId: number;
+  claimApprover: PublicKey;
   expirationTimestamp: BN;
 };
 
@@ -15,13 +17,20 @@ export { claimWelcomePack } from "./functions/claimWelcomePack";
 export { closeWelcomePack } from "./functions/closeWelcomePack";
 export { initializeWelcomePack } from "./functions/initializeWelcomePack";
 
+/**
+ * The message a pack's owner signs to approve one claim of the pack, made
+ * under the `claimApprover` key. The program rebuilds it byte for byte.
+ */
+export const claimApprovalMessage = (claimApproval: ClaimApprovalV1): Buffer =>
+  Buffer.from(
+    `Approve welcome pack ${claimApproval.welcomePack.toBase58()} invite ${claimApproval.uniqueId.toString()} for key ${claimApproval.claimApprover.toBase58()} expiring ${claimApproval.expirationTimestamp.toString()}`
+  );
+
 export function claimApprovalSignature(
-  claimApproval: ClaimApprovalV0,
+  claimApproval: ClaimApprovalV1,
   approver: Keypair
 ) {
-  const buf = Buffer.from(
-    `Approve invite ${claimApproval.uniqueId.toString()} expiring ${claimApproval.expirationTimestamp.toString()}`
-  );
+  const buf = claimApprovalMessage(claimApproval);
   return Buffer.from(sign.detached(Uint8Array.from(buf), approver.secretKey));
 }
 

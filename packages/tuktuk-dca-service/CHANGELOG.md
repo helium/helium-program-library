@@ -1,5 +1,28 @@
 # Change Log
 
+## 0.12.2
+
+### Patch Changes
+
+- 982493b: Breaking: callers move to the new V1 instructions: hpl-crons requeue_entity_claim_cron_v1, queue_relinquish_expired_vote_marker_v1, queue_relinquish_expired_proxy_vote_marker_v1 and return_pyth_task_v1; dc-auto-top close_auto_top_off_v1 and close_legacy_auto_top_off_v1; tuktuk-dca check_repay_v1. The V0 instructions, and welcome-pack claim_welcome_pack_v0, stay in the IDL and fail with the new Deprecated error. close_auto_top_off_v1 also takes the top off's dca account, and fails with DcaStillOpen until close_dca_v0 closes it. start_delegation_claim_bot_v1 now accepts only the position owner; admin tools that restart a bot move to start_delegation_claim_bot_v2, which also takes the epoch tracker. Ship these packages only after the program upgrades.
+- Updated dependencies [5848f74]
+- Updated dependencies [982493b]
+- Updated dependencies [5383b18]
+  - @helium/tuktuk-dca-sdk@0.13.0
+  - @helium/spl-utils@0.16.1
+
+## 0.12.1
+
+### Patch Changes
+
+- [#1399](https://github.com/helium/helium-program-library/pull/1399) [`cbd5a8f`](https://github.com/helium/helium-program-library/commit/cbd5a8fa0784975cd7a4314a96a7e31797511fc2) Thanks [@bryzettler](https://github.com/bryzettler)! - Bound DCA routes with maxAccounts 20 as well as maxBytes 520, and measure the crank turner's transaction (compute budget, ed25519 check and run_task_v0) before answering. When it is over 1232 bytes, build the swap once more with maxBytes lowered by the overshoot, and refuse the order when it still does not fit.
+
+## 0.12.0
+
+### Minor Changes
+
+- [#1394](https://github.com/helium/helium-program-library/pull/1394) [`08fe42c`](https://github.com/helium/helium-program-library/commit/08fe42ca2c47070e74ffc1e9d686ae8c4da89f36) Thanks [@madninja](https://github.com/madninja)! - The DCA service builds each order's swap through Jupiter's Swap V2 `GET /swap/v2/build` instead of `/swap/v1/quote` and `POST /swap/v1/swap-instructions`. The swap payer PDA is the taker, and `maxBytes` of 520 replaces `onlyDirectRoutes`, which `/build` does not take: it aims to keep the bare swap small enough that the crank turner's task transaction, which carries the swap again inside the signed remote task, stays under 1232 bytes. A `/build` answer that fails validation, swaps other mints or another amount than the order, routes through Jupiter RFQ v2 (which every request excludes), or carries `otherInstructions` is refused. A build whose setup holds a System Program instruction, or creates an associated token account that does not exist yet, is refused, because the swap payer PDA would pay for it. Jupiter's compute budget instructions are left out of the task, and the lookup tables are returned by key. The package gains a `test` script for its unit tests. `JUPITER_API_URL` now defaults to `https://api.jup.ag` instead of `https://lite-api.jup.ag`, the service warns at start when `JUPITER_API_KEY` is not set, and the unused `@jup-ag/core` dependency is removed.
+
 ## 0.11.25
 
 ### Patch Changes

@@ -37,4 +37,12 @@ pub enum ErrorCode {
 
   #[msg("The rent refund of the task is not writable")]
   RentRefundAccountNotWritable,
+
+  #[msg("Interval between orders is below the minimum")]
+  InvalidInterval,
+
+  #[msg("Swap amount per order is below the minimum")]
+  InvalidSwapAmount,
+  #[msg("The instruction is deprecated")]
+  Deprecated,
 }

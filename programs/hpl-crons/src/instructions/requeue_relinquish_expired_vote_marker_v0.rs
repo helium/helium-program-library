@@ -1,5 +1,6 @@
-use std::{cmp::max, vec};
+use std::vec;
 
+use crate::relinquish_trigger_ts;
 use anchor_lang::{prelude::*, system_program, InstructionData};
 use spl_token::solana_program::instruction::Instruction;
 use tuktuk_program::{
@@ -45,7 +46,10 @@ pub fn handler(
 
   Ok(RunTaskReturnV0 {
     tasks: vec![TaskReturnV0 {
-      trigger: TriggerV0::Timestamp(max(Clock::get()?.unix_timestamp, args.trigger_ts)),
+      trigger: TriggerV0::Timestamp(relinquish_trigger_ts(
+        Clock::get()?.unix_timestamp,
+        args.trigger_ts,
+      )),
       transaction: TransactionSourceV0::CompiledV0(compiled_tx),
       crank_reward: None,
       free_tasks: 0,

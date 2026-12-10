@@ -12,7 +12,7 @@ use crate::{
 pub struct SwapArgsV0 {
   /// The swap instruction's data, built off-chain and opaque here. What it is allowed to do is
   /// bounded by the program it runs against, which is pinned, and by the repayment
-  /// `check_repay_v0` prices against the oracles afterwards.
+  /// `check_repay_v1` prices against the oracles afterwards.
   pub data: Vec<u8>,
 }
 
@@ -23,7 +23,7 @@ pub struct SwapArgsV0 {
 /// program it invoked is the one that set it, requires the bytes to be a `RunTaskReturnV0`. A
 /// swap program that returns a value of its own therefore fails the whole run. Invoked through
 /// here the swap program is a child, whose return data `run_task_v0` ignores, and the only
-/// return this run makes is `check_repay_v0`'s.
+/// return this run makes is `check_repay_v1`'s.
 #[derive(Accounts)]
 #[instruction(args: SwapArgsV0)]
 pub struct SwapV0<'info> {
@@ -49,12 +49,14 @@ pub fn handler<'info>(
   args: SwapArgsV0,
 ) -> Result<()> {
   // The binding comes before the state check so that a call from outside the DCA's own task is
-  // refused as InvalidCpiContext rather than LendNotCalled, matching check_repay_v0.
+  // refused as InvalidCpiContext rather than LendNotCalled, matching check_repay_v1.
   verify_running_in_tuktuk(
     ctx.accounts.instruction_sysvar.to_account_info(),
-    ctx.accounts.dca.load()?.next_task,
+    ctx.accounts.dca.key(),
+    &*ctx.accounts.dca.load()?,
+    &ctx.accounts.next_task,
   )?;
-  // The swap runs only between `lend_v0` and `check_repay_v0`: the window where the input is out
+  // The swap runs only between `lend_v0` and `check_repay_v1`: the window where the input is out
   // on loan and the output is still to be priced.
   require_eq!(
     ctx.accounts.dca.load()?.is_swapping,

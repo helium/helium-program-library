@@ -31,12 +31,18 @@ import {
 } from "@solana/spl-token";
 import { PublicKey, TransactionInstruction } from "@solana/web3.js";
 import BN from "bn.js";
+import { assertClaimTransactionFits } from "@/lib/utils/claim-transaction";
 import { toTokenAmountOutput } from "@/lib/utils/token-math";
 
 export const claim = publicProcedure.rewardContract.claim.handler(
   async ({ input, errors }) => {
-    const { entityPubKey, signerWalletAddress, delegateSignature, expiration } =
-      input;
+    const {
+      entityPubKey,
+      signerWalletAddress,
+      delegateSignature,
+      expiration,
+      ephemeralPubkey,
+    } = input;
 
     const expirationTs = Math.floor(new Date(expiration).getTime() / 1000);
     const now = Math.floor(Date.now() / 1000);
@@ -80,8 +86,11 @@ export const claim = publicProcedure.rewardContract.claim.handler(
       throw errors.NOT_FOUND({ message: "Reward contract not found." });
     }
 
+    const claimApprover = new PublicKey(ephemeralPubkey);
     const approval = verifyClaimApproval({
+      welcomePack: found.welcomePackK,
       uniqueId: found.welcomePack.uniqueId,
+      claimApprover,
       expirationTs,
       owner: found.welcomePack.owner.toBytes(),
       signatureBase64: delegateSignature,
@@ -101,6 +110,7 @@ export const claim = publicProcedure.rewardContract.claim.handler(
       tuktukProgram,
       welcomePackK: found.welcomePackK,
       welcomePack: found.welcomePack,
+      claimApprover,
       assetEndpoint,
       signerWalletAddress,
       feePayerWallet,
@@ -157,6 +167,7 @@ async function buildClaimTransaction({
   tuktukProgram,
   welcomePackK,
   welcomePack,
+  claimApprover,
   assetEndpoint,
   signerWalletAddress,
   feePayerWallet,
@@ -172,6 +183,7 @@ async function buildClaimTransaction({
   welcomePack: NonNullable<
     Awaited<ReturnType<typeof wpProgram.account.welcomePackV0.fetchNullable>>
   >;
+  claimApprover: PublicKey;
   assetEndpoint: string;
   signerWalletAddress: string;
   feePayerWallet: ReturnType<typeof loadKeypair>;
@@ -191,6 +203,7 @@ async function buildClaimTransaction({
       await claimWelcomePack({
         program: wpProgram,
         claimer: new PublicKey(signerWalletAddress),
+        claimApprover,
         tuktukProgram,
         taskQueue: new PublicKey(process.env.HPL_CRONS_TASK_QUEUE!),
         welcomePack: welcomePackK,
@@ -252,6 +265,7 @@ async function buildClaimTransaction({
     },
     signers: [feePayerWallet],
   });
+  assertClaimTransactionFits(tx);
 
   const tag = generateTransactionTag({
     type: TRANSACTION_TYPES.REWARD_CONTRACT_CLAIM,

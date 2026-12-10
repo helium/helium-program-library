@@ -54,18 +54,20 @@ pub struct TrackDcBurnV0<'info> {
 pub fn handler(ctx: Context<TrackDcBurnV0>, args: TrackDcBurnArgsV0) -> Result<()> {
   let curr_ts = ctx.accounts.registrar.clock_unix_timestamp();
   ctx.accounts.sub_dao_epoch_info.epoch = current_epoch(curr_ts);
-  if let Err(e) = update_subdao_vehnt(
+  match update_subdao_vehnt(
     &mut ctx.accounts.sub_dao,
     &mut ctx.accounts.sub_dao_epoch_info,
     curr_ts,
   ) {
+    // The update took the veHNT snapshot of this epoch.
+    Ok(()) => ctx.accounts.sub_dao_epoch_info.initialized = true,
     // This shouldn't usually happen, but failure can occur
     // if subdao epoch info isn't updated linearly. Dc burns should still be tracked
-    // in this scenario.
-    msg!("Failed to update sub_dao vehnt: {:?}", e);
+    // in this scenario. The info stays uninitialized, so the first update after
+    // the repair takes the snapshot.
+    Err(e) => msg!("Failed to update sub_dao vehnt: {:?}", e),
   };
 
-  ctx.accounts.sub_dao_epoch_info.initialized = true;
   ctx.accounts.sub_dao_epoch_info.sub_dao = ctx.accounts.sub_dao.key();
   ctx.accounts.sub_dao_epoch_info.dc_burned += args.dc_burned;
   ctx.accounts.sub_dao_epoch_info.bump_seed = ctx.bumps.sub_dao_epoch_info;

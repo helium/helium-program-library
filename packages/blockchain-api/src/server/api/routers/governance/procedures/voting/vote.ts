@@ -8,7 +8,10 @@ import {
   generateTransactionTag,
   TRANSACTION_TYPES,
 } from "@/lib/utils/transaction-tags";
-import { init as initHplCrons } from "@helium/hpl-crons-sdk";
+import {
+  init as initHplCrons,
+  relinquishTaskQueueing,
+} from "@helium/hpl-crons-sdk";
 import { init as initProxy, proxyAssignmentKey } from "@helium/nft-proxy-sdk";
 import { init as initProposal } from "@helium/proposal-sdk";
 import { init as initStateController } from "@helium/state-controller-sdk";
@@ -35,7 +38,9 @@ import BN from "bn.js";
 import {
   TASK_QUEUE,
   validatePositionOwnershipBatch,
+  requirePositionRegistrars,
   buildBatchedTransactions,
+  isForeignProposal,
 } from "../helpers";
 import type { InstructionGroup } from "../helpers";
 
@@ -132,7 +137,7 @@ export const vote = publicProcedure.governance.vote.handler(
 
     // Ownership for every position in one batched call (ceil(N/100) round-trips
     // instead of one getAccountInfo per position).
-    const isOwnerByIndex = await validatePositionOwnershipBatch(
+    const ownershipByIndex = await validatePositionOwnershipBatch(
       connection,
       positionMintPubkeys,
       walletPubkey,
@@ -142,43 +147,27 @@ export const vote = publicProcedure.governance.vote.handler(
     // each position's registrar (→ proxyConfig), then fetch all proxy assignments
     // in one batched call instead of one fetchNullable per position. Without this,
     // a large proxied voter triggers ~2 sequential RPCs per position and the
-    // request exceeds the gateway timeout.
-    const registrarKeySet = new Set<string>();
-    positionAccounts.forEach(
-      (acc: (typeof positionAccounts)[number], i: number) => {
-        if (acc && !isOwnerByIndex[i]) {
-          registrarKeySet.add(acc.registrar.toBase58());
-        }
-      },
-    );
-    const registrarKeysToFetch: string[] = Array.from(registrarKeySet);
-    const registrarAccounts = registrarKeysToFetch.length
-      ? await vsrProgram.account.registrar.fetchMultiple(
-          registrarKeysToFetch.map((k: string) => new PublicKey(k)),
-        )
-      : [];
-    const registrarByKey = new Map<string, (typeof registrarAccounts)[number]>(
-      registrarKeysToFetch.map(
-        (k: string, i: number) => [k, registrarAccounts[i]] as const,
-      ),
+    // request exceeds the gateway timeout. Owned positions need their registrar
+    // too, for its proposal namespace.
+    const positions = await requirePositionRegistrars(
+      vsrProgram,
+      positionMints,
+      positionAccounts,
+      errors,
     );
 
     const proxyAssignmentIndexes: number[] = [];
     const proxyAssignmentKeys: PublicKey[] = [];
     for (let i = 0; i < positionMints.length; i++) {
-      const acc = positionAccounts[i];
-      if (acc && !isOwnerByIndex[i]) {
-        const registrar = registrarByKey.get(acc.registrar.toBase58());
-        if (registrar) {
-          proxyAssignmentIndexes.push(i);
-          proxyAssignmentKeys.push(
-            proxyAssignmentKey(
-              registrar.proxyConfig,
-              positionMintPubkeys[i],
-              walletPubkey,
-            )[0],
-          );
-        }
+      if (!ownershipByIndex[i].isOwner) {
+        proxyAssignmentIndexes.push(i);
+        proxyAssignmentKeys.push(
+          proxyAssignmentKey(
+            positions[i].registrar.proxyConfig,
+            positionMintPubkeys[i],
+            walletPubkey,
+          )[0],
+        );
       }
     }
     const proxyAssignmentAccounts = proxyAssignmentKeys.length
@@ -198,15 +187,16 @@ export const vote = publicProcedure.governance.vote.handler(
       const positionMint = positionMints[i];
       const positionMintPubkey = positionMintPubkeys[i];
       const positionPubkey = positionPubkeys[i];
-      const positionAcc = positionAccounts[i];
+      const { position: positionAcc, registrar } = positions[i];
 
-      if (!positionAcc) {
-        throw errors.NOT_FOUND({
-          message: `Position ${positionMint} not found`,
+      // One foreign position refuses the whole request, not only its own vote.
+      if (isForeignProposal(registrar, proposalAcc)) {
+        throw errors.BAD_REQUEST({
+          message: `Position ${positionMint} cannot vote on proposal ${proposalKey}: its registrar only accepts proposals in namespace ${registrar.proposalNamespace.toBase58()}`,
         });
       }
 
-      const isOwner = isOwnerByIndex[i];
+      const isOwner = ownershipByIndex[i].isOwner;
 
       let isProxied = false;
       if (!isOwner) {
@@ -258,12 +248,21 @@ export const vote = publicProcedure.governance.vote.handler(
     }
 
     const totalTaskIds = (hasProxies ? 2 : 0) + ownedTaskIdsNeeded;
-    const nextAvailable = nextAvailableTaskIds(
-      taskQueueAcc.taskBitmap,
-      totalTaskIds,
-      false,
-      taskQueueAcc.capacity,
-    );
+    // nextAvailableTaskIds throws when the queue holds fewer free ids than asked.
+    let nextAvailable: number[];
+    try {
+      nextAvailable = nextAvailableTaskIds(
+        taskQueueAcc.taskBitmap,
+        totalTaskIds,
+        false,
+        taskQueueAcc.capacity,
+      );
+    } catch {
+      throw errors.BAD_REQUEST({
+        message:
+          "The automation task queue does not have enough free slots. Try again later.",
+      });
+    }
 
     const allInstructions: TransactionInstruction[][] = [];
 
@@ -320,16 +319,26 @@ export const vote = publicProcedure.governance.vote.handler(
             .instruction(),
         );
 
-        if (!proxyMarkerAcc) {
+        const relinquishTask = taskKey(TASK_QUEUE, task2)[0];
+        const relinquishQueueing = proxyMarkerAcc
+          ? undefined
+          : await relinquishTaskQueueing(
+              hplCronsProgram,
+              tuktukProgram,
+              proxyVoteMarkerK,
+              relinquishTask,
+            );
+        // hpl-crons refuses a new relinquish task while the marker's recorded task is still queued for it.
+        if (relinquishQueueing?.kind === "queue") {
           proxyInstructions.push(
             await hplCronsProgram.methods
-              .queueRelinquishExpiredProxyVoteMarkerV0({
+              .queueRelinquishExpiredProxyVoteMarkerV1({
                 freeTaskId: task2,
                 triggerTs: endTs,
               })
               .accountsPartial({
                 marker: proxyVoteMarkerK,
-                task: taskKey(TASK_QUEUE, task2)[0],
+                task: relinquishTask,
                 taskQueue: TASK_QUEUE,
                 payer: walletPubkey,
                 systemProgram: SystemProgram.programId,
@@ -340,6 +349,7 @@ export const vote = publicProcedure.governance.vote.handler(
                   queueAuthority,
                 )[0],
               })
+              .remainingAccounts(relinquishQueueing.remainingAccounts)
               .instruction(),
           );
         }
@@ -368,20 +378,31 @@ export const vote = publicProcedure.governance.vote.handler(
           throw errors.BAD_REQUEST({ message: "No available task IDs" });
         }
         const freeTaskId = nextAvailable.pop()!;
-        instructions.push(
-          await hplCronsProgram.methods
-            .queueRelinquishExpiredVoteMarkerV0({
-              freeTaskId,
-              triggerTs: endTs,
-            })
-            .accountsPartial({
-              marker: data.markerKey,
-              position: data.positionPubkey,
-              task: taskKey(TASK_QUEUE, freeTaskId)[0],
-              taskQueue: TASK_QUEUE,
-            })
-            .instruction(),
+        const task = taskKey(TASK_QUEUE, freeTaskId)[0];
+        const relinquishQueueing = await relinquishTaskQueueing(
+          hplCronsProgram,
+          tuktukProgram,
+          data.markerKey,
+          task,
         );
+        // hpl-crons refuses a new relinquish task while the marker's recorded task is still queued for it.
+        if (relinquishQueueing.kind === "queue") {
+          instructions.push(
+            await hplCronsProgram.methods
+              .queueRelinquishExpiredVoteMarkerV1({
+                freeTaskId,
+                triggerTs: endTs,
+              })
+              .accountsPartial({
+                marker: data.markerKey,
+                position: data.positionPubkey,
+                task,
+                taskQueue: TASK_QUEUE,
+              })
+              .remainingAccounts(relinquishQueueing.remainingAccounts)
+              .instruction(),
+          );
+        }
       }
 
       allInstructions.push(instructions);

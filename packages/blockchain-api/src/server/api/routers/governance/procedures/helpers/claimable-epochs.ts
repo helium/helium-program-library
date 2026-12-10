@@ -3,6 +3,7 @@ import {
   EPOCH_LENGTH,
   init as initHsd,
   subDaoEpochInfoKey,
+  toClaimToEpoch,
 } from "@helium/helium-sub-daos-sdk";
 import { isClaimed } from "@helium/voter-stake-registry-sdk";
 import { Connection, PublicKey } from "@solana/web3.js";
@@ -90,9 +91,11 @@ export const getClaimableEpochRange = ({
   const isDecayedCliff = isDecayed && isCliff;
   const expirationCap = expirationCapEpoch(delegatedPosition.expirationTs);
 
-  const closeRequiresThroughEpoch = Math.min(
-    isDecayedCliff ? decayedEpoch - 1 : currentEpoch - 1,
-    expirationCap - 1,
+  const closeRequiresThroughEpoch = toClaimToEpoch(
+    unixNow,
+    lockup.endTs.toNumber(),
+    isCliff,
+    delegatedPosition.expirationTs.toNumber(),
   );
 
   const lastClaimedEpoch = delegatedPosition.lastClaimedEpoch.toNumber();
@@ -133,34 +136,42 @@ export interface EpochIssuanceAccounts {
     | { rewardsIssuedAt: BN | null; hntRewardsIssued: BN }
     | null
     | undefined;
-  daoEpochInfo:
-    | { doneIssuingRewards: boolean; delegationRewardsIssued: BN }
-    | null
-    | undefined;
+  daoEpochInfo: { doneIssuingRewards: boolean } | null | undefined;
 }
 
 /**
- * Whether a claim for this epoch would pass the on-chain issuance gate. HNT-era
- * epochs (`hntRewardsIssued > 0`) go through claim_rewards_v1, which requires
- * `DaoEpochInfoV0.doneIssuingRewards`: that flips only after the last sub-DAO
- * issues, so the per-sub-DAO `rewardsIssuedAt` is set too early. Legacy epochs
- * go through claim_rewards_v0, which checks `rewardsIssuedAt`. An unissued
- * epoch fails with `EpochNotClosed`, so the claim builder skips it and
- * getPositions does not count it as claimable.
+ * Why a claim for an epoch cannot pass the on-chain issuance gate.
+ * "unissued": the rewards are not issued yet, and a later claim can pass.
  */
-export const isEpochInfoIssued = ({
+export type UnclaimableReason = "unissued";
+
+/**
+ * Why a claim for this epoch would fail the on-chain issuance gate, or null
+ * when it would pass. HNT-era epochs (`hntRewardsIssued > 0`) go through
+ * claim_rewards_v1, which requires `DaoEpochInfoV0.doneIssuingRewards`: that
+ * flips only after the last sub-DAO issues, so the per-sub-DAO
+ * `rewardsIssuedAt` is set too early. An epoch with no delegation rewards
+ * issued is claimed for zero. Legacy epochs go through
+ * claim_rewards_v0, which checks `rewardsIssuedAt`.
+ */
+export const epochUnclaimableReason = ({
   subDaoEpochInfo,
   daoEpochInfo,
-}: EpochIssuanceAccounts): boolean => {
-  if (!subDaoEpochInfo) return false;
+}: EpochIssuanceAccounts): UnclaimableReason | null => {
+  if (!subDaoEpochInfo) return "unissued";
   if (subDaoEpochInfo.hntRewardsIssued.gt(new BN(0))) {
-    return (
-      !!daoEpochInfo?.doneIssuingRewards &&
-      daoEpochInfo.delegationRewardsIssued.gt(new BN(0))
-    );
+    return daoEpochInfo?.doneIssuingRewards ? null : "unissued";
   }
-  return !!subDaoEpochInfo.rewardsIssuedAt;
+  return subDaoEpochInfo.rewardsIssuedAt ? null : "unissued";
 };
+
+/**
+ * Whether a claim for this epoch would pass the on-chain issuance gate. An
+ * epoch that fails it is skipped by the claim builder, and getPositions does
+ * not count it as claimable.
+ */
+export const isEpochInfoIssued = (accounts: EpochIssuanceAccounts): boolean =>
+  epochUnclaimableReason(accounts) === null;
 
 /**
  * The sub-DAO and DAO epoch infos each `(subDao, epoch)` claim needs, in two

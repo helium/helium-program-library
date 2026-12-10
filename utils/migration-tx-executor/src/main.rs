@@ -111,14 +111,30 @@ async fn run_transactions(
       if args.all || args.hotspots {
         vec![]
       } else {
-        let results = client
-          .get(format!("{}/{}", migration_url, "top-wallets").as_str())
-          .send()
-          .await
-          .unwrap()
-          .json::<Vec<WalletResponse>>()
-          .await
-          .unwrap();
+        let limit = 1000;
+        let mut offset = 0;
+        let mut results = vec![];
+        loop {
+          let page = client
+            .get(format!(
+              "{}/top-wallets?limit={}&offset={}",
+              migration_url, limit, offset
+            ))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Vec<WalletResponse>>()
+            .await
+            .unwrap();
+          let page_len = page.len();
+          results.extend(page);
+          if page_len < limit {
+            break;
+          }
+          offset += limit;
+        }
 
         results
       }

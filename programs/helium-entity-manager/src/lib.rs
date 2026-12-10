@@ -25,6 +25,14 @@ pub mod state;
 pub use instructions::*;
 pub use state::*;
 
+// The HNT mint. The Helium DAO is the helium-sub-daos DAO of this mint. A TESTING build uses
+// the fixed test HNT mint in tests/keypairs/hnt-mint-test.json.
+pub const HNT_MINT: Pubkey = if TESTING {
+  pubkey!("3m2uDehwVrkqa1zYNd5ujgaLSLqn8FAvcBQn5io8zGyV")
+} else {
+  pubkey!("hntyVP6YFm1Hg25TN9WGLqM12b8TQmcknKrdu1oxWux")
+};
+
 #[cfg(not(feature = "no-entrypoint"))]
 security_txt! {
   name: "Helium Entity Manager",
@@ -202,5 +210,27 @@ pub mod helium_entity_manager {
 
   pub fn swap_maker_stake(ctx: Context<SwapMakerStake>) -> Result<()> {
     swap_maker_stake::handler(ctx)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  // Derives the DAO from the HNT mint and compares it with the known DAO address, so a
+  // mistyped mint fails here. A TESTING build checks the DAO of the fixed test mint.
+  #[test]
+  fn hnt_mint_is_the_mint_of_the_helium_dao() {
+    const HELIUM_SUB_DAOS_PROGRAM: Pubkey = pubkey!("hdaoVTCqhfHHo75XdAMxBKdUqvq1i5bF23sisBqVgGR");
+    let helium_dao = if TESTING {
+      pubkey!("9McSqGrJq15e1HTAydwQYhbGb7UvyXiygLDfmowoGgKK")
+    } else {
+      pubkey!("BQ3MCuTT5zVBhNfQ4SjMh3NPVhFy73MPV8rjfq5d1zie")
+    };
+
+    assert_eq!(
+      helium_dao,
+      Pubkey::find_program_address(&[b"dao", HNT_MINT.as_ref()], &HELIUM_SUB_DAOS_PROGRAM).0
+    );
   }
 }

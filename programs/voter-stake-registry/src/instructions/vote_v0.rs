@@ -1,9 +1,8 @@
 use anchor_lang::prelude::*;
 use anchor_spl::token::{Mint, TokenAccount};
 use modular_governance::proposal::accounts::{ProposalConfigV0, ProposalV0};
-use shared_utils::resize_to_fit_pda;
 
-use crate::{error::VsrError, registrar_seeds, state::*};
+use crate::{error::VsrError, registrar_seeds, state::*, utils::resize_to_fit_pda_with_fallback};
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Default)]
 pub struct VoteArgsV0 {
@@ -64,6 +63,11 @@ pub struct VoteV0<'info> {
 }
 
 pub fn handler(ctx: Context<VoteV0>, args: VoteArgsV0) -> Result<()> {
+  require!(
+    ctx.accounts.registrar.proposal_namespace == Pubkey::default()
+      || ctx.accounts.proposal.namespace == ctx.accounts.registrar.proposal_namespace,
+    VsrError::ProposalNamespaceNotAllowed
+  );
   let marker = &mut ctx.accounts.marker;
   if marker.rent_refund == Pubkey::default() {
     marker.rent_refund = ctx.accounts.payer.key();
@@ -130,8 +134,10 @@ pub fn handler(ctx: Context<VoteV0>, args: VoteArgsV0) -> Result<()> {
   );
   ctx.accounts.position.registrar_paid_rent = u64::try_from(
     i64::try_from(ctx.accounts.position.registrar_paid_rent).unwrap()
-      + resize_to_fit_pda(
+      + resize_to_fit_pda_with_fallback(
         &ctx.accounts.registrar.to_account_info(),
+        &ctx.accounts.payer.to_account_info(),
+        &ctx.accounts.system_program.to_account_info(),
         &ctx.accounts.position,
       )?,
   )

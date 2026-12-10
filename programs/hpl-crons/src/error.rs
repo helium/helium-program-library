@@ -16,12 +16,28 @@ pub enum ErrorCode {
   TooManyAccounts,
   #[msg("Free tasks exceeds the maximum for this instruction")]
   TooManyFreeTasks,
-  #[msg("Task queue does not match the epoch tracker's task queue")]
+  #[msg("Task queue is not the Helium task queue")]
   InvalidTaskQueue,
   #[msg("The rent refund of the task is not an account of the instruction")]
   RentRefundAccountMissing,
   #[msg("The rent refund of the task is not writable")]
   RentRefundAccountNotWritable,
-  #[msg("Cron job already has claims")]
-  CronJobHasClaims,
+  #[msg("The marker is not relinquished")]
+  MarkerNotRelinquished,
+  #[msg("Task queue is full")]
+  TaskQueueFull,
+  #[msg("The relinquish task of the marker is still queued")]
+  RelinquishTaskQueued,
+  #[msg("The queued relinquish task of the marker is not an account of the instruction")]
+  RelinquishTaskAccountMissing,
+  #[msg("The signer is neither the position authority nor the epoch tracker authority")]
+  Unauthorized,
+  #[msg("The bot's task is queued for a later trigger")]
+  TaskAlreadyQueued,
+  #[msg("The pyth step does not follow the running step or exceeds the step limit")]
+  InvalidPythStep,
+  #[msg("The proposal is not in the Helium namespace")]
+  ProposalNotInNamespace,
+  #[msg("The instruction is deprecated")]
+  Deprecated,
 }

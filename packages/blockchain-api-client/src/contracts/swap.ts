@@ -37,6 +37,16 @@ export const swapContract = oc.tag("Swap").router({
       JUPITER_ERROR: {
         message: "Failed to get swap instructions from Jupiter",
       },
+      TRANSACTION_TOO_LARGE: {
+        message:
+          "The swap route does not fit in one transaction; try a smaller amount or a different pair",
+        status: 422,
+      },
+      QUOTE_EXPIRED: {
+        message:
+          "Quote expired: the current route's minimum output is below the quote's; refresh the quote",
+        status: 400,
+      },
       INSUFFICIENT_FUNDS,
       RATE_LIMITED,
     }),

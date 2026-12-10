@@ -1,6 +1,8 @@
 import { publicProcedure } from "../../../procedures";
-import { createSolanaConnection } from "@/lib/solana";
+import { miniFanoutCreateFeeBudgetLamports } from "./helpers/mini-fanout-create";
+import { createSolanaConnection, getCluster } from "@/lib/solana";
 import { getAssetIdFromPubkey } from "@/lib/utils/hotspot-helpers";
+import { getJitoTipAmountLamports } from "@/lib/utils/jito";
 import { init as initLd, recipientKey } from "@helium/lazy-distributor-sdk";
 import { userWelcomePacksKey } from "@helium/welcome-pack-sdk";
 import { PublicKey } from "@solana/web3.js";
@@ -124,9 +126,16 @@ export const estimateCreationCost =
         rentFee = rentFee.add(
           new BN(fanoutRent + ataRent + distTaskRent + preTaskRent),
         );
-        // Each queued task pays the queue's min crank reward, plus funding
-        // for future scheduled transaction fees
-        transactionFees = transactionFees
+        // The fees of every transaction a create returns. Each queued task
+        // pays the queue's min crank reward, plus funding for future scheduled
+        // transaction fees
+        transactionFees = new BN(
+          miniFanoutCreateFeeBudgetLamports({
+            path: "create",
+            cluster: getCluster(),
+            jitoTipLamports: getJitoTipAmountLamports(),
+          }),
+        )
           .add(taskQueueAcc.minCrankReward.muln(2))
           .add(new BN(FANOUT_FUNDING_AMOUNT));
       }

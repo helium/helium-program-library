@@ -25,6 +25,7 @@ import {
 } from "@solana/spl-token";
 import { PublicKey } from "@solana/web3.js";
 import BN from "bn.js";
+import { assertClaimTransactionFits } from "@/lib/utils/claim-transaction";
 import { toTokenAmountOutput } from "@/lib/utils/token-math";
 
 /**
@@ -32,7 +33,13 @@ import { toTokenAmountOutput } from "@/lib/utils/token-math";
  */
 export const claim = publicProcedure.welcomePacks.claim.handler(
   async ({ input, errors }) => {
-    const { packAddress, walletAddress, signature, expirationTs } = input;
+    const {
+      packAddress,
+      walletAddress,
+      signature,
+      expirationTs,
+      ephemeralPubkey,
+    } = input;
 
     if (!packAddress || !walletAddress) {
       throw errors.BAD_REQUEST({
@@ -69,8 +76,11 @@ export const claim = publicProcedure.welcomePacks.claim.handler(
       new PublicKey(packAddress),
     );
 
+    const claimApprover = new PublicKey(ephemeralPubkey);
     const approval = verifyClaimApproval({
+      welcomePack: new PublicKey(packAddress),
       uniqueId: welcomePack.uniqueId,
+      claimApprover,
       expirationTs: expiration,
       owner: welcomePack.owner.toBytes(),
       signatureBase64: signature,
@@ -92,6 +102,7 @@ export const claim = publicProcedure.welcomePacks.claim.handler(
       await claimWelcomePack({
         program,
         claimer: new PublicKey(walletAddress),
+        claimApprover,
         tuktukProgram,
         taskQueue: new PublicKey(process.env.HPL_CRONS_TASK_QUEUE!),
         welcomePack: new PublicKey(packAddress),
@@ -134,6 +145,7 @@ export const claim = publicProcedure.welcomePacks.claim.handler(
       },
       signers: [feePayerWallet],
     });
+    assertClaimTransactionFits(tx);
 
     const tag = generateTransactionTag({
       type: TRANSACTION_TYPES.WELCOME_PACK_CLAIM,

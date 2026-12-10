@@ -24,6 +24,9 @@ pub struct Registrar {
   pub reserved2: [u64; 3], // split because `Default` does not support [u8; 60]
   pub proxy_config: Pubkey,
   pub voting_mints: Vec<VotingMintConfigV0>,
+  // The proposal namespace this registrar accepts votes on. The default key accepts every
+  // namespace.
+  pub proposal_namespace: Pubkey,
 }
 
 impl Registrar {

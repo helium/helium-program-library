@@ -47,14 +47,14 @@ export async function validatePositionOwnership(
  * Equivalent to calling {@link validatePositionOwnership} per mint, but issues
  * one `getMultipleAccounts` per 100 ATAs instead of one `getAccountInfo` per
  * position. For a wallet voting a large proxied set this turns N sequential
- * round-trips into ceil(N/100) batched ones. Returns `isOwner` aligned by index
- * with `positionMints`.
+ * round-trips into ceil(N/100) batched ones. Returns `isOwner` and the token
+ * account aligned by index with `positionMints`.
  */
 export async function validatePositionOwnershipBatch(
   connection: Connection,
   positionMints: PublicKey[],
   wallet: PublicKey
-): Promise<boolean[]> {
+): Promise<OwnershipValidationResult[]> {
   const tokenAccounts = positionMints.map((mint) =>
     getAssociatedTokenAddressSync(mint, wallet, true)
   );
@@ -66,7 +66,10 @@ export async function validatePositionOwnershipBatch(
     infos.push(...(await connection.getMultipleAccountsInfo(chunk)));
   }
 
-  return infos.map((info) => info !== null);
+  return infos.map((info, i) => ({
+    isOwner: info !== null,
+    tokenAccount: tokenAccounts[i],
+  }));
 }
 
 export async function requirePositionOwnership<T extends OwnershipErrorHandler>(

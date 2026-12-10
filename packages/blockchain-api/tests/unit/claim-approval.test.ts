@@ -1,41 +1,62 @@
+import { claimApprovalMessage } from "@helium/welcome-pack-sdk";
 import { PublicKey } from "@solana/web3.js";
+import BN from "bn.js";
 import { expect } from "chai";
 import { describe, it } from "mocha";
 import {
   checkApprovalWindow,
-  claimApprovalMessage,
   MAX_CLAIM_APPROVAL_SECONDS,
   verifyClaimApproval,
 } from "../../src/lib/utils/claim-approval";
+
+/** The pack the approval names. */
+const WELCOME_PACK = new PublicKey(
+  "4vJ9JU1bJJE96FWSJKvHsmmFADCg4gpZQff4P3bkLKi",
+);
+
+/** The claim key the approval names. */
+const CLAIM_APPROVER = new PublicKey(
+  "8qbHbw2BbbTHBW1sbeqakYXVKRQM8Ne7pLK7m6CVfeR",
+);
 
 const UNIQUE_ID = 7;
 const EXPIRATION_TS = 1800000000;
 const NOW = EXPIRATION_TS - 60;
 
 /** The welcome pack's owner, the only key the program accepts an approval from. */
-const OWNER = new PublicKey("GmaDrppBC7P5ARKV8g3djiwP89vz1jLK23V2GBjuAEGB");
+const OWNER = new PublicKey("GyGKxMyg1p9SsHfm15MkNUu1u9TN2JtTspcdmrtGUdse");
 
 /** A wallet that is not the pack's owner, whose signature must not be accepted. */
-const OTHER = new PublicKey("J2xccRtuG43drESLYznHhLhQkLTdfepcKYbiQ9BsJVaf");
+const OTHER = new PublicKey("EdmxWPmx2WH6WgFfTdu9xfkYf3k1g5wD1zccTVySEEh1");
 
 /**
- * `OWNER`'s Ed25519 signature over `Approve invite 7 expiring 1800000000`, in
- * the form the welcome-pack SDK's `claimApprovalSignature` produces and a
- * client sends. A fixed signature rather than one made during the test, so a
- * pass means this service reads what the signing side writes.
+ * The message the welcome-pack program rebuilds for `WELCOME_PACK`,
+ * `UNIQUE_ID`, `CLAIM_APPROVER` and `EXPIRATION_TS`. The program's own unit
+ * test holds the same text for the same keys.
+ */
+const MESSAGE =
+  "Approve welcome pack 4vJ9JU1bJJE96FWSJKvHsmmFADCg4gpZQff4P3bkLKi invite 7 for key 8qbHbw2BbbTHBW1sbeqakYXVKRQM8Ne7pLK7m6CVfeR expiring 1800000000";
+
+/**
+ * `OWNER`'s Ed25519 signature over `MESSAGE`, in the form the welcome-pack
+ * SDK's `claimApprovalSignature` produces and a client sends. A fixed
+ * signature rather than one made during the test, so a pass means this
+ * service reads what the signing side writes.
  */
 const SIGNATURE =
-  "h7qqS/IALDNvOQC3Acphs6HIUd8e5YHJWvdBLBUIbLSiAgpoWvBBA8MUzjuM5vFNzk7VZ8TQvkBaz4ETKshDDw==";
+  "m9PJqitDBJAey9f6ogChnmqj0RuGYGi1WsnA/2FKHco9JdxA/IGYm+z5FSx+P/9lquibI3vTPnPyAr3OiEY7Dw==";
 
 /** `OTHER`'s signature over the same message. Well formed, wrong signer. */
 const SIGNATURE_BY_OTHER =
-  "izvZY+3vc4EoavJ9ryybYEVW/KIb8ZxBjwbQjcSC5eYyALUW8S+lNCczg7RQda/CBPACEK3SABgw4DOmlLGNBA==";
+  "Egl1SWqgCs6RHYtLScfarUtuK8NHetz9pWrXKE9MHCY1AgI/YEIOoZwdf2nhAei87FU+XBckM/2gGaroGDWDCw==";
 
 function check(
   overrides: Partial<Parameters<typeof verifyClaimApproval>[0]> = {},
 ) {
   return verifyClaimApproval({
+    welcomePack: WELCOME_PACK,
     uniqueId: UNIQUE_ID,
+    claimApprover: CLAIM_APPROVER,
     expirationTs: EXPIRATION_TS,
     owner: OWNER.toBytes(),
     signatureBase64: SIGNATURE,
@@ -46,9 +67,14 @@ function check(
 
 describe("claimApprovalMessage", () => {
   it("spells the message the welcome-pack program rebuilds", () => {
-    expect(claimApprovalMessage(UNIQUE_ID, EXPIRATION_TS)).to.equal(
-      "Approve invite 7 expiring 1800000000",
-    );
+    expect(
+      claimApprovalMessage({
+        welcomePack: WELCOME_PACK,
+        uniqueId: UNIQUE_ID,
+        claimApprover: CLAIM_APPROVER,
+        expirationTimestamp: new BN(EXPIRATION_TS),
+      }).toString(),
+    ).to.equal(MESSAGE);
   });
 });
 
@@ -70,6 +96,20 @@ describe("verifyClaimApproval", () => {
 
   it("refuses the owner's signature checked against another key", () => {
     expect(check({ owner: OTHER.toBytes() })).to.deep.equal({
+      ok: false,
+      reason: "invalid_signature",
+    });
+  });
+
+  it("refuses a signature over a different pack", () => {
+    expect(check({ welcomePack: OTHER })).to.deep.equal({
+      ok: false,
+      reason: "invalid_signature",
+    });
+  });
+
+  it("refuses a signature over a different claim key", () => {
+    expect(check({ claimApprover: OTHER })).to.deep.equal({
       ok: false,
       reason: "invalid_signature",
     });

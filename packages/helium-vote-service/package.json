@@ -6,7 +6,7 @@
     "registry": "https://registry.npmjs.org/"
   },
   "license": "Apache-2.0",
-  "version": "0.11.28",
+  "version": "0.11.29",
   "description": "API for helium vote",
   "repository": {
     "type": "git",
@@ -46,8 +46,8 @@
     "@helium/proposal-sdk": "^0.1.5",
     "@helium/spl-utils": "workspace:^",
     "@helium/state-controller-sdk": "^0.1.5",
-    "@helium/tuktuk-idls": "^0.1.1",
-    "@helium/tuktuk-sdk": "^0.1.1",
+    "@helium/tuktuk-idls": "^0.1.2",
+    "@helium/tuktuk-sdk": "^0.1.2",
     "@helium/voter-stake-registry-sdk": "workspace:^",
     "@solana/spl-memo": "^0.2.5",
     "@solana/web3.js": "^1.91.1",
