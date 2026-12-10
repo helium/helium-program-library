@@ -58,6 +58,8 @@ import {
   closeDelegationAccounts,
   delegateAccounts,
   extendExpirationAccounts,
+  extendClosesInCurrentEpoch,
+  DELEGATION_CLOSES_THIS_EPOCH,
   lockupEffectiveEndTs,
   buildClaimInstructions,
   type ClaimInstructionsResult,
@@ -512,6 +514,15 @@ export const delegate = publicProcedure.governance.delegatePositions.handler(
           getLockupEffectiveEndTs(positionAcc.lockup).toNumber(),
         );
         if (delegatedPositionAcc.expirationTs.lt(new BN(newExpirationTs))) {
+          if (
+            extendClosesInCurrentEpoch({
+              expirationTs: delegatedPositionAcc.expirationTs,
+              newExpirationTs: new BN(newExpirationTs),
+              now: info.now,
+            })
+          ) {
+            throw errors.BAD_REQUEST({ message: DELEGATION_CLOSES_THIS_EPOCH });
+          }
           delegation = "extend";
         }
       }

@@ -111,6 +111,32 @@ export const lockupEffectiveEndTs = (lockup: {
     ? I64_MAX
     : lockup.endTs;
 
+export const DELEGATION_CLOSES_THIS_EPOCH =
+  "Delegation ends in the current epoch and cannot be extended. Re-delegate the position after it expires.";
+
+/**
+ * True when `extend_expiration_ts_v0` would refuse with
+ * `NoDelegateEndingPosition`: the expiration moves to a later epoch, but the
+ * delegation already closes in the current epoch, whose sub-DAO epoch info
+ * can no longer take the correction. `now` is the registrar's clock.
+ */
+export const extendClosesInCurrentEpoch = ({
+  expirationTs,
+  newExpirationTs,
+  now,
+}: {
+  expirationTs: BN;
+  newExpirationTs: BN;
+  now: BN;
+}): boolean => {
+  const epochLength = new BN(EPOCH_LENGTH);
+  const closingEpoch = expirationTs.div(epochLength);
+  return (
+    !closingEpoch.eq(newExpirationTs.div(epochLength)) &&
+    closingEpoch.lte(now.div(epochLength))
+  );
+};
+
 /**
  * The `sub_dao_epoch_info` PDA. The epoch comes from BN division rather than
  * `subDaoEpochInfoKey`, whose `currentEpoch` narrows the timestamp through
