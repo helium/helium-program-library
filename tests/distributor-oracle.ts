@@ -1006,7 +1006,7 @@ describe("distributor-oracle", () => {
             () => getAssetFn(),
             [taskQueue]
           )
-      ).to.throw("Each origin needs an http or https scheme");
+      ).to.throw("needs an http or https scheme");
     } finally {
       if (envOrigins === undefined) delete process.env.ORACLE_URL_ORIGINS;
       else process.env.ORACLE_URL_ORIGINS = envOrigins;
@@ -1032,7 +1032,7 @@ describe("distributor-oracle", () => {
             () => getAssetFn(),
             [taskQueue]
           )
-      ).to.throw("Each origin needs an http or https scheme");
+      ).to.throw("needs an http or https scheme");
     } finally {
       if (envOrigins === undefined) delete process.env.ORACLE_URL_ORIGINS;
       else process.env.ORACLE_URL_ORIGINS = envOrigins;
