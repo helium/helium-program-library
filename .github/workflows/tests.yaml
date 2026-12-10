@@ -50,7 +50,7 @@ jobs:
       # or_fun_call is on because `ok_or(error!(..))` builds the error on the success path too,
       # and an AnchorError owns two Strings. The heap a program gets is a bump allocator that
       # never frees, so errors that are never returned still consume it.
-      - run: cargo clippy --all-targets -- -D warnings -D clippy::or_fun_call -A clippy::result_large_err -A clippy::too_many_arguments -A clippy::uninlined-format-args -A clippy::manual_is_multiple_of -A ambiguous_glob_reexports -A unexpected-cfgs
+      - run: cargo clippy --all-targets -- -D warnings -D clippy::or_fun_call -A clippy::result_large_err -A clippy::too_many_arguments -A clippy::uninlined-format-args -A clippy::manual_is_multiple_of -A clippy::manual_checked_ops -A ambiguous_glob_reexports -A unexpected-cfgs
 
   check-release-bumps:
     name: Check Version Bumps and Changesets
