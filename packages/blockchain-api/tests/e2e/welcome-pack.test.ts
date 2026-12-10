@@ -17,6 +17,11 @@ import {
 import { verifyEstimatedSolFee } from "./helpers/estimate";
 import nacl from "tweetnacl";
 
+// The queued pre-task of this pack's fanout, and the reward its crank turner earns.
+const PRE_TASK_ACCOUNT_SIZE = 453;
+const PRE_TASK_CRANK_REWARD = 15_000;
+const TOKEN_ACCOUNT_SIZE = 165;
+
 describe("welcome-pack", () => {
   let ctx: TestCtx;
 
@@ -178,6 +183,16 @@ describe("welcome-pack", () => {
     const claimKey = Keypair.generate();
 
     const welcomePackAddress = "G8dRECzZRLMf6bjswi7F9KZvNQbnjzqcwGbXyj21gw8v";
+    const packProgram = await initWelcomePack(
+      new AnchorProvider(
+        ctx.connection,
+        { publicKey: owner.publicKey } as any,
+        AnchorProvider.defaultOptions()
+      )
+    );
+    const pack = await packProgram.account.welcomePackV0.fetch(
+      new PublicKey(welcomePackAddress)
+    );
     // Fetch canonical message and expiration from server
     const inviteResult = await ctx.client.welcomePacks.invite({
       packAddress: welcomePackAddress,
@@ -210,8 +225,18 @@ describe("welcome-pack", () => {
       [claimKey]
     );
 
+    // The claimer keeps the pack's SOL amount less what it pays itself: the
+    // fanout pre-task account with its crank reward, and its own rewards ATA.
+    // Mainnet rent keeps changing, so the cost comes from the fork's rent.
+    const preTaskRent =
+      (await ctx.connection.getMinimumBalanceForRentExemption(
+        PRE_TASK_ACCOUNT_SIZE
+      )) + PRE_TASK_CRANK_REWARD;
+    const ataRent = await ctx.connection.getMinimumBalanceForRentExemption(
+      TOKEN_ACCOUNT_SIZE
+    );
     const afterBal = await ctx.connection.getBalance(claimer.publicKey);
-    expect(afterBal).to.eq(5545080);
+    expect(afterBal).to.eq(pack.solAmount.toNumber() - preTaskRent - ataRent);
 
     const provider = new AnchorProvider(
       ctx.connection,

@@ -60,10 +60,9 @@ import {
   readClockTimestamp,
   setDelegatedPositionExpiration,
   setPositionLockupEndTs,
+  withCurrentProxySeasonEnd,
 } from "./helpers/governance";
 import {
-  createTestProposal,
-  createTestOrganizationProposal,
   createHeliumOrgVotingProposal,
   ProposalSetup,
 } from "./helpers/proposal";
@@ -81,11 +80,13 @@ describe("governance", () => {
 
     await ensureSubDaoEpochsCurrent(ctx);
 
-    proposalSetup = await createTestProposal(ctx, {
+    // The registrar accepts only proposals in the Helium organization's
+    // namespace, so every test proposal goes through that organization.
+    proposalSetup = await createHeliumOrgVotingProposal(ctx, {
       name: `shared-proposal-${Date.now()}`,
     });
 
-    orgProposalSetup = await createTestOrganizationProposal(ctx, {
+    orgProposalSetup = await createHeliumOrgVotingProposal(ctx, {
       name: `shared-org-proposal-${Date.now()}`,
     });
   });
@@ -766,31 +767,27 @@ describe("governance", () => {
     });
 
     it("extends the expiration when re-delegating to the same sub-DAO", async () => {
-      // #given a MOBILE delegation expiring well before its season ends
-      const result = await createAndFundPosition(ctx, {
-        amount: "100000000",
-        lockupKind: "cliff",
-        lockupPeriodsInDays: 365,
-        subDaoMint: MOBILE_MINT,
-      });
+      // #given a MOBILE delegation that expires in a later epoch, well before
+      // its season ends. The program refuses to extend a delegation whose
+      // closing epoch is the current one, so the short expiration comes from a
+      // shortened season at delegation time, not from a rewrite into this epoch.
+      const now = await readClockTimestamp(ctx);
+      const shortExpiration = now + 2 * EPOCH_LENGTH;
+      const result = await withCurrentProxySeasonEnd(ctx, shortExpiration, () =>
+        createAndFundPosition(ctx, {
+          amount: "100000000",
+          lockupKind: "cliff",
+          lockupPeriodsInDays: 365,
+          subDaoMint: MOBILE_MINT,
+        })
+      );
 
       const { hsdProgram } = await getPrograms(ctx);
       const [positionPubkey] = positionKey(new PublicKey(result.positionMint));
       const [delegatedPosPubkey] = delegatedPositionKey(positionPubkey);
-
-      const clockInfo = await ctx.connection.getAccountInfo(
-        SYSVAR_CLOCK_PUBKEY
-      );
-      const now = Number(clockInfo!.data.readBigInt64LE(32));
-      // Still in the current epoch, so the epoch info the delegation closes
-      // out of is the one delegating created.
-      const epochStart = Math.floor(now / EPOCH_LENGTH) * EPOCH_LENGTH;
-      const shortExpiration = Math.min(now + 60, epochStart + EPOCH_LENGTH - 1);
-      await setDelegatedPositionExpiration(
-        ctx,
-        delegatedPosPubkey,
-        shortExpiration
-      );
+      const delegatedBefore =
+        await hsdProgram.account.delegatedPositionV0.fetch(delegatedPosPubkey);
+      expect(delegatedBefore.expirationTs.toNumber()).to.equal(shortExpiration);
       await ensureSubDaoEpochsCurrent(ctx);
 
       // #when delegating it to the sub-DAO it is already delegated to
@@ -822,37 +819,22 @@ describe("governance", () => {
     });
 
     it("extends delegation expiration", async () => {
-      // #given position delegated to MOBILE with expiration set to 1 hour from now
-      const result = await createAndFundPosition(ctx, {
-        amount: "100000000",
-        lockupKind: "cliff",
-        lockupPeriodsInDays: 365,
-        subDaoMint: MOBILE_MINT,
-      });
+      // #given a MOBILE delegation that expires in a later epoch, well before
+      // its season ends (see the re-delegation test above for why)
+      const now = await readClockTimestamp(ctx);
+      const shortExpiration = now + 2 * EPOCH_LENGTH;
+      const result = await withCurrentProxySeasonEnd(ctx, shortExpiration, () =>
+        createAndFundPosition(ctx, {
+          amount: "100000000",
+          lockupKind: "cliff",
+          lockupPeriodsInDays: 365,
+          subDaoMint: MOBILE_MINT,
+        })
+      );
 
       const { hsdProgram } = await getPrograms(ctx);
       const [positionPubkey] = positionKey(new PublicKey(result.positionMint));
       const [delegatedPosPubkey] = delegatedPositionKey(positionPubkey);
-
-      const clockInfo = await ctx.connection.getAccountInfo(
-        SYSVAR_CLOCK_PUBKEY
-      );
-      const clockTimestamp = Number(clockInfo!.data.readBigInt64LE(32));
-      // Keep the rewritten expiration inside the current epoch. Delegating
-      // recorded the vehnt correction on the epoch info for the real
-      // expiration, and extend_expiration_ts_v0 subtracts it from whichever
-      // epoch info the old expiration names, which underflows on a fresh one.
-      const epochStart = Math.floor(clockTimestamp / EPOCH_LENGTH) * EPOCH_LENGTH;
-      const shortExpiration = Math.min(
-        clockTimestamp + 3600,
-        epochStart + EPOCH_LENGTH - 1
-      );
-      await setDelegatedPositionExpiration(
-        ctx,
-        delegatedPosPubkey,
-        shortExpiration
-      );
-
       const delegatedBefore =
         await hsdProgram.account.delegatedPositionV0.fetch(delegatedPosPubkey);
       expect(delegatedBefore.expirationTs.toNumber()).to.equal(shortExpiration);
@@ -1772,7 +1754,7 @@ describe("governance", () => {
     it("reports a position already at max choices as skipped, still voting the rest", async () => {
       // #given a maxChoicesPerVoter=1 proposal and a position that has used its
       // one choice (voted choice 0), plus a fresh position that has not voted
-      const maxOneProposal = await createTestProposal(ctx, {
+      const maxOneProposal = await createHeliumOrgVotingProposal(ctx, {
         name: `max-one-${Date.now()}`,
         maxChoicesPerVoter: 1,
       });

@@ -1,7 +1,7 @@
 import { AnchorProvider } from "@anchor-lang/core";
 import { init as initLd } from "@helium/lazy-distributor-sdk";
 import { TASK_QUEUE_ID } from "@helium/hpl-crons-sdk";
-import { init as initTuktuk, nextAvailableTaskIds } from "@helium/tuktuk-sdk";
+import { init as initTuktuk, taskKey } from "@helium/tuktuk-sdk";
 import {
   Connection,
   Keypair,
@@ -23,13 +23,16 @@ import {
   loadKeypairFromEnv,
 } from "./helpers/wallet";
 import { signAndSubmitTransactionData } from "./helpers/tx";
-import { runAllTasks } from "./helpers/tuktuk";
 import { sleep } from "@helium/spl-utils";
 import { createORPCClient } from "@orpc/client";
 import { batchTag } from "@/lib/utils/claim-rewards-tag";
 import { RPCLink } from "@orpc/client/fetch";
 import type { appRouter } from "@/server/api";
 import type { RouterClient } from "@orpc/server";
+
+// The mainnet oracle that hpl-crons names in every wallet claim task.
+const ORACLE_URL = "https://hnt-rewards.oracle.helium.io";
+const ORACLE_SIGNER = "orc1TYY5L4B4ZWDEMayTqu99ikPM9bQo9fqzoaCPP5Q";
 
 describe("rewards endpoints", () => {
   let payer: Keypair;
@@ -90,8 +93,7 @@ describe("rewards endpoints", () => {
     expect(result.pending.total).to.have.property("mint");
   });
 
-  it("claims rewards via tuktuk", async () => {
-    const recipientAddress = "V8bBcfi1ygYXop6cTwtFauUyTvLXXWxRxmBwwfJ7mdC";
+  it("queues a tuktuk wallet claim for the oracle", async () => {
     const provider = new AnchorProvider(
       connection,
       {
@@ -105,11 +107,6 @@ describe("rewards endpoints", () => {
       } as any,
       AnchorProvider.defaultOptions()
     );
-    const ldProgram = await initLd(provider);
-    const recipientPk = new PublicKey(recipientAddress);
-    const beforeAcc = await ldProgram.account.recipientV0.fetch(recipientPk);
-    const beforeTotal = BigInt(beforeAcc.totalRewards.toString());
-
     const walletAddress = payer.publicKey.toBase58();
 
     // #given — fetch pending rewards to pass as estimated amount
@@ -152,56 +149,19 @@ describe("rewards endpoints", () => {
       payer
     );
 
+    // The oracle signs a remote task only after it finds the task on mainnet.
+    // This task exists only on the fork, so the test stops at the queued task
+    // and does not crank it.
     const tuktukProgram = await initTuktuk(provider);
-    const crankTurner = Keypair.generate();
-    // Run through all the possible claim tasks
-    await ensureFunds(crankTurner.publicKey, 0.05 * LAMPORTS_PER_SOL);
-    console.log("Running queue claim jobs tasks");
-    const taskQueueAcc = await tuktukProgram.account.taskQueueV0.fetch(
-      TASK_QUEUE_ID
+    const taskAcc = await tuktukProgram.account.taskV0.fetch(
+      taskKey(TASK_QUEUE_ID, taskId)[0]
     );
-    let nextAvailable = nextAvailableTaskIds(
-      taskQueueAcc.taskBitmap,
-      6,
-      false,
-      taskQueueAcc.capacity
+    expect(taskAcc.transaction.remoteV0?.url).to.equal(
+      `${ORACLE_URL}/v1/tuktuk/wallet/${walletAddress}`
     );
-    await runAllTasks(
-      provider,
-      tuktukProgram,
-      TASK_QUEUE_ID,
-      crankTurner,
-      [taskId],
-      nextAvailable
+    expect(taskAcc.transaction.remoteV0?.signer.toBase58()).to.equal(
+      ORACLE_SIGNER
     );
-    await sleep(2000);
-    const prevAvailable = nextAvailable;
-    // The first run queued child tasks into ids from the bitmap read above, so
-    // re-read it before reserving ids for the children to return.
-    const taskQueueAfter = await tuktukProgram.account.taskQueueV0.fetch(
-      TASK_QUEUE_ID
-    );
-    nextAvailable = nextAvailableTaskIds(
-      taskQueueAfter.taskBitmap,
-      6,
-      false,
-      taskQueueAfter.capacity
-    );
-    await runAllTasks(
-      provider,
-      tuktukProgram,
-      TASK_QUEUE_ID,
-      crankTurner,
-      prevAvailable,
-      nextAvailable
-    );
-    await sleep(2000);
-
-    // Re-fetch recipient and verify increase
-    const afterAcc = await ldProgram.account.recipientV0.fetch(recipientPk);
-    const afterTotal = BigInt(afterAcc.totalRewards.toString());
-    const delta = afterTotal - beforeTotal;
-    expect(delta).to.equal(BigInt(100000000));
   });
 
   it("claims rewards not via tuktuk", async () => {

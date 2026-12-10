@@ -1,5 +1,5 @@
 import { AnchorProvider, Wallet } from "@anchor-lang/core";
-import { init as initHsd, subDaoKey } from "@helium/helium-sub-daos-sdk";
+import { daoKey, init as initHsd, subDaoKey } from "@helium/helium-sub-daos-sdk";
 import { init as initProxy } from "@helium/nft-proxy-sdk";
 import { HNT_MINT, IOT_MINT, MOBILE_MINT } from "@helium/spl-utils";
 import { init as initVsr, positionKey } from "@helium/voter-stake-registry-sdk";
@@ -174,6 +174,60 @@ export async function setRegistrarTimeOffset(
   newData.writeBigInt64LE(BigInt(offsetSeconds), REGISTRAR_TIME_OFFSET_OFFSET);
 
   await setSurfnetAccount(registrarPubkey, { ...accountInfo, data: newData });
+}
+
+/**
+ * Runs `fn` while the current season of the HNT registrar's proxy config ends
+ * at `seasonEndTs`, then puts the real proxy config back. A delegation made in
+ * `fn` expires at `seasonEndTs`, because delegating caps the expiration at the
+ * current season's end.
+ */
+export async function withCurrentProxySeasonEnd<T>(
+  ctx: TestCtx,
+  seasonEndTs: number,
+  fn: () => Promise<T>
+): Promise<T> {
+  const { vsrProgram, hsdProgram, proxyProgram } = await getPrograms(ctx);
+  const dao = await hsdProgram.account.daoV0.fetch(daoKey(HNT_MINT)[0]);
+  const registrar = await vsrProgram.account.registrar.fetch(dao.registrar);
+  const proxyConfigPubkey = registrar.proxyConfig;
+  const original = await ctx.connection.getAccountInfo(proxyConfigPubkey);
+  if (!original) {
+    throw new Error("ProxyConfigV0 account not found");
+  }
+
+  const registrarNow = new BN(await readClockTimestamp(ctx)).add(
+    registrar.timeOffset
+  );
+  const proxyConfig = proxyProgram.coder.accounts.decode(
+    "proxyConfigV0",
+    original.data
+  );
+  const season = proxyConfig.seasons.find(
+    (s: { start: BN; end: BN }) =>
+      s.start.lte(registrarNow) && s.end.gt(registrarNow)
+  );
+  if (!season) {
+    throw new Error("No current proxy season found");
+  }
+  season.end = new BN(seasonEndTs);
+
+  const encoded = await proxyProgram.coder.accounts.encode(
+    "proxyConfigV0",
+    proxyConfig
+  );
+  if (encoded.length > original.data.length) {
+    throw new Error("Re-encoded ProxyConfigV0 is larger than the account");
+  }
+  const data = Buffer.alloc(original.data.length);
+  encoded.copy(data);
+
+  await setSurfnetAccount(proxyConfigPubkey, { ...original, data });
+  try {
+    return await fn();
+  } finally {
+    await setSurfnetAccount(proxyConfigPubkey, original);
+  }
 }
 
 interface CreatePositionOptions {
