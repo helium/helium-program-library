@@ -6,6 +6,8 @@ use anchor_spl::{
   associated_token::AssociatedToken,
   token::{Mint, Token, TokenAccount},
 };
+use std::num::NonZeroU64;
+
 use pyth_solana_receiver_sdk::price_update::{PriceUpdateV2, VerificationLevel};
 use tuktuk_dca::{
   cpi::{
@@ -132,21 +134,21 @@ pub fn fit_dca_orders(
   // The total rent rises with the count, so the most orders the lamports cover is the first
   // cap.
   let available = spendable.saturating_add(signer_lamports);
+  let crank_reward = NonZeroU64::new(min_crank_reward);
   let mut most = orders;
-  if min_crank_reward > 0 {
+  if let Some(crank_reward) = crank_reward {
     let over = available.checked_sub(base_rent)?;
-    most = most.min(u32::try_from(over / min_crank_reward + 1).unwrap_or(u32::MAX));
+    most = most.min(u32::try_from(over / crank_reward + 1).unwrap_or(u32::MAX));
   }
   if let Some(fit) = fits(most) {
     return Some(fit);
   }
   // There the total leaves the signer above zero but below `r0`, and the top-up to `r0` costs
-  // more than `spendable`. Fewer orders leave the signer at `r0` or more.
-  if min_crank_reward == 0 {
-    return None;
-  }
+  // more than `spendable`. Fewer orders leave the signer at `r0` or more. With no crank reward
+  // the total does not change with the count, so fewer orders do not fit either.
+  let crank_reward = crank_reward?;
   let below = available.checked_sub(r0)?.checked_sub(base_rent)?;
-  let fewer = (most - 1).min(u32::try_from(below / min_crank_reward + 1).unwrap_or(u32::MAX));
+  let fewer = (most - 1).min(u32::try_from(below / crank_reward + 1).unwrap_or(u32::MAX));
   if fewer == 0 {
     return None;
   }
