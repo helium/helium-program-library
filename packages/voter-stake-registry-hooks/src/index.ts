@@ -50,4 +50,3 @@ export {
   subDaoDelegationSplitQuery,
   useSubDaoDelegationSplit,
 } from "./hooks/useSubDaoDelegationSplit";
-export { dataBurnSplitQuery, useDataBurnSplit } from "./hooks/useDataBurnSplit";

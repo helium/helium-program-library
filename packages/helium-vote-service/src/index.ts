@@ -1,6 +1,5 @@
 import cors from "@fastify/cors";
 import fastifyStatic from "@fastify/static";
-import { DuneClient } from "@duneanalytics/client-sdk";
 import {
   createAtaAndTransferInstructions,
   IOT_MINT,
@@ -69,27 +68,6 @@ server.get("/v1/sync", async () => {
 
 // Save for one day
 const CACHE_TIME = 1000 * 60 * 60 * 24;
-let cachedDataBurn: any | null = null;
-let lastCacheUpdate: Date | null = null;
-server.get("/v1/data-burn", async (request, reply) => {
-  if (
-    cachedDataBurn &&
-    lastCacheUpdate &&
-    lastCacheUpdate.getTime() > Date.now() - CACHE_TIME
-  ) {
-    return cachedDataBurn;
-  }
-
-  const client = new DuneClient(process.env.DUNE_API_KEY || "");
-  const result = await client.getLatestResult({ queryId: 5069123 });
-  cachedDataBurn = result.result?.rows.reduce((acc, row: any) => {
-    acc[row.subdao] = row.dc_burned;
-    return acc;
-  }, {} as Record<string, number>);
-  lastCacheUpdate = new Date();
-  return cachedDataBurn;
-});
-
 let cachedDataSubDaoDelegations: any | null = null;
 let lastCacheUpdateSubDaoDelegations: Date | null = null;
 server.get("/v1/subdao-delegations", async (request, reply) => {
