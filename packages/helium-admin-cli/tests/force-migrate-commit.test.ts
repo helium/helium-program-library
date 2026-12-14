@@ -1,0 +1,506 @@
+import { HNT_MINT } from "@helium/spl-utils";
+import {
+  Keypair,
+  LAMPORTS_PER_SOL,
+  PublicKey,
+  SystemProgram,
+  TransactionMessage,
+  VersionedTransaction,
+} from "@solana/web3.js";
+import bs58 from "bs58";
+import { expect } from "chai";
+import { HttpResponse } from "../src/force-migrate/calibrate";
+import { classifyWallet, SOL_MINT } from "../src/force-migrate/classify";
+import {
+  CommitDeps,
+  ManualEntry,
+  Pacer,
+  pendingWork,
+  runCommit,
+  StopFlag,
+} from "../src/force-migrate/commit";
+import { Destination } from "../src/force-migrate/destination";
+import { Email, MagicWalletRow } from "../src/force-migrate/input";
+import {
+  Lamports,
+  TokenHolding,
+  WalletOverview,
+} from "../src/force-migrate/overview";
+import { Price } from "../src/force-migrate/prices";
+import { RunEvent } from "../src/force-migrate/runlog";
+import { Chain, SigStatus } from "../src/force-migrate/send";
+
+const feePayer = Keypair.generate();
+const blockhash = bs58.encode(Buffer.alloc(32, 9));
+const HNT = HNT_MINT.toBase58();
+const prices = new Map<string, Price>([
+  [SOL_MINT, { usd: 100, liquidity: 1e9 }],
+  [HNT, { usd: 2, liquidity: 1e6 }],
+]);
+
+const empty = (): WalletOverview => ({
+  lamports: 0 as Lamports,
+  tokens: [],
+  assets: [],
+  positions: [],
+  welcomePacks: [],
+  splits: [],
+  rewardDestinations: [],
+  automation: { cron: null, claimPayerLamports: 0 as Lamports },
+  delegationBots: [],
+});
+
+const hnt = (ui: number, over: Partial<TokenHolding> = {}): TokenHolding => ({
+  address: Keypair.generate().publicKey.toBase58(),
+  mint: HNT,
+  program: "spl-token",
+  amount: String(ui * 1e8),
+  decimals: 8,
+  frozen: false,
+  lamports: 2039280 as Lamports,
+  associated: true,
+  ...over,
+});
+
+const funded = (): WalletOverview => ({
+  ...empty(),
+  lamports: LAMPORTS_PER_SOL as Lamports,
+  tokens: [hnt(10)],
+});
+
+/** A migrate tx as the endpoint builds it: fee payer signed, source not. */
+const endpointTx = (source: PublicKey, payer: Keypair = feePayer) => {
+  const tx = new VersionedTransaction(
+    new TransactionMessage({
+      payerKey: payer.publicKey,
+      recentBlockhash: blockhash,
+      instructions: [
+        SystemProgram.transfer({
+          fromPubkey: source,
+          toPubkey: payer.publicKey,
+          lamports: 1,
+        }),
+      ],
+    }).compileToV0Message()
+  );
+  tx.sign([payer]);
+  return Buffer.from(tx.serialize()).toString("base64");
+};
+
+const response = (
+  txs: string[],
+  opts: { tip?: boolean; next?: Record<string, unknown> } = {}
+): HttpResponse => ({
+  status: 200,
+  data: {
+    transactionData: {
+      transactions: txs.map((t, i) => ({
+        serializedTransaction: t,
+        metadata:
+          opts.tip && i === txs.length - 1 ? { type: "jito_tip" } : undefined,
+      })),
+    },
+    estimatedSolFee: { amount: "10000" },
+    hasMore: opts.next !== undefined,
+    nextParams: opts.next,
+  },
+});
+
+type Wallet = { kp: Keypair; state: WalletOverview };
+
+/** The whole outside world, faked. Sending a tx empties the wallet. */
+class World {
+  wallets = new Map<string, Wallet>();
+  responses = new Map<string, ((body: any) => HttpResponse)[]>();
+  bodies: any[] = [];
+  destinationCalls: string[] = [];
+  destinationResult: (email: string) => Destination = () => ({
+    kind: "ok",
+    wallet: this.dest.toBase58(),
+    created: "user",
+  });
+  sessionResult: (owner: PublicKey) => "ok" | "wallet-mismatch" = () => "ok";
+  signed = 0;
+  sent: string[][] = [];
+  routes: string[] = [];
+  balance = 10 * LAMPORTS_PER_SOL;
+  landOnSend = true;
+  events: RunEvent[] = [];
+  manual: ManualEntry[] = [];
+  dest = Keypair.generate().publicKey;
+
+  add(state: WalletOverview, email = "a@x.io"): MagicWalletRow {
+    const kp = Keypair.generate();
+    this.wallets.set(kp.publicKey.toBase58(), { kp, state });
+    return {
+      line: this.wallets.size + 1,
+      email: email as Email,
+      magicWallet: kp.publicKey,
+      columns: {},
+    };
+  }
+
+  replies(owner: PublicKey, ...r: ((body: any) => HttpResponse)[]) {
+    this.responses.set(owner.toBase58(), r);
+  }
+
+  private land(raw: string[]) {
+    this.sent.push(raw);
+    if (!this.landOnSend) return;
+    for (const r of raw) {
+      const tx = VersionedTransaction.deserialize(Buffer.from(r, "base64"));
+      const source = tx.message.staticAccountKeys[1].toBase58();
+      const w = this.wallets.get(source);
+      if (w) w.state = empty();
+    }
+  }
+
+  chain(): Chain {
+    return {
+      sendBundle: async (txs) => {
+        this.routes.push("bundle");
+        this.land(txs);
+      },
+      sendTransaction: async (tx) => {
+        this.routes.push("rpc");
+        this.land([tx]);
+      },
+      signatureStatuses: async (sigs): Promise<SigStatus[]> =>
+        sigs.map(() =>
+          this.landOnSend
+            ? { err: null, confirmationStatus: "confirmed" }
+            : null
+        ),
+      blockhashValid: async () => false,
+      lamports: async () => this.balance,
+    };
+  }
+
+  deps(over: Partial<CommitDeps> = {}): CommitDeps {
+    return {
+      feePayer: feePayer.publicKey,
+      minFeePayerLamports: LAMPORTS_PER_SOL,
+      maxCallsPerWallet: 5,
+      minUsd: 1,
+      assess: async (owner) => {
+        const { state } = this.wallets.get(owner.toBase58())!;
+        return {
+          overview: state,
+          classification: classifyWallet(state, prices, { minUsd: 1 }),
+        };
+      },
+      destination: async (email) => {
+        this.destinationCalls.push(email);
+        await new Promise((r) => setTimeout(r, 1));
+        return this.destinationResult(email);
+      },
+      express: {
+        session: async (_email, expected) =>
+          this.sessionResult(expected) === "ok"
+            ? { kind: "ok", session: { address: expected, headers: {} } }
+            : { kind: "wallet-mismatch" },
+        signTx: async (session, tx) => {
+          tx.sign([this.wallets.get(session.address.toBase58())!.kp]);
+          this.signed += 1;
+          return null;
+        },
+      },
+      entityKeys: async () => [],
+      migrate: async (body: any) => {
+        this.bodies.push(body);
+        const queue = this.responses.get(body.sourceWallet) ?? [];
+        const next = queue.shift();
+        if (!next) throw new Error("no reply queued");
+        return next(body);
+      },
+      chain: this.chain(),
+      sendOptions: {
+        pollMs: 0,
+        resendEvery: 2,
+        maxPollErrors: 2,
+        sleep: async () => {},
+      },
+      pacer: { take: async () => {} },
+      log: { append: (e) => this.events.push(e) },
+      manual: (m) => this.manual.push(m),
+      settleMs: 0,
+      settleReads: 2,
+      sleep: async () => {},
+      ...over,
+    };
+  }
+
+  walletEvents() {
+    return this.events.filter((e) => e.event === "wallet") as Extract<
+      RunEvent,
+      { event: "wallet" }
+    >[];
+  }
+}
+
+const run = (world: World, rows: MagicWalletRow[], over = {}) => {
+  const stop = new StopFlag();
+  return runCommit(world.deps(over), rows, 3, stop).then((counts) => ({
+    counts,
+    stop,
+  }));
+};
+
+describe("runCommit", () => {
+  it("leaves an empty wallet alone", async () => {
+    const world = new World();
+    const row = world.add(empty());
+    const { counts } = await run(world, [row]);
+    expect(counts["already-migrated"]).to.equal(1);
+    expect(world.destinationCalls).to.deep.equal([]);
+    expect(world.bodies).to.deep.equal([]);
+  });
+
+  it("migrates a single tx through RPC and checks the wallet after", async () => {
+    const world = new World();
+    const row = world.add(funded());
+    world.replies(row.magicWallet, () =>
+      response([endpointTx(row.magicWallet)])
+    );
+    const { counts } = await run(world, [row]);
+    expect(counts.migrated).to.equal(1);
+    expect(world.routes).to.deep.equal(["rpc"]);
+    expect(world.bodies[0].destinationWallet).to.equal(world.dest.toBase58());
+    const bundle = world.events.find((e) => e.event === "bundle");
+    expect(bundle).to.include({ outcome: "landed", call: 1, txs: 1 });
+  });
+
+  it("sends a tipped response as a bundle and follows nextParams with our wallets pinned", async () => {
+    const world = new World();
+    world.landOnSend = false;
+    const row = world.add(funded());
+    const src = row.magicWallet;
+    world.replies(
+      src,
+      () =>
+        response([endpointTx(src), endpointTx(src)], {
+          tip: true,
+          next: {
+            sourceWallet: "evil",
+            destinationWallet: "evil",
+            tokens: [{ mint: HNT, amount: "1" }],
+          },
+        }),
+      () => {
+        world.wallets.get(src.toBase58())!.state = empty();
+        return response([]);
+      }
+    );
+    const deps = world.deps({
+      chain: {
+        ...world.chain(),
+        signatureStatuses: async (sigs) =>
+          sigs.map(() => ({ err: null, confirmationStatus: "confirmed" })),
+      },
+    });
+    const counts = await runCommit(deps, [row], 1, new StopFlag());
+    expect(world.routes).to.deep.equal(["bundle"]);
+    expect(world.bodies[1]).to.deep.equal({
+      sourceWallet: src.toBase58(),
+      destinationWallet: world.dest.toBase58(),
+      tokens: [{ mint: HNT, amount: "1" }],
+    });
+    expect(counts.migrated).to.equal(1);
+  });
+
+  it("fails several txs without a tip and sends nothing", async () => {
+    const world = new World();
+    const row = world.add(funded());
+    const src = row.magicWallet;
+    world.replies(src, () => response([endpointTx(src), endpointTx(src)]));
+    const { counts } = await run(world, [row]);
+    expect(counts.failed).to.equal(1);
+    expect(world.walletEvents()[0].reason).to.equal("response: no tip");
+    expect(world.signed).to.equal(0);
+    expect(world.sent).to.deep.equal([]);
+  });
+
+  it("puts a tx with another fee payer on the manual list unsigned", async () => {
+    const world = new World();
+    const row = world.add(funded());
+    const src = row.magicWallet;
+    world.replies(src, () => response([endpointTx(src, Keypair.generate())]));
+    const { counts } = await run(world, [row]);
+    expect(counts.manual).to.equal(1);
+    expect(world.manual[0]).to.deep.equal({
+      line: row.line,
+      owner: src.toBase58(),
+      reason: "vet fee-payer",
+    });
+    expect(world.signed).to.equal(0);
+  });
+
+  it("vets every tx before it signs any", async () => {
+    const world = new World();
+    const row = world.add(funded());
+    const src = row.magicWallet;
+    world.replies(src, () =>
+      response([endpointTx(src), endpointTx(src, Keypair.generate())], {
+        tip: true,
+      })
+    );
+    await run(world, [row]);
+    expect(world.signed).to.equal(0);
+    expect(world.sent).to.deep.equal([]);
+  });
+
+  it("stops the run on a rate limit and skips the rest", async () => {
+    const world = new World();
+    const rows = [
+      world.add(funded(), "a@x.io"),
+      world.add(funded(), "b@x.io"),
+      world.add(funded(), "c@x.io"),
+    ];
+    for (const r of rows)
+      world.replies(r.magicWallet, () => ({
+        status: 429,
+        data: { code: "RATE_LIMITED" },
+      }));
+    const { counts, stop } = await run(world, rows, {
+      pacer: new Pacer(3600, Date.now, async () => {}),
+    });
+    expect(stop.reason).to.equal("rate-limited");
+    expect(counts.skipped).to.equal(3);
+    expect(world.events.filter((e) => e.event === "stop")).to.have.length(1);
+  });
+
+  it("stops before signing when the fee payer is below the floor", async () => {
+    const world = new World();
+    world.balance = LAMPORTS_PER_SOL - 1;
+    const row = world.add(funded());
+    world.replies(row.magicWallet, () =>
+      response([endpointTx(row.magicWallet)])
+    );
+    const { counts, stop } = await run(world, [row]);
+    expect(stop.reason).to.equal("fee payer below floor");
+    expect(counts.skipped).to.equal(1);
+    expect(world.signed).to.equal(0);
+  });
+
+  it("parks a wallet at the call cap", async () => {
+    const world = new World();
+    world.landOnSend = false;
+    const row = world.add(funded());
+    const more = () => response([], { next: { tokens: [] } });
+    world.replies(row.magicWallet, more, more, more);
+    const { counts } = await run(world, [row], { maxCallsPerWallet: 2 });
+    expect(counts.skipped).to.equal(1);
+    expect(world.walletEvents()[0].reason).to.equal("call cap");
+    expect(world.bodies).to.have.length(2);
+  });
+
+  it("looks up one destination per email, even across workers", async () => {
+    const world = new World();
+    const rows = [world.add(funded()), world.add(funded())];
+    for (const r of rows)
+      world.replies(r.magicWallet, () => response([endpointTx(r.magicWallet)]));
+    const { counts } = await run(world, rows);
+    expect(world.destinationCalls).to.deep.equal(["a@x.io"]);
+    expect(counts.migrated).to.equal(2);
+  });
+
+  it("lists Token-2022 leftovers without a migrate call", async () => {
+    const world = new World();
+    const t22 = Keypair.generate().publicKey.toBase58();
+    prices.set(t22, { usd: 5, liquidity: 1e6 });
+    const row = world.add({
+      ...empty(),
+      tokens: [
+        hnt(0, { mint: t22, program: "token-2022", amount: "100000000" }),
+      ],
+    });
+    const { counts } = await run(world, [row]);
+    expect(counts.manual).to.equal(1);
+    expect(world.manual[0].reason).to.equal("leftovers: 1 token-2022");
+    expect(world.bodies).to.deep.equal([]);
+    prices.delete(t22);
+  });
+
+  it("puts an Express wallet mismatch on the manual list", async () => {
+    const world = new World();
+    world.sessionResult = () => "wallet-mismatch";
+    const row = world.add(funded());
+    const { counts } = await run(world, [row]);
+    expect(counts.manual).to.equal(1);
+    expect(world.manual[0].reason).to.equal("express wallet-mismatch");
+  });
+
+  it("fails a wallet whose send expired, keeping the signatures", async () => {
+    const world = new World();
+    world.landOnSend = false;
+    const row = world.add(funded());
+    world.replies(row.magicWallet, () =>
+      response([endpointTx(row.magicWallet)])
+    );
+    const { counts } = await run(world, [row]);
+    expect(counts.failed).to.equal(1);
+    const bundle = world.events.find((e) => e.event === "bundle") as Extract<
+      RunEvent,
+      { event: "bundle" }
+    >;
+    expect(bundle.outcome).to.equal("expired");
+    expect(bundle.signatures).to.have.length(1);
+  });
+
+  it("fails a wallet that still holds value after the last call", async () => {
+    const world = new World();
+    world.landOnSend = false;
+    const row = world.add(funded());
+    world.replies(row.magicWallet, () => response([]));
+    const { counts } = await run(world, [row]);
+    expect(counts.failed).to.equal(1);
+    expect(world.walletEvents()[0].reason).to.equal(
+      "work left after the last call"
+    );
+  });
+
+  it("skips every wallet once stopped", async () => {
+    const world = new World();
+    const row = world.add(funded());
+    const stop = new StopFlag();
+    stop.stop("operator", world.deps().log);
+    const counts = await runCommit(world.deps(), [row], 1, stop);
+    expect(counts.skipped).to.equal(1);
+    expect(world.bodies).to.deep.equal([]);
+  });
+});
+
+describe("pendingWork", () => {
+  const c = (o: WalletOverview) => classifyWallet(o, prices, { minUsd: 1 });
+
+  it("ignores dust below minUsd", () => {
+    const o = { ...empty(), lamports: 1000 as Lamports, tokens: [hnt(0.1)] };
+    expect(pendingWork(o, c(o), 1)).to.equal(false);
+  });
+
+  it("counts SOL and happy-path tokens of value", () => {
+    const sol = { ...empty(), lamports: LAMPORTS_PER_SOL as Lamports };
+    const tok = { ...empty(), tokens: [hnt(10)] };
+    expect(pendingWork(sol, c(sol), 1)).to.equal(true);
+    expect(pendingWork(tok, c(tok), 1)).to.equal(true);
+  });
+});
+
+describe("Pacer", () => {
+  it("spaces calls evenly across callers", async () => {
+    let now = 0;
+    const waits: number[] = [];
+    const pacer = new Pacer(
+      60,
+      () => now,
+      async (ms) => {
+        waits.push(ms);
+      }
+    );
+    await Promise.all([pacer.take(), pacer.take(), pacer.take()]);
+    expect(waits).to.deep.equal([60_000, 120_000]);
+    now = 500_000;
+    await pacer.take();
+    expect(waits).to.have.length(2);
+  });
+});

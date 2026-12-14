@@ -13,7 +13,12 @@ import {
   getAssociatedTokenAddressSync,
   TOKEN_PROGRAM_ID,
 } from "@solana/spl-token";
-import { Connection, Keypair, PublicKey } from "@solana/web3.js";
+import {
+  Connection,
+  Keypair,
+  LAMPORTS_PER_SOL,
+  PublicKey,
+} from "@solana/web3.js";
 import axios from "axios";
 import fs from "fs";
 import path from "path";
@@ -28,11 +33,22 @@ import {
   CalibrationRow,
   calibrateWallet,
   DEFAULT_API_URL,
+  fetchEntityKeys,
   MAX_CALIBRATE,
   RateLimited,
   renderCalibration,
   Sampler,
 } from "./force-migrate/calibrate";
+import { CommitDeps, Pacer, runCommit, StopFlag } from "./force-migrate/commit";
+import { privyDestination } from "./force-migrate/destination";
+import { axiosHeaderHttp, ExpressClient } from "./force-migrate/express";
+import { RunLog } from "./force-migrate/runlog";
+import {
+  DEFAULT_JITO_URL,
+  DEFAULT_SEND_OPTIONS,
+  feePayerFunded,
+  rpcChain,
+} from "./force-migrate/send";
 import {
   ASSUMPTIONS,
   ATA_SPACE,
@@ -44,7 +60,10 @@ import {
   Rent,
 } from "./force-migrate/fees";
 import { MagicWalletRow, parseMagicWalletCsv } from "./force-migrate/input";
-import { parseCommitCredentials } from "./force-migrate/credentials";
+import {
+  CommitCredentials,
+  parseCommitCredentials,
+} from "./force-migrate/credentials";
 import { isInsideGitWorkTree } from "./force-migrate/out-dir";
 import {
   fetchWalletOverview,
@@ -200,8 +219,8 @@ export async function run(args: any = process.argv) {
     },
     concurrency: {
       type: "number",
-      describe: "Magic wallets read in parallel",
-      default: 20,
+      describe:
+        "Magic wallets read in parallel; with --commit, emails migrated in parallel. Default 20, or 5 with --commit",
     },
     calibrate: {
       type: "number",
@@ -215,12 +234,42 @@ export async function run(args: any = process.argv) {
     },
     commit: {
       type: "boolean",
-      describe: "Migrate. Not implemented: the command only does a dry run",
+      describe:
+        "Migrate: sign each Magic wallet's migrate txs through Express and send them. Needs the credentials in the environment",
       default: false,
+    },
+    feePayer: {
+      type: "string",
+      describe:
+        "With --commit: the fee payer the migrate endpoint must use. A tx with any other fee payer is not signed",
+    },
+    minFeePayerSol: {
+      type: "number",
+      describe: "With --commit: stop when the fee payer holds less than this",
+      default: 1,
+    },
+    callsPerHour: {
+      type: "number",
+      describe:
+        "With --commit: migrate calls an hour across all workers. Keep it below the endpoint's per-IP limit",
+      default: 55,
+    },
+    maxCallsPerWallet: {
+      type: "number",
+      describe:
+        "With --commit: migrate calls per wallet per run. Keep it below the endpoint's per-pair limit of 30",
+      default: 25,
+    },
+    jitoUrl: {
+      type: "string",
+      describe: "With --commit: Jito block engine URL",
+      default: DEFAULT_JITO_URL,
     },
   });
   const argv = await yarg.argv;
 
+  let credentials: CommitCredentials | null = null;
+  let feePayer: PublicKey | null = null;
   if (argv.commit) {
     // The credentials are the gate: the package is public, so a key check
     // would stop no one.
@@ -231,9 +280,32 @@ export async function run(args: any = process.argv) {
       );
       process.exit(1);
     }
-    console.error("--commit is not implemented. Run without it for a dry run.");
-    process.exit(1);
+    credentials = parsedCredentials.credentials;
+    try {
+      feePayer = new PublicKey(argv.feePayer ?? "");
+    } catch {
+      console.error(
+        "--commit needs --feePayer, the migrate endpoint's fee payer."
+      );
+      process.exit(1);
+    }
+    if (argv.calibrate > 0) {
+      console.error("--commit and --calibrate do not mix.");
+      process.exit(1);
+    }
+    if (
+      !(argv.callsPerHour > 0) ||
+      !Number.isInteger(argv.maxCallsPerWallet) ||
+      argv.maxCallsPerWallet < 1 ||
+      argv.maxCallsPerWallet >= 30
+    ) {
+      console.error(
+        "--callsPerHour must be above 0 and --maxCallsPerWallet from 1 to 29."
+      );
+      process.exit(1);
+    }
   }
+  const concurrency = argv.concurrency ?? (argv.commit ? 5 : 20);
 
   if (
     !Number.isInteger(argv.calibrate) ||
@@ -286,6 +358,26 @@ export async function run(args: any = process.argv) {
     jupiterPriceFetcher(argv.jupiterUrl, process.env.JUPITER_API_KEY),
     argv.minLiquidity
   );
+
+  if (credentials && feePayer) {
+    await commit({
+      credentials,
+      feePayer,
+      ctx,
+      prices,
+      rows,
+      concurrency,
+      outDir,
+      apiUrl: argv.apiUrl.replace(/\/+$/, ""),
+      jitoUrl: argv.jitoUrl,
+      minUsd: argv.minUsd,
+      minFeePayerLamports: Math.round(argv.minFeePayerSol * LAMPORTS_PER_SOL),
+      callsPerHour: argv.callsPerHour,
+      maxCallsPerWallet: argv.maxCallsPerWallet,
+      limited: argv.limit !== undefined,
+    });
+    return;
+  }
   const tuktukProgram = await initTuktuk(provider);
   const [rent, priority, taskQueue] = await Promise.all([
     liveRent(provider.connection),
@@ -341,7 +433,7 @@ export async function run(args: any = process.argv) {
   const edgeCases = fs.createWriteStream(path.join(outDir, "edge-cases.csv"));
   edgeCases.write(EDGE_CASES_HEADER);
   let done = 0;
-  for (const batch of chunks(rows, argv.concurrency)) {
+  for (const batch of chunks(rows, concurrency)) {
     const reports = await Promise.all(batch.map((r) => reportWallet(ctx, r)));
     // Before any fee: destination() must see an email before its wallets.
     const privyResults = new Map(
@@ -487,5 +579,108 @@ async function calibrate(
   fs.writeFileSync(
     path.join(outDir, "calibration.md"),
     renderCalibration({ rows, rateLimited, requested, apiUrl, basePrice })
+  );
+}
+
+type CommitArgs = {
+  credentials: CommitCredentials;
+  feePayer: PublicKey;
+  ctx: OverviewContext;
+  prices: PriceCache;
+  rows: MagicWalletRow[];
+  concurrency: number;
+  outDir: string;
+  apiUrl: string;
+  jitoUrl: string;
+  minUsd: number;
+  minFeePayerLamports: number;
+  callsPerHour: number;
+  maxCallsPerWallet: number;
+  limited: boolean;
+};
+
+/**
+ * The --commit run. Appends to runlog.jsonl and manual.csv in the report
+ * directory, so every run adds to the same record. Ctrl-C stops new work;
+ * calls already sent run to an outcome first.
+ */
+async function commit(a: CommitArgs): Promise<void> {
+  const chain = rpcChain(a.ctx.connection, a.jitoUrl);
+  if (!(await feePayerFunded(chain, a.feePayer, a.minFeePayerLamports))) {
+    console.error(
+      `Fee payer ${a.feePayer.toBase58()} holds less than the floor. Fund it first.`
+    );
+    process.exit(1);
+  }
+
+  const runId = new Date().toISOString();
+  const log = new RunLog(path.join(a.outDir, "runlog.jsonl"), runId);
+  const manualPath = path.join(a.outDir, "manual.csv");
+  if (!fs.existsSync(manualPath))
+    fs.writeFileSync(
+      manualPath,
+      csvLine(["run", "line", "magic_wallet", "reason"])
+    );
+
+  const express = new ExpressClient(a.credentials.express, axiosHeaderHttp);
+  const deps: CommitDeps = {
+    feePayer: a.feePayer,
+    minFeePayerLamports: a.minFeePayerLamports,
+    maxCallsPerWallet: a.maxCallsPerWallet,
+    minUsd: a.minUsd,
+    assess: async (owner) => {
+      const overview = await fetchWalletOverview(a.ctx, owner);
+      const known = await a.prices.load(mintsToPrice(overview));
+      return {
+        overview,
+        classification: classifyWallet(overview, known, { minUsd: a.minUsd }),
+      };
+    },
+    destination: privyDestination(a.credentials.privy, axiosHeaderHttp),
+    express: {
+      session: (email, expected) => express.session(email, expected),
+      signTx: (session, tx) => express.signTx(session, tx),
+    },
+    entityKeys: (owner) => fetchEntityKeys(axiosHttp, a.apiUrl, owner),
+    migrate: (body) => axiosHttp.post(`${a.apiUrl}/migration/migrate`, body),
+    chain,
+    sendOptions: DEFAULT_SEND_OPTIONS,
+    pacer: new Pacer(a.callsPerHour, Date.now, sleep),
+    log,
+    manual: (m) =>
+      fs.appendFileSync(
+        manualPath,
+        csvLine([runId, m.line, m.owner, m.reason])
+      ),
+    settleMs: 5_000,
+    settleReads: 3,
+    sleep,
+  };
+
+  const stop = new StopFlag();
+  const onSigint = () => {
+    console.error("Stopping: calls already sent finish first.");
+    stop.stop("interrupted", log);
+  };
+  process.on("SIGINT", onSigint);
+  log.append({
+    event: "start",
+    apiUrl: a.apiUrl,
+    feePayer: a.feePayer.toBase58(),
+    concurrency: a.concurrency,
+    limit: a.limited ? a.rows.length : null,
+    wallets: a.rows.length,
+  });
+  const counts = await runCommit(deps, a.rows, a.concurrency, stop, (done) =>
+    console.error(`${done}/${a.rows.length} Magic wallets done`)
+  );
+  process.off("SIGINT", onSigint);
+  log.append({ event: "end", counts });
+  console.log(
+    `${Object.entries(counts)
+      .map(([k, n]) => `${k} ${n}`)
+      .join(
+        ", "
+      )}${stop.reason ? ` (stopped: ${stop.reason})` : ""}. Log: ${a.outDir}`
   );
 }

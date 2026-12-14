@@ -169,7 +169,7 @@ export type EndpointResult = {
   warnings: string[];
 };
 
-type MigrateResponse = {
+export type MigrateResponse = {
   transactionData: {
     transactions: {
       serializedTransaction: string;
@@ -179,7 +179,10 @@ type MigrateResponse = {
   estimatedSolFee: { amount: string };
   warnings?: string[];
   hasMore?: boolean;
-  nextParams?: { hotspots?: unknown[]; tokens?: unknown[] };
+  nextParams?: { hotspots?: unknown[]; tokens?: unknown[] } & Record<
+    string,
+    unknown
+  >;
 };
 
 /** Reduces a migrate response to numbers. The signed bytes are dropped here. */
@@ -226,7 +229,7 @@ export class RateLimited extends Error {}
 
 export type EndpointError = { status: number; code: string; message: string };
 
-const errorOf = (r: HttpResponse): EndpointError => {
+export const errorOf = (r: HttpResponse): EndpointError => {
   const d = (r.data ?? {}) as { code?: unknown; message?: unknown };
   return {
     status: r.status,
@@ -235,7 +238,7 @@ const errorOf = (r: HttpResponse): EndpointError => {
   };
 };
 
-const isRateLimited = (r: HttpResponse) =>
+export const isRateLimited = (r: HttpResponse) =>
   r.status === 429 || errorOf(r).code === "RATE_LIMITED";
 
 /** Entity keys of the wallet's hotspots, owned or in a welcome pack. */

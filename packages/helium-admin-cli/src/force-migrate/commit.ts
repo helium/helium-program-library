@@ -1,0 +1,466 @@
+import { PublicKey, VersionedTransaction } from "@solana/web3.js";
+import {
+  EndpointError,
+  errorOf,
+  HttpResponse,
+  isRateLimited,
+  migrateRequest,
+  MigrateResponse,
+  RateLimited,
+  shapeOf,
+} from "./calibrate";
+import { Classification } from "./classify";
+import { Destination } from "./destination";
+import { ExpressSession, SessionResult, SignFailure, vetTx } from "./express";
+import { mintsToMove, movableTokens } from "./fees";
+import { MagicWalletRow } from "./input";
+import { WalletOverview } from "./overview";
+import { RunEvent, WalletOutcome } from "./runlog";
+import {
+  Chain,
+  feePayerFunded,
+  Route,
+  sendAndConfirm,
+  SendOptions,
+  short,
+} from "./send";
+
+/**
+ * The --commit run. The unit of work is one email: its Magic wallets go one
+ * at a time to the one World wallet of that email. Each wallet is read, and
+ * left alone when the migrate request would be empty. Otherwise the run
+ * builds, vets, signs and sends migrate calls until the endpoint has no more,
+ * then reads the wallet again to decide it is migrated.
+ *
+ * Every dependency is an argument: tests run all of it against fakes.
+ */
+
+export type Assessment = {
+  overview: WalletOverview;
+  classification: Classification;
+};
+
+export type Express = {
+  session(email: string, expected: PublicKey): Promise<SessionResult>;
+  signTx(
+    session: ExpressSession,
+    tx: VersionedTransaction
+  ): Promise<SignFailure | null>;
+};
+
+export type ManualEntry = { line: number; owner: string; reason: string };
+
+export type CommitDeps = {
+  /** The pinned fee payer. Never taken from a response. */
+  feePayer: PublicKey;
+  minFeePayerLamports: number;
+  /** Below the endpoint's limit of 30 calls per pair per hour. */
+  maxCallsPerWallet: number;
+  minUsd: number;
+  assess(owner: PublicKey): Promise<Assessment>;
+  destination(email: string): Promise<Destination>;
+  express: Express;
+  /** Throws RateLimited. */
+  entityKeys(owner: string): Promise<string[] | EndpointError>;
+  migrate(body: unknown): Promise<HttpResponse>;
+  chain: Chain;
+  sendOptions: SendOptions;
+  pacer: { take(): Promise<void> };
+  log: { append(event: RunEvent): void };
+  manual(entry: ManualEntry): void;
+  /** Reads after the last call that still show work wait this long first. */
+  settleMs: number;
+  settleReads: number;
+  sleep(ms: number): Promise<void>;
+};
+
+/** Shared by all workers. Set once; the first reason wins. */
+export class StopFlag {
+  reason: string | null = null;
+
+  stop(reason: string, log: CommitDeps["log"]) {
+    if (this.reason !== null) return;
+    this.reason = reason;
+    log.append({ event: "stop", reason });
+  }
+}
+
+/** Spaces migrate calls across all workers: at most perHour an hour. */
+export class Pacer {
+  private next = 0;
+  private readonly interval: number;
+  private readonly now: () => number;
+  private readonly sleep: (ms: number) => Promise<void>;
+
+  constructor(
+    perHour: number,
+    now: () => number,
+    sleep: (ms: number) => Promise<void>
+  ) {
+    this.interval = 3_600_000 / perHour;
+    this.now = now;
+    this.sleep = sleep;
+  }
+
+  async take(): Promise<void> {
+    const t = this.now();
+    const slot = Math.max(t, this.next);
+    this.next = slot + this.interval;
+    if (slot > t) await this.sleep(slot - t);
+  }
+}
+
+/**
+ * True when a migrate request for the wallet would move something of value.
+ * Edge-case leftovers that the endpoint cannot move (Token-2022, NFTs) do not
+ * count: they go to the manual list.
+ */
+export const pendingWork = (
+  overview: WalletOverview,
+  c: Classification,
+  minUsd: number
+): boolean => {
+  if (c.walletCron || c.hotspots > 0 || c.positions > 0 || c.welcomePacks > 0)
+    return true;
+  if (c.usd.sol >= minUsd) return true;
+  const movable = movableTokens(overview, mintsToMove(c));
+  if (movable.length === 0) return false;
+  const valued = new Set(
+    c.signals.flatMap((s) =>
+      s.kind === "token" && s.program === "spl-token" ? [s.mint] : []
+    )
+  );
+  return (
+    movable.some((t) => valued.has(t.mint)) ||
+    (c.usd.happyPath >= minUsd && movable.some((t) => !valued.has(t.mint)))
+  );
+};
+
+/** Edge-case signals the migrate endpoint leaves behind. */
+export const leftovers = (
+  overview: WalletOverview,
+  c: Classification
+): string | null => {
+  const moved = new Set(
+    movableTokens(overview, mintsToMove(c)).map((t) => t.mint)
+  );
+  const counts = new Map<string, number>();
+  for (const s of c.signals) {
+    const kind =
+      s.kind === "nft"
+        ? "nft"
+        : s.program !== "spl-token"
+          ? "token-2022"
+          : moved.has(s.mint)
+            ? null
+            : "spl-not-movable";
+    if (kind) counts.set(kind, (counts.get(kind) ?? 0) + 1);
+  }
+  if (counts.size === 0) return null;
+  return `leftovers: ${[...counts].map(([k, n]) => `${n} ${k}`).join(", ")}`;
+};
+
+type Result = { outcome: WalletOutcome; reason?: string; destination?: string };
+
+type Decoded =
+  | { kind: "ok"; txs: VersionedTransaction[]; route: Route | null }
+  | { kind: "bad"; reason: string };
+
+/** Decodes a response and picks its route from the tip metadata. */
+const decode = (data: MigrateResponse): Decoded => {
+  const list = data.transactionData?.transactions ?? [];
+  if (list.length === 0) return { kind: "ok", txs: [], route: null };
+  const tips = list.filter((t) => t.metadata?.type === "jito_tip").length;
+  if (tips > 1) return { kind: "bad", reason: "several tips" };
+  if (tips === 1 && list.length === 1)
+    return { kind: "bad", reason: "tip only" };
+  if (tips === 0 && list.length > 1) return { kind: "bad", reason: "no tip" };
+  try {
+    const txs = list.map((t) =>
+      VersionedTransaction.deserialize(
+        Buffer.from(t.serializedTransaction, "base64")
+      )
+    );
+    return { kind: "ok", txs, route: tips === 1 ? "bundle" : "rpc" };
+  } catch {
+    return { kind: "bad", reason: "undecodable tx" };
+  }
+};
+
+/**
+ * Migrates one Magic wallet. Checks the stop flag only before a build: once a
+ * call is sent, it runs to an outcome.
+ */
+export const migrateWallet = async (
+  deps: CommitDeps,
+  stop: StopFlag,
+  row: MagicWalletRow,
+  destinationOf: (email: string) => Promise<Destination>
+): Promise<Result> => {
+  const owner = row.magicWallet;
+  const ownerStr = owner.toBase58();
+  const manual = (reason: string, destination?: string): Result => {
+    deps.manual({ line: row.line, owner: ownerStr, reason });
+    return { outcome: "manual", reason, destination };
+  };
+
+  if (stop.reason) return { outcome: "skipped", reason: "stopped" };
+  let first: Assessment;
+  try {
+    first = await deps.assess(owner);
+  } catch (e) {
+    return { outcome: "failed", reason: `read: ${short(e)}` };
+  }
+  if (!pendingWork(first.overview, first.classification, deps.minUsd)) {
+    const rest = leftovers(first.overview, first.classification);
+    return rest ? manual(rest) : { outcome: "already-migrated" };
+  }
+
+  const dest = await destinationOf(row.email);
+  if (dest.kind === "auth" || dest.kind === "rate-limited") {
+    stop.stop(`privy ${dest.kind}`, deps.log);
+    return { outcome: "skipped", reason: `privy ${dest.kind}` };
+  }
+  if (dest.kind === "manual") return manual(dest.reason);
+  if (dest.kind === "error")
+    return { outcome: "failed", reason: `privy ${dest.step} ${dest.status}` };
+  const destination = new PublicKey(dest.wallet);
+  if (destination.equals(owner)) return manual("destination is the source");
+  const destStr = destination.toBase58();
+
+  const session = await deps.express.session(row.email, owner);
+  if (session.kind === "auth") {
+    stop.stop(`express auth at ${session.step}`, deps.log);
+    return { outcome: "skipped", reason: "express auth", destination: destStr };
+  }
+  if (session.kind === "no-user" || session.kind === "wallet-mismatch")
+    return manual(`express ${session.kind}`, destStr);
+  if (session.kind === "error")
+    return {
+      outcome: "failed",
+      reason: `express ${session.step} ${session.status}`,
+      destination: destStr,
+    };
+
+  const fail = (reason: string): Result => ({
+    outcome: "failed",
+    reason,
+    destination: destStr,
+  });
+  const skip = (reason: string): Result => ({
+    outcome: "skipped",
+    reason,
+    destination: destStr,
+  });
+
+  let body: Record<string, unknown> | null = null;
+  for (let call = 1; ; call++) {
+    if (stop.reason) return skip("stopped");
+    if (call > deps.maxCallsPerWallet) return skip("call cap");
+    await deps.pacer.take();
+    if (stop.reason) return skip("stopped");
+
+    if (body === null) {
+      const { overview, classification } = first;
+      const hasHotspots =
+        overview.welcomePacks.length > 0 ||
+        overview.assets.some((a) => a.hotspot);
+      let keys: string[] = [];
+      if (hasHotspots) {
+        let fetched: string[] | EndpointError;
+        try {
+          fetched = await deps.entityKeys(ownerStr);
+        } catch (e) {
+          if (e instanceof RateLimited) {
+            stop.stop("rate-limited", deps.log);
+            return skip("rate-limited");
+          }
+          return fail(`hotspots: ${short(e)}`);
+        }
+        if (!Array.isArray(fetched)) return fail(`hotspots ${fetched.code}`);
+        keys = fetched;
+      }
+      const moveMints = mintsToMove(classification);
+      body = migrateRequest(
+        {
+          owner: ownerStr,
+          overview,
+          moveMints,
+          shape: shapeOf(overview, moveMints),
+        },
+        keys,
+        destination
+      );
+    }
+
+    let r: HttpResponse;
+    try {
+      r = await deps.migrate(body);
+    } catch (e) {
+      return fail(`migrate: ${short(e)}`);
+    }
+    if (isRateLimited(r)) {
+      stop.stop("rate-limited", deps.log);
+      return skip("rate-limited");
+    }
+    if (r.status !== 200) {
+      const err = errorOf(r);
+      return fail(`migrate ${err.code}`);
+    }
+    const data = r.data as MigrateResponse;
+    const decoded = decode(data);
+    if (decoded.kind === "bad") return fail(`response: ${decoded.reason}`);
+    const hasMore = data.hasMore === true && data.nextParams !== undefined;
+
+    if (decoded.txs.length > 0) {
+      for (const tx of decoded.txs) {
+        const vet = vetTx(tx, deps.feePayer, owner);
+        if (vet) return manual(`vet ${vet}`, destStr);
+      }
+      if (
+        !(await feePayerFunded(
+          deps.chain,
+          deps.feePayer,
+          deps.minFeePayerLamports
+        ))
+      ) {
+        stop.stop("fee payer below floor", deps.log);
+        return skip("fee payer below floor");
+      }
+      for (const tx of decoded.txs) {
+        const signed = await deps.express.signTx(session.session, tx);
+        if (signed?.kind === "auth") {
+          stop.stop("express auth at sign", deps.log);
+          return skip("express auth");
+        }
+        if (signed) return fail(`sign ${signed.kind}`);
+      }
+      const outcome = await sendAndConfirm(
+        deps.chain,
+        decoded.txs,
+        decoded.route!,
+        deps.sendOptions
+      );
+      deps.log.append({
+        event: "bundle",
+        owner: ownerStr,
+        destination: destStr,
+        call,
+        txs: decoded.txs.length,
+        outcome: outcome.kind,
+        signatures: "signatures" in outcome ? outcome.signatures : [],
+        error:
+          "error" in outcome
+            ? outcome.error
+            : "message" in outcome
+              ? outcome.message
+              : undefined,
+        hasMore,
+      });
+      if (outcome.kind !== "landed") return fail(`send ${outcome.kind}`);
+    }
+
+    if (!hasMore) break;
+    // The endpoint lists what is left. Our wallets stay pinned.
+    body = {
+      ...data.nextParams,
+      sourceWallet: ownerStr,
+      destinationWallet: destStr,
+    };
+  }
+
+  // Indexers can lag the chain: read again a few times before calling it.
+  for (let read = 1; ; read++) {
+    let after: Assessment;
+    try {
+      after = await deps.assess(owner);
+    } catch (e) {
+      return fail(`final read: ${short(e)}`);
+    }
+    if (!pendingWork(after.overview, after.classification, deps.minUsd)) {
+      const rest = leftovers(after.overview, after.classification);
+      if (rest) deps.manual({ line: row.line, owner: ownerStr, reason: rest });
+      return {
+        outcome: "migrated",
+        destination: destStr,
+        reason: rest ?? undefined,
+      };
+    }
+    if (read >= deps.settleReads) return fail("work left after the last call");
+    await deps.sleep(deps.settleMs);
+  }
+};
+
+/** Groups rows by email, in input order. */
+export const groupByEmail = (rows: MagicWalletRow[]): MagicWalletRow[][] => {
+  const groups = new Map<string, MagicWalletRow[]>();
+  for (const row of rows) {
+    const g = groups.get(row.email);
+    if (g) g.push(row);
+    else groups.set(row.email, [row]);
+  }
+  return [...groups.values()];
+};
+
+/**
+ * Runs every email through `concurrency` workers. One destination lookup per
+ * email per run, so a new World wallet is created at most once.
+ */
+export const runCommit = async (
+  deps: CommitDeps,
+  rows: MagicWalletRow[],
+  concurrency: number,
+  stop: StopFlag,
+  onWallet: (done: number) => void = () => undefined
+): Promise<Record<WalletOutcome, number>> => {
+  const counts: Record<WalletOutcome, number> = {
+    migrated: 0,
+    "already-migrated": 0,
+    manual: 0,
+    skipped: 0,
+    failed: 0,
+  };
+  const destinations = new Map<string, Promise<Destination>>();
+  const destinationOf = (email: string) => {
+    let d = destinations.get(email);
+    if (!d) {
+      d = deps
+        .destination(email)
+        .catch(
+          (): Destination => ({ kind: "error", step: "lookup", status: 0 })
+        );
+      destinations.set(email, d);
+    }
+    return d;
+  };
+
+  const groups = groupByEmail(rows);
+  let next = 0;
+  let done = 0;
+  const worker = async () => {
+    while (next < groups.length) {
+      const group = groups[next++];
+      for (const row of group) {
+        let result: Result;
+        try {
+          result = await migrateWallet(deps, stop, row, destinationOf);
+        } catch (e) {
+          result = { outcome: "failed", reason: `unexpected: ${short(e)}` };
+        }
+        counts[result.outcome] += 1;
+        deps.log.append({
+          event: "wallet",
+          owner: row.magicWallet.toBase58(),
+          outcome: result.outcome,
+          destination: result.destination,
+          reason: result.reason,
+        });
+        onWallet(++done);
+      }
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, groups.length) }, worker)
+  );
+  return counts;
+};

@@ -71,13 +71,18 @@ class FakeChain implements Chain {
   }
 }
 
-const opts = { pollMs: 0, resendEvery: 2, sleep: async () => {} };
+const opts = {
+  pollMs: 0,
+  resendEvery: 2,
+  maxPollErrors: 3,
+  sleep: async () => {},
+};
 
 describe("sendAndConfirm", () => {
   it("sends a single tx through RPC and waits for confirmation", async () => {
     const chain = new FakeChain();
     const tx = signedTx(1);
-    const r = await sendAndConfirm(chain, [tx], opts);
+    const r = await sendAndConfirm(chain, [tx], "rpc", opts);
     expect(r).to.deep.equal({ kind: "landed", signatures: [sigOf(tx)] });
     expect(chain.bundles).to.deep.equal([]);
     expect(chain.sent[0]).to.equal(
@@ -88,7 +93,7 @@ describe("sendAndConfirm", () => {
   it("sends several txs as one Jito bundle in order", async () => {
     const chain = new FakeChain();
     const txs = [signedTx(1), signedTx(2), signedTx(3)];
-    const r = await sendAndConfirm(chain, txs, opts);
+    const r = await sendAndConfirm(chain, txs, "bundle", opts);
     expect(r.kind).to.equal("landed");
     expect(chain.sent).to.deep.equal([]);
     expect(chain.bundles[0]).to.deep.equal(
@@ -99,7 +104,7 @@ describe("sendAndConfirm", () => {
   it("resends while the blockhash is valid and nothing landed", async () => {
     const chain = new FakeChain();
     chain.landAfter = 5;
-    await sendAndConfirm(chain, [signedTx(1), signedTx(2)], opts);
+    await sendAndConfirm(chain, [signedTx(1), signedTx(2)], "bundle", opts);
     expect(chain.bundles.length).to.be.greaterThan(1);
   });
 
@@ -107,7 +112,7 @@ describe("sendAndConfirm", () => {
     const chain = new FakeChain();
     chain.landAfter = Infinity;
     chain.validPolls = 3;
-    const r = await sendAndConfirm(chain, [signedTx(1)], opts);
+    const r = await sendAndConfirm(chain, [signedTx(1)], "rpc", opts);
     expect(r.kind).to.equal("expired");
   });
 
@@ -122,7 +127,7 @@ describe("sendAndConfirm", () => {
             confirmationStatus: "confirmed",
           }
         : { err: null, confirmationStatus: "confirmed" };
-    const r = await sendAndConfirm(chain, txs, opts);
+    const r = await sendAndConfirm(chain, txs, "bundle", opts);
     expect(r).to.deep.equal({
       kind: "failed",
       signatures: txs.map(sigOf),
@@ -138,7 +143,7 @@ describe("sendAndConfirm", () => {
       ++calls < 3
         ? { err: null, confirmationStatus: "processed" }
         : { err: null, confirmationStatus: "finalized" };
-    const r = await sendAndConfirm(chain, [signedTx(1)], opts);
+    const r = await sendAndConfirm(chain, [signedTx(1)], "rpc", opts);
     expect(r.kind).to.equal("landed");
     expect(calls).to.equal(3);
   });
@@ -146,7 +151,12 @@ describe("sendAndConfirm", () => {
   it("reports a send the block engine refused", async () => {
     const chain = new FakeChain();
     chain.bundleError = "bundle rejected: x".repeat(50);
-    const r = await sendAndConfirm(chain, [signedTx(1), signedTx(2)], opts);
+    const r = await sendAndConfirm(
+      chain,
+      [signedTx(1), signedTx(2)],
+      "bundle",
+      opts
+    );
     expect(r.kind).to.equal("send-error");
     if (r.kind === "send-error") expect(r.message.length).to.be.at.most(200);
   });
@@ -159,11 +169,64 @@ describe("sendAndConfirm", () => {
         instructions: [],
       }).compileToV0Message()
     );
-    const r = await sendAndConfirm(new FakeChain(), [signedTx(1), other], opts);
+    const r = await sendAndConfirm(
+      new FakeChain(),
+      [signedTx(1), other],
+      "bundle",
+      opts
+    );
     expect(r).to.deep.equal({
       kind: "send-error",
       message: "transactions use different blockhashes",
     });
+  });
+});
+
+describe("sendAndConfirm routing and errors", () => {
+  it("refuses several txs routed through RPC", async () => {
+    const chain = new FakeChain();
+    const r = await sendAndConfirm(
+      chain,
+      [signedTx(1), signedTx(2)],
+      "rpc",
+      opts
+    );
+    expect(r).to.deep.equal({
+      kind: "send-error",
+      message: "several transactions without a Jito tip",
+    });
+    expect(chain.sent).to.deep.equal([]);
+  });
+
+  it("refuses an empty response", async () => {
+    const r = await sendAndConfirm(new FakeChain(), [], "bundle", opts);
+    expect(r).to.deep.equal({ kind: "send-error", message: "no transactions" });
+  });
+
+  it("keeps the signatures when status reads keep failing", async () => {
+    const chain = new FakeChain();
+    const tx = signedTx(1);
+    chain.signatureStatuses = async () => {
+      throw new Error("fetch failed https://rpc.example/?api-key=SECRET");
+    };
+    const r = await sendAndConfirm(chain, [tx], "rpc", opts);
+    expect(r).to.deep.equal({
+      kind: "unknown",
+      signatures: [sigOf(tx)],
+      error: "fetch failed https://rpc.example/?api-key=REDACTED",
+    });
+  });
+
+  it("rides out one failed status read", async () => {
+    const chain = new FakeChain();
+    let calls = 0;
+    const real = chain.signatureStatuses.bind(chain);
+    chain.signatureStatuses = async (sigs) => {
+      if (++calls === 1) throw new Error("blip");
+      return real(sigs);
+    };
+    const r = await sendAndConfirm(chain, [signedTx(1)], "rpc", opts);
+    expect(r.kind).to.equal("landed");
   });
 });
 

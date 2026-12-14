@@ -3,10 +3,11 @@ import bs58 from "bs58";
 import { Connection, PublicKey, VersionedTransaction } from "@solana/web3.js";
 
 /**
- * Lands one migrate response. The endpoint adds a Jito tip only when it
- * returns more than one tx, so one tx goes through RPC and several go to Jito
- * as one atomic bundle. The response has no lastValidBlockHeight: we poll
- * until the txs confirm or their blockhash expires.
+ * Lands one migrate response. The caller routes it: a response with a Jito
+ * tip goes to Jito as one atomic bundle, a single tx without one goes through
+ * RPC. The response has no lastValidBlockHeight: we poll until the txs
+ * confirm or their blockhash expires. Once sent, a call always returns an
+ * outcome that carries the signatures.
  */
 
 export const DEFAULT_JITO_URL = "https://mainnet.block-engine.jito.wtf";
@@ -30,10 +31,16 @@ export type SendOutcome =
   | { kind: "failed"; signatures: string[]; index: number; error: string }
   /** The blockhash expired before the txs landed. Safe to run again. */
   | { kind: "expired"; signatures: string[] }
+  /** Sent, but the status reads kept failing. The next run reads the chain. */
+  | { kind: "unknown"; signatures: string[]; error: string }
   | { kind: "send-error"; message: string };
+
+export type Route = "rpc" | "bundle";
 
 export type SendOptions = {
   pollMs: number;
+  /** Status reads that may fail in a row before the outcome is unknown. */
+  maxPollErrors: number;
   /** Send again every this many polls while nothing has landed. */
   resendEvery: number;
   sleep: (ms: number) => Promise<void>;
@@ -41,14 +48,19 @@ export type SendOptions = {
 
 export const DEFAULT_SEND_OPTIONS: SendOptions = {
   pollMs: 2_000,
+  maxPollErrors: 5,
   resendEvery: 5,
   sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
 };
 
 const MESSAGE_MAX = 200;
 
-const short = (e: unknown) =>
-  (e instanceof Error ? e.message : String(e)).slice(0, MESSAGE_MAX);
+/** RPC URLs carry the API key in the query string. */
+export const redact = (s: string) =>
+  s.replace(/api-key=[^"&\s]*/g, "api-key=REDACTED");
+
+export const short = (e: unknown) =>
+  redact(e instanceof Error ? e.message : String(e)).slice(0, MESSAGE_MAX);
 
 const confirmed = (s: SigStatus) =>
   s?.confirmationStatus === "confirmed" ||
@@ -74,8 +86,16 @@ const check = (statuses: SigStatus[]): Check => {
 export const sendAndConfirm = async (
   chain: Chain,
   txs: VersionedTransaction[],
-  opts: SendOptions = DEFAULT_SEND_OPTIONS
+  route: Route,
+  opts: SendOptions
 ): Promise<SendOutcome> => {
+  if (txs.length === 0)
+    return { kind: "send-error", message: "no transactions" };
+  if (route === "rpc" && txs.length !== 1)
+    return {
+      kind: "send-error",
+      message: "several transactions without a Jito tip",
+    };
   const blockhash = txs[0].message.recentBlockhash;
   if (txs.some((t) => t.message.recentBlockhash !== blockhash))
     return {
@@ -85,7 +105,7 @@ export const sendAndConfirm = async (
   const raw = txs.map((t) => Buffer.from(t.serialize()).toString("base64"));
   const signatures = txs.map((t) => bs58.encode(t.signatures[0]));
   const send = () =>
-    raw.length === 1 ? chain.sendTransaction(raw[0]) : chain.sendBundle(raw);
+    route === "rpc" ? chain.sendTransaction(raw[0]) : chain.sendBundle(raw);
 
   try {
     await send();
@@ -93,17 +113,29 @@ export const sendAndConfirm = async (
     return { kind: "send-error", message: short(e) };
   }
 
+  let errors = 0;
   for (let poll = 1; ; poll++) {
     await opts.sleep(opts.pollMs);
-    const c = check(await chain.signatureStatuses(signatures));
-    if (c.kind === "landed") return { kind: "landed", signatures };
-    if (c.kind === "failed") return { ...c, signatures };
-    if (!(await chain.blockhashValid(blockhash))) {
-      // The txs can no longer land. One last look for any that did.
-      const last = check(await chain.signatureStatuses(signatures));
-      if (last.kind === "landed") return { kind: "landed", signatures };
-      if (last.kind === "failed") return { ...last, signatures };
-      return { kind: "expired", signatures };
+    let c: Check;
+    let valid: boolean;
+    try {
+      c = check(await chain.signatureStatuses(signatures));
+      if (c.kind === "landed") return { kind: "landed", signatures };
+      if (c.kind === "failed") return { ...c, signatures };
+      valid = await chain.blockhashValid(blockhash);
+      if (!valid) {
+        // The txs can no longer land. One last look for any that did.
+        const last = check(await chain.signatureStatuses(signatures));
+        if (last.kind === "landed") return { kind: "landed", signatures };
+        if (last.kind === "failed") return { ...last, signatures };
+        return { kind: "expired", signatures };
+      }
+      errors = 0;
+    } catch (e) {
+      errors += 1;
+      if (errors >= opts.maxPollErrors)
+        return { kind: "unknown", signatures, error: short(e) };
+      continue;
     }
     if (!c.anyLanded && poll % opts.resendEvery === 0) {
       // Same signatures: a resend cannot land twice.
