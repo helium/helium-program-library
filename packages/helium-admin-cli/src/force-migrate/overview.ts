@@ -37,6 +37,22 @@ import { Connection, PublicKey } from "@solana/web3.js";
 import axios from "axios";
 
 const DAS_PAGE_LIMIT = 1000;
+
+/**
+ * Helium Mobile Subscriber NFTs carry the hotspot creator, but they are not
+ * hotspots: the migrate endpoint does not list or move them.
+ */
+export const HELIUM_MOBILE_SUBSCRIBER_COLLECTION =
+  "5S4n56zJZdqBQ5aNP6wJmqHBsHzWTnj1mvhL9N55zBgV";
+
+/** A DAS asset is a hotspot: the hotspot creator verified it, and it is no subscriber NFT. */
+export const isHotspotAsset = (
+  creators: { address: string; verified: boolean }[],
+  collection: string | null,
+  hotspotCreator: PublicKey
+): boolean =>
+  collection !== HELIUM_MOBILE_SUBSCRIBER_COLLECTION &&
+  creators.some((c) => c.verified && c.address === hotspotCreator.toBase58());
 /** The HNT lazy distributor. A hotspot's recipient here points at its split. */
 export const HNT_LAZY_DISTRIBUTOR = new PublicKey(
   "6gcZXjHgKUBMedc2V1aZLFPwh8M1rPVRw7kpo2KqNrFq"
@@ -316,8 +332,10 @@ const fetchAssets = async (
         name: item.content?.metadata?.name ?? null,
         collection: collection?.group_value ?? null,
         collectionName: collection?.collection_metadata?.name || null,
-        hotspot: (item.creators ?? []).some(
-          (c: any) => c.verified && c.address === hotspotCreator.toBase58()
+        hotspot: isHotspotAsset(
+          item.creators ?? [],
+          collection?.group_value ?? null,
+          hotspotCreator
         ),
       });
     }

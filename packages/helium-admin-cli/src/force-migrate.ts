@@ -13,7 +13,7 @@ import {
   getAssociatedTokenAddressSync,
   TOKEN_PROGRAM_ID,
 } from "@solana/spl-token";
-import { Connection, PublicKey } from "@solana/web3.js";
+import { Connection, Keypair, PublicKey } from "@solana/web3.js";
 import axios from "axios";
 import fs from "fs";
 import os from "os";
@@ -25,10 +25,22 @@ import {
   SOL_MINT,
 } from "./force-migrate/classify";
 import {
+  axiosHttp,
+  CalibrationRow,
+  calibrateWallet,
+  DEFAULT_API_URL,
+  MAX_CALIBRATE,
+  RateLimited,
+  renderCalibration,
+  Sampler,
+} from "./force-migrate/calibrate";
+import {
   ASSUMPTIONS,
   ATA_SPACE,
+  FeeInputs,
   FeeRun,
   linearRent,
+  mintsToMove,
   PriorityPrices,
   Rent,
 } from "./force-migrate/fees";
@@ -207,6 +219,16 @@ export async function run(args: any = process.argv) {
       describe: "Magic wallets read in parallel",
       default: 20,
     },
+    calibrate: {
+      type: "number",
+      describe: `After the dry run, build up to N sampled wallets (at most ${MAX_CALIBRATE}) on the migrate endpoint and report model drift. Nothing is submitted`,
+      default: 0,
+    },
+    apiUrl: {
+      type: "string",
+      describe: "blockchain-api base URL for --calibrate",
+      default: DEFAULT_API_URL,
+    },
     commit: {
       type: "boolean",
       describe: "Migrate. Not implemented: the command only does a dry run",
@@ -217,6 +239,17 @@ export async function run(args: any = process.argv) {
 
   if (argv.commit) {
     console.error("--commit is not implemented. Run without it for a dry run.");
+    process.exit(1);
+  }
+
+  if (
+    !Number.isInteger(argv.calibrate) ||
+    argv.calibrate < 0 ||
+    argv.calibrate > MAX_CALIBRATE
+  ) {
+    console.error(
+      `--calibrate takes a whole number from 0 to ${MAX_CALIBRATE}.`
+    );
     process.exit(1);
   }
 
@@ -272,10 +305,12 @@ export async function run(args: any = process.argv) {
     livePriority(argv.url),
     tuktukProgram.account.taskQueueV0.fetch(TASK_QUEUE_ID),
   ]);
-  const fees = new FeeRun({
+  const feeInputs: FeeInputs = {
     rent,
     crankRewardLamports: taskQueue.minCrankReward.toNumber(),
-  });
+  };
+  const fees = new FeeRun(feeInputs);
+  const sampler = new Sampler(argv.calibrate);
   const privyAppId = process.env.PRIVY_APP_ID;
   const privyAppSecret = process.env.PRIVY_APP_SECRET;
   if (!privyAppId || !privyAppSecret) {
@@ -353,6 +388,13 @@ export async function run(args: any = process.argv) {
           report.overview,
           row.classification
         );
+        if (row.classification.status !== "already-migrated") {
+          sampler.offer(
+            row.magicWallet,
+            report.overview,
+            mintsToMove(row.classification)
+          );
+        }
       }
       if (
         "classification" in row &&
@@ -387,7 +429,76 @@ export async function run(args: any = process.argv) {
     })
   );
 
+  if (argv.calibrate > 0) {
+    await calibrate(
+      sampler,
+      argv.calibrate,
+      argv.apiUrl.replace(/\/+$/, ""),
+      feeInputs,
+      priority.base,
+      outDir
+    );
+  }
+
   console.log(
     `Read ${done} Magic wallets (${summary.errors} failed, ${summary.byStatus["edge-case"]} edge cases), rejected ${rejected.length} input rows. Report: ${outDir}`
+  );
+}
+
+/**
+ * Builds the sampled wallets on the migrate endpoint, one at a time, and
+ * writes calibration.md and calibration.jsonl. The endpoint signs what it
+ * builds with the production fee payer: only derived numbers are kept.
+ */
+async function calibrate(
+  sampler: Sampler,
+  requested: number,
+  apiUrl: string,
+  inputs: FeeInputs,
+  basePrice: number,
+  outDir: string
+): Promise<void> {
+  const rows: CalibrationRow[] = [];
+  let rateLimited = false;
+  const picked = sampler.pick();
+  for (const candidate of picked) {
+    try {
+      rows.push(
+        await calibrateWallet(
+          axiosHttp,
+          apiUrl,
+          candidate,
+          inputs,
+          Keypair.generate().publicKey
+        )
+      );
+    } catch (e) {
+      if (e instanceof RateLimited) {
+        rateLimited = true;
+        console.error(
+          "The migrate endpoint rate-limited the calibration. Stopping."
+        );
+        break;
+      }
+      rows.push({
+        owner: candidate.owner,
+        shape: candidate.shape,
+        model: { calls: [], txs: 0, computeUnits: 0 },
+        error: {
+          status: 0,
+          code: "CLIENT",
+          message: String(e instanceof Error ? e.message : e).slice(0, 300),
+        },
+      });
+    }
+    console.error(`${rows.length}/${picked.length} wallets calibrated`);
+  }
+  fs.writeFileSync(
+    path.join(outDir, "calibration.jsonl"),
+    rows.map((r) => JSON.stringify(r) + "\n").join("")
+  );
+  fs.writeFileSync(
+    path.join(outDir, "calibration.md"),
+    renderCalibration({ rows, rateLimited, requested, apiUrl, basePrice })
   );
 }

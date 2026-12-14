@@ -196,7 +196,7 @@ An email takes the worst status of its Magic wallets.
 | Hotspot NFTs | ${this.hotspots} |
 | Voting positions | ${this.positions} |
 | Welcome packs | ${this.welcomePacks} |
-| Helium Mobile promo NFTs (no value) | ${this.heliumNfts} |
+| Helium Mobile promo and subscriber NFTs (dead, left in the Magic wallet) | ${this.heliumNfts} |
 | Spam compressed NFTs (ignored) | ${this.spamNfts} |
 
 ## Rewards and automations

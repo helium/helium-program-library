@@ -2,7 +2,12 @@ import { DC_MINT, HNT_MINT, IOT_MINT, MOBILE_MINT } from "@helium/spl-utils";
 import { NATIVE_MINT } from "@solana/spl-token";
 import { LAMPORTS_PER_SOL } from "@solana/web3.js";
 import { Prices } from "./prices";
-import { TokenHolding, TokenProgram, WalletOverview } from "./overview";
+import {
+  HELIUM_MOBILE_SUBSCRIBER_COLLECTION,
+  TokenHolding,
+  TokenProgram,
+  WalletOverview,
+} from "./overview";
 
 export const USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 export const SOL_MINT = NATIVE_MINT.toBase58();
@@ -18,15 +23,16 @@ export const HAPPY_PATH_MINTS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Helium Mobile promotional NFT collections. They are Helium holdings, so they
- * do not make a wallet an edge case. They have no market value, so they alone
- * do not stop a wallet from counting as already migrated. The migrate endpoint
- * moves an unfrozen legacy one as a plain SPL token when its mint is listed.
+ * Helium Mobile promotional and subscriber NFT collections. They are dead:
+ * the migration leaves them in the Magic wallet. They are Helium holdings, so
+ * they do not make a wallet an edge case, and they alone do not stop a wallet
+ * from counting as already migrated.
  */
 export const HELIUM_NFT_COLLECTIONS: ReadonlySet<string> = new Set([
   "98i8SnYksYseMvTsK5ji3gkBYUZtzgJN1pSuAzuF4ep8", // Mobile Madness
   "goosB1rE3VAPERQXC5AChjCsQrmYyga42M799xPMPT4", // Helium Mobile
   "3gE6oipJ6AqtNkRRqF4iPUQR7aqHPi6cDAC167pJrPi1", // Helium Mobile Pixel Collection
+  HELIUM_MOBILE_SUBSCRIBER_COLLECTION,
 ]);
 
 export type WalletStatus = "already-migrated" | "happy-path" | "edge-case";

@@ -9,6 +9,8 @@ import {
 } from "../src/force-migrate/classify";
 import {
   DasAssetHolding,
+  HELIUM_MOBILE_SUBSCRIBER_COLLECTION,
+  isHotspotAsset,
   Lamports,
   TokenHolding,
   WalletOverview,
@@ -342,5 +344,27 @@ describe("report", () => {
     expect(md).to.match(
       /## Emails[\s\S]*\| Happy path \| 0 \|\n\| Edge case \| 1 \|\n\| With a failed read \| 1 \|/
     );
+  });
+});
+
+describe("isHotspotAsset", () => {
+  const creator = Keypair.generate().publicKey;
+  const verified = [{ address: creator.toBase58(), verified: true }];
+
+  it("needs the hotspot creator, verified", () => {
+    expect(isHotspotAsset(verified, "x", creator)).to.equal(true);
+    expect(
+      isHotspotAsset(
+        [{ address: creator.toBase58(), verified: false }],
+        "x",
+        creator
+      )
+    ).to.equal(false);
+  });
+
+  it("leaves out Helium Mobile Subscriber NFTs", () => {
+    expect(
+      isHotspotAsset(verified, HELIUM_MOBILE_SUBSCRIBER_COLLECTION, creator)
+    ).to.equal(false);
   });
 });

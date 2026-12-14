@@ -1,10 +1,6 @@
-import {
-  HELIUM_NFT_COLLECTIONS,
-  HAPPY_PATH_MINTS,
-  Classification,
-} from "./classify";
+import { HAPPY_PATH_MINTS, Classification } from "./classify";
 import { HNT_MINT } from "@helium/spl-utils";
-import { preTaskUrl, WalletOverview } from "./overview";
+import { Lamports, preTaskUrl, TokenHolding, WalletOverview } from "./overview";
 import { PrivyResult } from "./privy";
 
 /**
@@ -23,10 +19,17 @@ export const ASSUMPTIONS = {
   tokenGroupsPerTx: 3,
   /** Position transfers per transaction. */
   positionsPerTx: 2,
-  /** A hotspot transfer carries a proof: one per transaction. */
-  hotspotsPerTx: 1,
-  /** A welcome-pack hotspot: the pack close and the transfer each carry a proof. */
-  txsPerWelcomePackHotspot: 2,
+  /**
+   * Plain hotspot transfers per transaction. The endpoint packs them by size
+   * into v0 transactions (1232 bytes), and each transfer carries its own
+   * proof. Calibration saw 3 on 2 wallets.
+   */
+  hotspotsPerTx: 3,
+  /**
+   * Welcome-pack hotspots per transaction. The pack close and the transfer
+   * are one group, so they share a transaction; two proofs fill it.
+   */
+  welcomePackHotspotsPerTx: 1,
   /** A split hotspot: close, create and transfer groups, one bundle. */
   txsPerSplitHotspot: 3,
   /** Lamports the endpoint sends to every new fanout (FANOUT_FUNDING_AMOUNT). */
@@ -183,6 +186,8 @@ export type CostTally = {
   cronRentLeft: number;
   /** claim_payer SOL of torn-down crons: no instruction withdraws it. */
   claimPayerStranded: number;
+  /** claim_payer SOL with no cron: a cron closed before, the SOL stayed. */
+  claimPayerOrphaned: number;
   /** Delegation claim bots. They follow the position; left running. */
   delegationBots: number;
   /** Bot rent that a later close sends to the Magic wallet. */
@@ -222,6 +227,7 @@ export const emptyTally = (): CostTally => ({
   cronEntityClaims: 0,
   cronRefunds: 0,
   claimPayerStranded: 0,
+  claimPayerOrphaned: 0,
   delegationBots: 0,
   delegationBotRentOnSource: 0,
 });
@@ -232,35 +238,36 @@ export const addTally = (into: CostTally, from: CostTally): void => {
   }
 };
 
-export type Scenario = {
-  /** Move unfrozen legacy Helium Mobile promo NFTs as SPL tokens. */
-  movePromoNfts: boolean;
-};
-
 /**
- * The mints a force migration lists for a wallet: happy-path tokens, any
- * classic SPL token worth something, and promo NFTs when the scenario says.
+ * The mints a force migration lists for a wallet: happy-path tokens and any
+ * classic SPL token worth something. Promo and subscriber NFTs stay.
  */
-export const mintsToMove = (
-  overview: WalletOverview,
-  classification: Classification,
-  { movePromoNfts }: Scenario
-): Set<string> => {
+export const mintsToMove = (classification: Classification): Set<string> => {
   const mints = new Set(HAPPY_PATH_MINTS);
   for (const s of classification.signals) {
     if (s.kind === "token" && s.program === "spl-token") mints.add(s.mint);
   }
-  if (movePromoNfts) {
-    for (const a of overview.assets) {
-      if (
-        !a.compressed &&
-        a.collection &&
-        HELIUM_NFT_COLLECTIONS.has(a.collection)
-      )
-        mints.add(a.id);
-    }
-  }
   return mints;
+};
+
+/**
+ * The token accounts a migrate call moves: classic SPL, the owner's ATA,
+ * unfrozen, nonzero, not a position, and a listed mint.
+ */
+export const movableTokens = (
+  overview: WalletOverview,
+  moveMints: Set<string>
+): TokenHolding[] => {
+  const positionMints = new Set(overview.positions.map((p) => p.mint));
+  return overview.tokens.filter(
+    (tk) =>
+      tk.program === "spl-token" &&
+      tk.associated &&
+      !tk.frozen &&
+      tk.amount !== "0" &&
+      !positionMints.has(tk.mint) &&
+      moveMints.has(tk.mint)
+  );
 };
 
 /**
@@ -308,24 +315,33 @@ export const walletCost = (
   overview: WalletOverview,
   moveMints: Set<string>,
   destinationAtas: Set<string>,
+  inputs: FeeInputs
+): CostTally =>
+  walletPlan(owner, overview, moveMints, destinationAtas, inputs).tally;
+
+/** The tally of one wallet, plus the shape of its migrate calls. */
+export type WalletPlan = {
+  tally: CostTally;
+  /** Transactions per migrate call, tip not counted. No teardown, no second pass. */
+  migrateCalls: number[];
+  /** Compute units of the second pass, part of tally.computeUnits. */
+  secondPassComputeUnits: number;
+};
+
+/** walletCost, with the call shape the calibration compares. */
+export const walletPlan = (
+  owner: string,
+  overview: WalletOverview,
+  moveMints: Set<string>,
+  destinationAtas: Set<string>,
   { rent, crankRewardLamports }: FeeInputs
-): CostTally => {
+): WalletPlan => {
   const t = emptyTally();
   t.wallets = 1;
   const ataRent = rent(ATA_SPACE);
-  const positionMints = new Set(overview.positions.map((p) => p.mint));
   const hnt = HNT_MINT.toBase58();
 
-  // Tokens: classic SPL, the owner's ATA, unfrozen, nonzero.
-  const tokens = overview.tokens.filter(
-    (tk) =>
-      tk.program === "spl-token" &&
-      tk.associated &&
-      !tk.frozen &&
-      tk.amount !== "0" &&
-      !positionMints.has(tk.mint) &&
-      moveMints.has(tk.mint)
-  );
+  const tokens = movableTokens(overview, moveMints);
   let tokenCu = 0;
   for (const tk of tokens) {
     t.tokenGroups++;
@@ -348,7 +364,9 @@ export const walletCost = (
     t.cronWalletClaims += cron.claims.wallet;
     t.cronEntityClaims += cron.claims.entity;
   }
-  if (cron && cron.claims.wallet === 0) {
+  if (!cron) {
+    t.claimPayerOrphaned += claimPayerLamports;
+  } else if (cron.claims.wallet === 0) {
     t.cronsLeft++;
     t.cronRentLeft += cron.refundLamports;
   } else {
@@ -404,7 +422,8 @@ export const walletCost = (
     overview.rewardDestinations.map((d) => [d.asset, d])
   );
   const splitRuns: number[] = [];
-  let plainTxs = 0;
+  let plainHotspots = 0;
+  let packHotspots = 0;
   for (const asset of hotspotAssets) {
     const pack = packs.get(asset);
     if (pack) {
@@ -426,11 +445,12 @@ export const walletCost = (
         COMPUTE_UNITS.bubblegumTransfer +
         (reset ? COMPUTE_UNITS.updateCompressionDestination : 0);
       if (pack) {
-        plainTxs += ASSUMPTIONS.txsPerWelcomePackHotspot;
-        t.computeUnits +=
-          txCompute(COMPUTE_UNITS.closeWelcomePack) + txCompute(transferCu);
+        packHotspots++;
+        t.computeUnits += txCompute(
+          COMPUTE_UNITS.closeWelcomePack + transferCu
+        );
       } else {
-        plainTxs += 1;
+        plainHotspots++;
         t.computeUnits += txCompute(transferCu);
       }
       continue;
@@ -493,13 +513,19 @@ export const walletCost = (
     }
   }
 
+  // Token, position and plain hotspot transactions fill a call one by one.
+  // Only a split's transactions must share a bundle.
   const runs = [
-    tokenTxs,
-    positionTxs,
-    ...Array<number>(plainTxs).fill(1),
+    ...Array<number>(
+      tokenTxs +
+        positionTxs +
+        Math.ceil(plainHotspots / ASSUMPTIONS.hotspotsPerTx) +
+        Math.ceil(packHotspots / ASSUMPTIONS.welcomePackHotspotsPerTx)
+    ).fill(1),
     ...splitRuns,
-  ].filter((r) => r > 0);
-  const calls = [...packCalls(teardownRuns), ...packCalls(runs)];
+  ];
+  const migrateCalls = packCalls(runs);
+  const calls = [...packCalls(teardownRuns), ...migrateCalls];
   t.txs = calls.reduce((a, b) => a + b, 0);
   t.calls = calls.length;
   t.tippedCalls = calls.filter((c) => c > 1).length;
@@ -507,18 +533,57 @@ export const walletCost = (
   const strandedHnt = overview.splits.some(
     (s) => s.owner === owner && s.tokenAmount !== "0"
   );
+  let secondPassComputeUnits = 0;
   if (t.strandedOnSource > 0 || strandedHnt) {
     t.secondPasses = 1;
     t.txs += 1;
     t.calls += 1;
-    t.computeUnits += txCompute(
+    secondPassComputeUnits = txCompute(
       COMPUTE_UNITS.systemTransfer +
         (strandedHnt
           ? COMPUTE_UNITS.tokenTransfer + COMPUTE_UNITS.tokenClose
           : 0)
     );
+    t.computeUnits += secondPassComputeUnits;
   }
-  return t;
+  return { tally: t, migrateCalls, secondPassComputeUnits };
+};
+
+/** What the model says one deployed migrate run builds for a wallet. */
+export type EndpointView = {
+  /** Transactions per call, tip not counted. */
+  calls: number[];
+  txs: number;
+  computeUnits: number;
+};
+
+/**
+ * The model cut down to what the deployed endpoint builds on its own: no
+ * destination reset, no cron teardown, no source top-up, no second pass, and
+ * a destination that has no ATAs yet.
+ */
+export const endpointView = (
+  owner: string,
+  overview: WalletOverview,
+  moveMints: Set<string>,
+  inputs: FeeInputs
+): EndpointView => {
+  const plan = walletPlan(
+    owner,
+    {
+      ...overview,
+      rewardDestinations: [],
+      automation: { cron: null, claimPayerLamports: 0 as Lamports },
+    },
+    moveMints,
+    new Set(),
+    inputs
+  );
+  return {
+    calls: plan.migrateCalls,
+    txs: plan.migrateCalls.reduce((a, b) => a + b, 0),
+    computeUnits: plan.tally.computeUnits - plan.secondPassComputeUnits,
+  };
 };
 
 /** Priority prices for one run, in micro-lamports per CU. */
@@ -572,27 +637,21 @@ export const feeTotals = (
 
 type CostStatus = "happy-path" | "edge-case";
 
-type ScenarioRun = {
-  scenario: Scenario;
+type Run = {
   byStatus: Record<CostStatus, CostTally>;
   /** Destination ATAs per email, for the first-wallet rule. */
   destinationAtas: Map<string, Set<string>>;
 };
-
-const SCENARIOS: { name: string; scenario: Scenario }[] = [
-  { name: "Promo NFTs stay", scenario: { movePromoNfts: false } },
-];
 
 /**
  * Fee totals over a run. Wallets of one email must arrive in the order the
  * migration will take them; the first one per mint gets the rent surplus.
  */
 export class FeeRun {
-  private readonly runs: ScenarioRun[] = SCENARIOS.map(({ scenario }) => ({
-    scenario,
+  private readonly run: Run = {
     byStatus: { "happy-path": emptyTally(), "edge-case": emptyTally() },
     destinationAtas: new Map(),
-  }));
+  };
   /** Old fanout and welcome-pack rent by the third party it goes to. */
   readonly thirdParties = new Map<string, number>();
   /** Emails by Privy result. */
@@ -616,7 +675,7 @@ export class FeeRun {
     this.privy[result.kind]++;
     if (result.kind === "existing" && result.solanaWallets > 1)
       this.privyMultiWallet++;
-    for (const run of this.runs) run.destinationAtas.set(email, new Set(atas));
+    this.run.destinationAtas.set(email, new Set(atas));
   }
 
   add(
@@ -626,20 +685,19 @@ export class FeeRun {
     classification: Classification
   ): void {
     if (classification.status === "already-migrated") return;
-    for (const run of this.runs) {
-      let atas = run.destinationAtas.get(email);
-      if (!atas) run.destinationAtas.set(email, (atas = new Set()));
-      addTally(
-        run.byStatus[classification.status],
-        walletCost(
-          owner,
-          overview,
-          mintsToMove(overview, classification, run.scenario),
-          atas,
-          this.inputs
-        )
-      );
-    }
+    const { run } = this;
+    let atas = run.destinationAtas.get(email);
+    if (!atas) run.destinationAtas.set(email, (atas = new Set()));
+    addTally(
+      run.byStatus[classification.status],
+      walletCost(
+        owner,
+        overview,
+        mintsToMove(classification),
+        atas,
+        this.inputs
+      )
+    );
     const credit = (to: string, lamports: number) => {
       if (to === owner || to === DEFAULT_KEY) return;
       this.thirdParties.set(to, (this.thirdParties.get(to) ?? 0) + lamports);
@@ -660,7 +718,7 @@ export class FeeRun {
     const usd = (l: number) => `$${((l / 1e9) * meta.solUsd).toFixed(2)}`;
     const both = (l: number) => `${sol(l)} (${usd(l)})`;
 
-    const scenarioSection = (name: string, run: ScenarioRun) => {
+    const totalsSection = (run: Run) => {
       const all = emptyTally();
       addTally(all, run.byStatus["happy-path"]);
       addTally(all, run.byStatus["edge-case"]);
@@ -670,7 +728,7 @@ export class FeeRun {
         const row = (k: string, b: number, s: number) =>
           `| ${k} | ${both(b)} | ${both(s)} |`;
         const same = (k: string, v: number) => row(k, v, v);
-        return `#### ${label}
+        return `### ${label}
 
 ${t.wallets} wallets, ${t.calls} calls, ${t.txs} transactions, ${t.tippedCalls} Jito tips, ${t.secondPasses} second passes.
 
@@ -715,12 +773,13 @@ ${row("Peak outlay (before refunds)", base.outlay, stress.outlay)}
 | Cron claims by hotspot (follow the hotspot) | ${t.cronEntityClaims} |
 | Teardown rent back to Magic wallets (user SOL, moved) | ${both(t.cronRefunds)} |
 | claim_payer SOL of torn-down crons (user SOL, no withdraw) | ${both(t.claimPayerStranded)} |
+| claim_payer SOL with no cron (user SOL, stranded before the move) | ${both(t.claimPayerOrphaned)} |
 | Rent of crons left running (a later close sends it to the Magic wallet) | ${both(t.cronRentLeft)} |
 | Delegation claim bots (follow the position, left running) | ${t.delegationBots} |
 | Bot rent a later close sends to a Magic wallet | ${both(t.delegationBotRentOnSource)} |
 `;
       };
-      return `## ${name}
+      return `## Totals
 
 ${block("All migrated wallets", all)}
 ${block("Happy path only", run.byStatus["happy-path"])}
@@ -764,7 +823,7 @@ source rent back. Later closes refund the destination wallet. Only happy-path
 and edge-case wallets count; edge cases count their Helium holdings and
 classic SPL tokens of value.
 
-${SCENARIOS.map((s, i) => scenarioSection(s.name, this.runs[i])).join("\n")}
+${totalsSection(this.run)}
 ## Old rent to third parties (top 10)
 
 ${

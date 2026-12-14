@@ -124,6 +124,25 @@ const cron = (over: Partial<EntityCronHolding> = {}): EntityCronHolding => ({
 });
 
 describe("walletCost", () => {
+  it("packs plain hotspots three to a transaction", () => {
+    const owner = key();
+    const one = walletCost(
+      owner,
+      wallet({ assets: [hotspot(key())] }),
+      moveAll,
+      new Set(),
+      inputs
+    );
+    const four = walletCost(
+      owner,
+      wallet({ assets: [key(), key(), key(), key()].map(hotspot) }),
+      moveAll,
+      new Set(),
+      inputs
+    );
+    expect(four.txs).to.equal(one.txs + 1);
+  });
+
   it("resets only a destination on the Magic wallet", () => {
     const owner = key();
     const [a, b, c] = [key(), key(), key()];
@@ -149,7 +168,8 @@ describe("walletCost", () => {
     );
     expect(t.destinationResetsSelf).to.equal(1);
     expect(t.destinationsKept).to.equal(1);
-    expect(t.txs).to.equal(plain.txs * 3);
+    // Three plain hotspots share one transaction.
+    expect(t.txs).to.equal(plain.txs);
     const resetTx = Math.ceil(
       (COMPUTE_UNITS.computeBudget +
         COMPUTE_UNITS.bubblegumTransfer +
@@ -204,6 +224,22 @@ describe("walletCost", () => {
     expect(t.cronRentLeft).to.equal(3_000_000);
     expect(t.claimPayerStranded).to.equal(0);
     expect(t.txs).to.equal(0);
+  });
+
+  it("keeps claim_payer SOL with no cron apart from torn-down crons", () => {
+    const owner = key();
+    const t = walletCost(
+      owner,
+      wallet({
+        automation: { cron: null, claimPayerLamports: 40_000 as Lamports },
+      }),
+      moveAll,
+      new Set(),
+      inputs
+    );
+    expect(t.cronsTornDown).to.equal(0);
+    expect(t.claimPayerStranded).to.equal(0);
+    expect(t.claimPayerOrphaned).to.equal(40_000);
   });
 
   it("leaves delegation bots running and notes rent bound for the source", () => {
@@ -422,24 +458,12 @@ describe("walletCost", () => {
 });
 
 describe("mintsToMove", () => {
-  it("adds legacy promo NFTs only when the scenario moves them", () => {
-    const promo: DasAssetHolding = {
-      ...hotspot(),
-      hotspot: false,
-      compressed: false,
-      collection: "goosB1rE3VAPERQXC5AChjCsQrmYyga42M799xPMPT4",
-    };
-    const overview = wallet({ assets: [promo] });
-    expect(
-      mintsToMove(overview, classification(), { movePromoNfts: false }).has(
-        promo.id
-      )
-    ).to.equal(false);
-    expect(
-      mintsToMove(overview, classification(), { movePromoNfts: true }).has(
-        promo.id
-      )
-    ).to.equal(true);
+  it("lists happy-path mints and valued classic SPL tokens only", () => {
+    const mints = mintsToMove(classification());
+    expect(mints.has(HNT_MINT.toBase58())).to.equal(true);
+    expect(mints.has("goosB1rE3VAPERQXC5AChjCsQrmYyga42M799xPMPT4")).to.equal(
+      false
+    );
   });
 });
 
