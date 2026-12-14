@@ -53,6 +53,7 @@ const wallet = (over: Partial<WalletOverview> = {}): WalletOverview => ({
   assets: [],
   positions: [],
   welcomePacks: [],
+  splits: [],
   ...over,
 });
 

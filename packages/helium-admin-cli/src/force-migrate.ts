@@ -1,15 +1,32 @@
 import * as anchor from "@anchor-lang/core";
 import { entityCreatorKey } from "@helium/helium-entity-manager-sdk";
 import { daoKey } from "@helium/helium-sub-daos-sdk";
+import { TASK_QUEUE_ID } from "@helium/hpl-crons-sdk";
+import { init as initLazyDistributor } from "@helium/lazy-distributor-sdk";
+import { init as initMiniFanout } from "@helium/mini-fanout-sdk";
+import { init as initTuktuk } from "@helium/tuktuk-sdk";
 import { chunks, HNT_MINT, sleep } from "@helium/spl-utils";
 import { init as initVsr } from "@helium/voter-stake-registry-sdk";
 import { init as initWelcomePack } from "@helium/welcome-pack-sdk";
-import { PublicKey } from "@solana/web3.js";
+import { Connection, PublicKey } from "@solana/web3.js";
+import axios from "axios";
 import fs from "fs";
 import os from "os";
 import path from "path";
 import yargs from "yargs/yargs";
-import { classifyWallet, mintsToPrice } from "./force-migrate/classify";
+import {
+  classifyWallet,
+  mintsToPrice,
+  SOL_MINT,
+} from "./force-migrate/classify";
+import {
+  ASSUMPTIONS,
+  ATA_SPACE,
+  FeeRun,
+  linearRent,
+  PriorityPrices,
+  Rent,
+} from "./force-migrate/fees";
 import { MagicWalletRow, parseMagicWalletCsv } from "./force-migrate/input";
 import { isInsideGitWorkTree } from "./force-migrate/out-dir";
 import {
@@ -63,6 +80,51 @@ const reportWallet = async (
       await sleep(READ_RETRY_DELAY_MS * attempt);
     }
   }
+};
+
+/** Rent by size from two live reads, checked against a third. */
+const liveRent = async (connection: Connection): Promise<Rent> => {
+  const [zero, ata, probe] = await Promise.all(
+    [0, ATA_SPACE, 1000].map((n) =>
+      connection.getMinimumBalanceForRentExemption(n)
+    )
+  );
+  const rent = linearRent(zero, ata);
+  if (rent(1000) !== probe) {
+    throw new Error(
+      `Rent is not linear: ${rent(1000)} != ${probe} lamports for 1000 bytes`
+    );
+  }
+  return rent;
+};
+
+/** Accounts a migrate transaction writes or calls, for the fee estimate. */
+const PRIORITY_ACCOUNTS = [
+  "BGUMAp9Gq7iTEuizy4pqaxsTyUCBK68MDfK752saRPUY",
+  "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+  TASK_QUEUE_ID.toBase58(),
+];
+
+/** One Helius estimate per run: recommended for base, High for stress. */
+const livePriority = async (url: string): Promise<PriorityPrices> => {
+  const estimate = async (options: object): Promise<number> => {
+    const { data } = await axios.post(url, {
+      jsonrpc: "2.0",
+      id: "force-migrate",
+      method: "getPriorityFeeEstimate",
+      params: [{ accountKeys: PRIORITY_ACCOUNTS, options }],
+    });
+    if (data.error) throw new Error(`Priority fee: ${data.error.message}`);
+    return Math.min(
+      Math.ceil(data.result.priorityFeeEstimate),
+      ASSUMPTIONS.maxPriorityMicroLamports
+    );
+  };
+  const [base, stress] = await Promise.all([
+    estimate({ recommended: true, evaluateEmptySlotAsZero: true }),
+    estimate({ priorityLevel: "High", evaluateEmptySlotAsZero: true }),
+  ]);
+  return { base, stress };
 };
 
 export async function run(args: any = process.argv) {
@@ -162,6 +224,8 @@ export async function run(args: any = process.argv) {
     dasUrl: argv.url,
     vsrProgram: await initVsr(provider),
     welcomePackProgram: await initWelcomePack(provider),
+    lazyDistributorProgram: await initLazyDistributor(provider),
+    miniFanoutProgram: await initMiniFanout(provider),
     hotspotCreator: entityCreatorKey(daoKey(HNT_MINT)[0])[0],
   };
 
@@ -169,6 +233,17 @@ export async function run(args: any = process.argv) {
     jupiterPriceFetcher(argv.jupiterUrl, process.env.JUPITER_API_KEY),
     argv.minLiquidity
   );
+  const tuktukProgram = await initTuktuk(provider);
+  const [rent, priority, taskQueue] = await Promise.all([
+    liveRent(provider.connection),
+    livePriority(argv.url),
+    tuktukProgram.account.taskQueueV0.fetch(TASK_QUEUE_ID),
+  ]);
+  const fees = new FeeRun({
+    rent,
+    crankRewardLamports: taskQueue.minCrankReward.toNumber(),
+  });
+  let solUsd = 0;
   const summary = new RunSummary();
   const out = fs.createWriteStream(path.join(outDir, "wallets.jsonl"));
   const edgeCases = fs.createWriteStream(path.join(outDir, "edge-cases.csv"));
@@ -179,6 +254,7 @@ export async function run(args: any = process.argv) {
     const known = await prices.load(
       reports.flatMap((r) => ("overview" in r ? mintsToPrice(r.overview) : []))
     );
+    solUsd = known.get(SOL_MINT)?.usd ?? solUsd;
     for (const report of reports) {
       const row: ReportRow =
         "overview" in report
@@ -190,6 +266,14 @@ export async function run(args: any = process.argv) {
             }
           : report;
       summary.add(row);
+      if ("overview" in report && "classification" in row) {
+        fees.add(
+          row.email,
+          row.magicWallet,
+          report.overview,
+          row.classification
+        );
+      }
       if (
         "classification" in row &&
         row.classification.status === "edge-case"
@@ -212,6 +296,14 @@ export async function run(args: any = process.argv) {
       input: path.resolve(argv.input),
       minUsd: argv.minUsd,
       minLiquidity: argv.minLiquidity,
+    })
+  );
+  fs.writeFileSync(
+    path.join(outDir, "fees.md"),
+    fees.render({
+      priority,
+      solUsd,
+      limited: argv.limit !== undefined,
     })
   );
 

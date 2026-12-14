@@ -1,3 +1,9 @@
+import { HNT_REWARDS_ORACLE_URL } from "@helium/hpl-crons-sdk";
+import {
+  init as initLazyDistributor,
+  recipientKey,
+} from "@helium/lazy-distributor-sdk";
+import { init as initMiniFanout } from "@helium/mini-fanout-sdk";
 import { chunks, withTransientRetry } from "@helium/spl-utils";
 import { init as initVsr, positionKey } from "@helium/voter-stake-registry-sdk";
 import {
@@ -9,12 +15,17 @@ import {
   getAssociatedTokenAddressSync,
   TOKEN_2022_PROGRAM_ID,
   TOKEN_PROGRAM_ID,
+  unpackAccount,
   unpackMint,
 } from "@solana/spl-token";
 import { Connection, PublicKey } from "@solana/web3.js";
 import axios from "axios";
 
 const DAS_PAGE_LIMIT = 1000;
+/** The HNT lazy distributor. A hotspot's recipient here points at its split. */
+export const HNT_LAZY_DISTRIBUTOR = new PublicKey(
+  "6gcZXjHgKUBMedc2V1aZLFPwh8M1rPVRw7kpo2KqNrFq"
+);
 const MULTIPLE_ACCOUNTS_LIMIT = 100;
 
 export type Lamports = number & { readonly __unit: "lamports" };
@@ -57,6 +68,26 @@ export type WelcomePackHolding = {
   address: string;
   asset: string;
   lamports: Lamports;
+  /** Gets the pack lamports on close. The default key means the owner. */
+  rentRefund: string;
+};
+
+/** A hotspot whose HNT rewards go to a mini fanout (a split). */
+export type SplitHolding = {
+  asset: string;
+  fanout: string;
+  /** Must be the Magic wallet, or the endpoint cannot close the fanout. */
+  owner: string;
+  /** Gets the fanout and its token account lamports on close. */
+  rentRefund: string;
+  lamports: Lamports;
+  tokenAccountLamports: Lamports;
+  /** HNT in the fanout. The close sends it to the owner's HNT account. */
+  tokenAmount: string;
+  numShares: number;
+  scheduleLen: number;
+  /** The pre task URL, when the fanout has a remote pre task. */
+  preTaskUrl: string | null;
 };
 
 export type WalletOverview = {
@@ -65,6 +96,7 @@ export type WalletOverview = {
   assets: DasAssetHolding[];
   positions: PositionHolding[];
   welcomePacks: WelcomePackHolding[];
+  splits: SplitHolding[];
 };
 
 export type OverviewContext = {
@@ -72,6 +104,8 @@ export type OverviewContext = {
   dasUrl: string;
   vsrProgram: Awaited<ReturnType<typeof initVsr>>;
   welcomePackProgram: Awaited<ReturnType<typeof initWelcomePack>>;
+  lazyDistributorProgram: Awaited<ReturnType<typeof initLazyDistributor>>;
+  miniFanoutProgram: Awaited<ReturnType<typeof initMiniFanout>>;
   /** Verified creator of every Helium hotspot NFT. */
   hotspotCreator: PublicKey;
 };
@@ -238,9 +272,67 @@ const fetchWelcomePacks = async (
             address: key.toBase58(),
             asset: pack.asset.toBase58(),
             lamports: info.lamports as Lamports,
+            rentRefund: pack.rentRefund.toBase58(),
           },
         ]
       : [];
+  });
+};
+
+/** The pre task URL the migrate endpoint writes into a new fanout. */
+export const preTaskUrl = (asset: string) =>
+  `${HNT_REWARDS_ORACLE_URL}/v1/tuktuk/asset/${asset}`;
+
+/**
+ * Splits behind the given hotspots: the HNT recipient's destination, when it
+ * is a live mini fanout. Same lookup as the migrate endpoint without a DB.
+ */
+const fetchSplits = async (
+  { connection, lazyDistributorProgram, miniFanoutProgram }: OverviewContext,
+  assets: string[]
+): Promise<SplitHolding[]> => {
+  if (assets.length === 0) return [];
+  const recipients =
+    await lazyDistributorProgram.account.recipientV0.fetchMultiple(
+      assets.map((a) => recipientKey(HNT_LAZY_DISTRIBUTOR, new PublicKey(a))[0])
+    );
+  const candidates = assets.flatMap((asset, i) => {
+    const destination = recipients[i]?.destination;
+    return destination && !destination.equals(PublicKey.default)
+      ? [{ asset, fanout: destination }]
+      : [];
+  });
+  if (candidates.length === 0) return [];
+  const fanoutKeys = candidates.map((c) => c.fanout);
+  const [fanouts, fanoutInfos] = await Promise.all([
+    miniFanoutProgram.account.miniFanoutV0.fetchMultiple(fanoutKeys),
+    getMultipleAccountsInfo(connection, fanoutKeys),
+  ]);
+  const live = candidates.flatMap((c, i) => {
+    const fanout = fanouts[i];
+    const info = fanoutInfos[i];
+    return fanout && info ? [{ ...c, fanout, key: c.fanout, info }] : [];
+  });
+  const tokenInfos = await getMultipleAccountsInfo(
+    connection,
+    live.map((l) => l.fanout.tokenAccount)
+  );
+  return live.map(({ asset, fanout, key, info }, i) => {
+    const tokenInfo = tokenInfos[i];
+    return {
+      asset,
+      fanout: key.toBase58(),
+      owner: fanout.owner.toBase58(),
+      rentRefund: fanout.rentRefund.toBase58(),
+      lamports: info.lamports as Lamports,
+      tokenAccountLamports: (tokenInfo?.lamports ?? 0) as Lamports,
+      tokenAmount: tokenInfo
+        ? unpackAccount(fanout.tokenAccount, tokenInfo).amount.toString()
+        : "0",
+      numShares: fanout.shares.length,
+      scheduleLen: Buffer.byteLength(fanout.schedule),
+      preTaskUrl: fanout.preTask?.remoteV0?.url ?? null,
+    };
   });
 };
 
@@ -255,12 +347,19 @@ export const fetchWalletOverview = async (
     fetchAssets(ctx, owner),
     fetchWelcomePacks(ctx, owner),
   ]);
-  const positions = await fetchPositions(ctx, tokens);
+  const [positions, splits] = await Promise.all([
+    fetchPositions(ctx, tokens),
+    fetchSplits(ctx, [
+      ...assets.filter((a) => a.hotspot).map((a) => a.id),
+      ...welcomePacks.map((w) => w.asset),
+    ]),
+  ]);
   return {
     lamports: lamports as Lamports,
     tokens,
     assets,
     positions,
     welcomePacks,
+    splits,
   };
 };
