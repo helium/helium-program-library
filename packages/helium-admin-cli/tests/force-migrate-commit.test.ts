@@ -16,7 +16,7 @@ import {
   ManualEntry,
   Pacer,
   pendingWork,
-  requirePrices,
+  unpricedMovable,
   runCommit,
   StopFlag,
 } from "../src/force-migrate/commit";
@@ -129,6 +129,7 @@ class World {
   events: RunEvent[] = [];
   manual: ManualEntry[] = [];
   dest = Keypair.generate().publicKey;
+  prices: Map<string, Price> = prices;
 
   add(state: WalletOverview, email = "a@x.io"): MagicWalletRow {
     const kp = Keypair.generate();
@@ -187,7 +188,8 @@ class World {
         const { state } = this.wallets.get(owner.toBase58())!;
         return {
           overview: state,
-          classification: classifyWallet(state, prices, { minUsd: 1 }),
+          classification: classifyWallet(state, this.prices, { minUsd: 1 }),
+          unpriced: unpricedMovable(state, this.prices),
         };
       },
       destination: async (email) => {
@@ -461,6 +463,40 @@ describe("runCommit", () => {
     expect(counts.migrated).to.equal(1);
   });
 
+  it("migrates an unpriced happy-path token instead of calling it done", async () => {
+    const world = new World();
+    world.prices = new Map([[SOL_MINT, prices.get(SOL_MINT)!]]);
+    const row = world.add({ ...empty(), tokens: [hnt(10)] });
+    world.replies(row.magicWallet, () =>
+      response([endpointTx(row.magicWallet)])
+    );
+    const { counts } = await run(world, [row]);
+    expect(counts.migrated).to.equal(1);
+    expect(world.bodies).to.have.length(1);
+  });
+
+  it("fails the wallet, not the run, when the new session errors", async () => {
+    const world = new World();
+    const row = world.add(funded());
+    world.replies(row.magicWallet, () =>
+      response([endpointTx(row.magicWallet)])
+    );
+    const base = world.deps();
+    let sessions = 0;
+    const { counts, stop } = await run(world, [row], {
+      express: {
+        session: async (email: string, expected: PublicKey) =>
+          ++sessions === 1
+            ? base.express.session(email, expected)
+            : { kind: "error", step: "wallet", status: 503 },
+        signTx: async () => ({ kind: "auth", step: "sign", status: 401 }),
+      },
+    });
+    expect(stop.reason).to.equal(null);
+    expect(counts.failed).to.equal(1);
+    expect(world.walletEvents()[0].reason).to.equal("express wallet 503");
+  });
+
   it("stops the run when the new session fails auth too", async () => {
     const world = new World();
     const row = world.add(funded());
@@ -478,7 +514,7 @@ describe("runCommit", () => {
         signTx: async () => ({ kind: "auth", step: "sign", status: 401 }),
       },
     });
-    expect(stop.reason).to.equal("express auth at sign");
+    expect(stop.reason).to.equal("express auth at oauth");
     expect(counts.skipped).to.equal(1);
     expect(world.sent).to.deep.equal([]);
   });
@@ -539,24 +575,24 @@ describe("pendingWork", () => {
   });
 });
 
-describe("requirePrices", () => {
+describe("unpricedMovable", () => {
   const solOnly = new Map([[SOL_MINT, prices.get(SOL_MINT)!]]);
 
-  it("passes when SOL and every held happy-path token are priced", () => {
-    expect(() => requirePrices(funded(), prices)).to.not.throw();
-    expect(() => requirePrices(empty(), new Map())).to.not.throw();
+  it("is empty when SOL and every held happy-path token are priced", () => {
+    expect(unpricedMovable(funded(), prices)).to.deep.equal([]);
+    expect(unpricedMovable(empty(), new Map())).to.deep.equal([]);
   });
 
   it("throws on SOL held without a SOL price", () => {
     const o = { ...empty(), lamports: 1 as Lamports };
-    expect(() => requirePrices(o, new Map())).to.throw("no SOL price");
+    expect(() => unpricedMovable(o, new Map())).to.throw("no SOL price");
   });
 
-  it("throws on an unpriced happy-path token, not on an empty one", () => {
+  it("lists an unpriced happy-path token, not an empty or frozen one", () => {
     const held = { ...empty(), tokens: [hnt(10)] };
-    const zero = { ...empty(), tokens: [hnt(0)] };
-    expect(() => requirePrices(held, solOnly)).to.throw(HNT);
-    expect(() => requirePrices(zero, solOnly)).to.not.throw();
+    const idle = { ...empty(), tokens: [hnt(0), hnt(5, { frozen: true })] };
+    expect(unpricedMovable(held, solOnly)).to.deep.equal([HNT]);
+    expect(unpricedMovable(idle, solOnly)).to.deep.equal([]);
   });
 });
 

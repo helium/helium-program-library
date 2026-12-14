@@ -39,6 +39,8 @@ import {
 export type Assessment = {
   overview: WalletOverview;
   classification: Classification;
+  /** Movable happy-path mints held without a price. See unpricedMovable. */
+  unpriced: string[];
 };
 
 export type Express = {
@@ -138,19 +140,25 @@ export const pendingWork = (
 };
 
 /**
- * Throws when a price the done-check needs is missing. Without it, SOL or a
- * happy-path token would count as worth nothing, and a wallet that still
- * holds value would read as migrated.
+ * The movable happy-path mints held without a price. Without a price they
+ * would count as worth nothing, and a wallet that still holds them would read
+ * as migrated, so the caller counts them as pending work. Throws when SOL is
+ * held and has no price: every wallet depends on it.
  */
-export const requirePrices = (overview: WalletOverview, prices: Prices) => {
+export const unpricedMovable = (
+  overview: WalletOverview,
+  prices: Prices
+): string[] => {
   if (overview.lamports > 0 && !prices.has(SOL_MINT))
     throw new Error("no SOL price");
-  const missing = movableTokens(overview, HAPPY_PATH_MINTS).filter(
-    (t) => t.amount !== "0" && !prices.has(t.mint)
-  );
-  if (missing.length > 0)
-    throw new Error(`no price for ${missing.map((t) => t.mint).join(", ")}`);
+  return movableTokens(overview, HAPPY_PATH_MINTS)
+    .filter((t) => !prices.has(t.mint))
+    .map((t) => t.mint);
 };
+
+/** pendingWork, plus any movable happy-path token without a price. */
+const pending = (a: Assessment, minUsd: number) =>
+  a.unpriced.length > 0 || pendingWork(a.overview, a.classification, minUsd);
 
 /** Edge-case signals the migrate endpoint leaves behind. */
 export const leftovers = (
@@ -227,7 +235,7 @@ export const migrateWallet = async (
   } catch (e) {
     return { outcome: "failed", reason: `read: ${short(e)}` };
   }
-  if (!pendingWork(first.overview, first.classification, deps.minUsd)) {
+  if (!pending(first, deps.minUsd)) {
     const rest = leftovers(first.overview, first.classification);
     return rest ? manual(rest) : { outcome: "already-migrated" };
   }
@@ -349,10 +357,14 @@ export const migrateWallet = async (
         if (signed?.kind === "auth") {
           // A session can expire between paced calls: open a new one once.
           const again = await deps.express.session(row.email, owner);
-          if (again.kind !== "ok") {
-            stop.stop("express auth at sign", deps.log);
+          if (again.kind === "auth") {
+            stop.stop(`express auth at ${again.step}`, deps.log);
             return skip("express auth");
           }
+          if (again.kind === "no-user" || again.kind === "wallet-mismatch")
+            return manual(`express ${again.kind}`, destStr);
+          if (again.kind === "error")
+            return fail(`express ${again.step} ${again.status}`);
           session = again;
           signed = await deps.express.signTx(session.session, tx);
         }
@@ -404,7 +416,7 @@ export const migrateWallet = async (
     } catch (e) {
       return fail(`final read: ${short(e)}`);
     }
-    if (!pendingWork(after.overview, after.classification, deps.minUsd)) {
+    if (!pending(after, deps.minUsd)) {
       const rest = leftovers(after.overview, after.classification);
       if (rest) deps.manual({ line: row.line, owner: ownerStr, reason: rest });
       return {

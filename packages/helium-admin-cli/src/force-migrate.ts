@@ -42,7 +42,7 @@ import {
 import {
   CommitDeps,
   Pacer,
-  requirePrices,
+  unpricedMovable,
   runCommit,
   StopFlag,
 } from "./force-migrate/commit";
@@ -637,10 +637,10 @@ async function commit(a: CommitArgs): Promise<void> {
     assess: async (owner) => {
       const overview = await fetchWalletOverview(a.ctx, owner);
       const known = await a.prices.load(mintsToPrice(overview));
-      requirePrices(overview, known);
       return {
         overview,
         classification: classifyWallet(overview, known, { minUsd: a.minUsd }),
+        unpriced: unpricedMovable(overview, known),
       };
     },
     destination: privyDestination(a.credentials.privy, axiosHeaderHttp),
