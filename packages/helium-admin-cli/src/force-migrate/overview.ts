@@ -42,6 +42,7 @@ export type DasAssetHolding = {
   frozen: boolean;
   name: string | null;
   collection: string | null;
+  collectionName: string | null;
   hotspot: boolean;
 };
 
@@ -182,6 +183,7 @@ const fetchAssets = async (
           ownerAddress: owner.toBase58(),
           page,
           limit: DAS_PAGE_LIMIT,
+          options: { showCollectionMetadata: true },
         },
       })
     );
@@ -189,15 +191,17 @@ const fetchAssets = async (
     const items: any[] = data.result?.items ?? [];
     for (const item of items) {
       if (item.burnt) continue;
+      const collection = item.grouping?.find(
+        (g: any) => g.group_key === "collection"
+      );
       holdings.push({
         id: item.id,
         interface: item.interface,
         compressed: Boolean(item.compression?.compressed),
         frozen: Boolean(item.ownership?.frozen),
         name: item.content?.metadata?.name ?? null,
-        collection:
-          item.grouping?.find((g: any) => g.group_key === "collection")
-            ?.group_value ?? null,
+        collection: collection?.group_value ?? null,
+        collectionName: collection?.collection_metadata?.name || null,
         hotspot: (item.creators ?? []).some(
           (c: any) => c.verified && c.address === hotspotCreator.toBase58()
         ),

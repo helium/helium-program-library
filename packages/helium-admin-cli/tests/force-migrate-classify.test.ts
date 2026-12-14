@@ -1,0 +1,265 @@
+import { HNT_MINT, DC_MINT } from "@helium/spl-utils";
+import { Keypair, LAMPORTS_PER_SOL } from "@solana/web3.js";
+import { expect } from "chai";
+import {
+  classifyWallet,
+  SOL_MINT,
+  USDC_MINT,
+  WalletStatus,
+} from "../src/force-migrate/classify";
+import {
+  DasAssetHolding,
+  Lamports,
+  TokenHolding,
+  WalletOverview,
+} from "../src/force-migrate/overview";
+import { Price, PriceCache } from "../src/force-migrate/prices";
+import { csvField, RunSummary } from "../src/force-migrate/report";
+
+const key = () => Keypair.generate().publicKey.toBase58();
+const OTHER_MINT = key();
+
+const token = (
+  mint: string,
+  ui: number,
+  over: Partial<TokenHolding> = {}
+): TokenHolding => ({
+  address: key(),
+  mint,
+  program: "spl-token",
+  amount: String(ui * 1e6),
+  decimals: 6,
+  frozen: false,
+  lamports: 2039280 as Lamports,
+  associated: true,
+  ...over,
+});
+
+const asset = (over: Partial<DasAssetHolding> = {}): DasAssetHolding => ({
+  id: key(),
+  interface: "V1_NFT",
+  compressed: true,
+  frozen: false,
+  name: null,
+  collection: null,
+  collectionName: null,
+  hotspot: false,
+  ...over,
+});
+
+const wallet = (over: Partial<WalletOverview> = {}): WalletOverview => ({
+  lamports: 0 as Lamports,
+  tokens: [],
+  assets: [],
+  positions: [],
+  welcomePacks: [],
+  ...over,
+});
+
+const prices = new Map<string, Price>([
+  [SOL_MINT, { usd: 100, liquidity: 1e9 }],
+  [HNT_MINT.toBase58(), { usd: 2, liquidity: 1e6 }],
+  [USDC_MINT, { usd: 1, liquidity: 1e9 }],
+  [OTHER_MINT, { usd: 5, liquidity: 1e6 }],
+]);
+const opts = { minUsd: 1 };
+
+describe("classifyWallet", () => {
+  it("calls an empty wallet already migrated", () => {
+    const c = classifyWallet(
+      wallet({ tokens: [token(HNT_MINT.toBase58(), 0)] }),
+      prices,
+      opts
+    );
+    expect(c.status).to.equal("already-migrated");
+  });
+
+  it("calls dust and frozen DC already migrated", () => {
+    const c = classifyWallet(
+      wallet({
+        lamports: (0.005 * LAMPORTS_PER_SOL) as Lamports,
+        tokens: [
+          token(HNT_MINT.toBase58(), 0.1),
+          token(DC_MINT.toBase58(), 500, { frozen: true }),
+        ],
+      }),
+      prices,
+      opts
+    );
+    expect(c.status).to.equal("already-migrated");
+    expect(c.usd.sol).to.be.closeTo(0.5, 1e-9);
+  });
+
+  it("calls Helium tokens, hotspots and spam cNFTs the happy path", () => {
+    const c = classifyWallet(
+      wallet({
+        lamports: LAMPORTS_PER_SOL as Lamports,
+        tokens: [token(HNT_MINT.toBase58(), 10), token(USDC_MINT, 3)],
+        assets: [asset({ hotspot: true }), asset(), asset()],
+      }),
+      prices,
+      opts
+    );
+    expect(c.status).to.equal("happy-path");
+    expect(c.usd).to.deep.equal({
+      sol: 100,
+      happyPath: 23,
+      other: 0,
+      total: 123,
+    });
+    expect(c.hotspots).to.equal(1);
+    expect(c.spamNfts).to.equal(2);
+    expect(c.signals).to.deep.equal([]);
+  });
+
+  it("calls a wallet with only a hotspot the happy path", () => {
+    const c = classifyWallet(
+      wallet({ assets: [asset({ hotspot: true })] }),
+      prices,
+      opts
+    );
+    expect(c.status).to.equal("happy-path");
+  });
+
+  it("flags a valuable token off the happy path, Token-2022 included", () => {
+    const c = classifyWallet(
+      wallet({
+        tokens: [
+          token(OTHER_MINT, 1, { program: "token-2022" }),
+          token(key(), 1000),
+        ],
+      }),
+      prices,
+      opts
+    );
+    expect(c.status).to.equal("edge-case");
+    expect(c.signals).to.have.length(1);
+    expect(c.signals[0]).to.include({
+      kind: "token",
+      program: "token-2022",
+      usd: 5,
+    });
+    expect(c.unpricedMints).to.have.length(1);
+  });
+
+  it("ignores a token off the happy path below the threshold", () => {
+    const c = classifyWallet(
+      wallet({ tokens: [token(OTHER_MINT, 0.1)] }),
+      prices,
+      opts
+    );
+    expect(c.status).to.equal("already-migrated");
+    expect(c.usd.other).to.be.closeTo(0.5, 1e-9);
+  });
+
+  it("flags an uncompressed NFT that is not a hotspot or position", () => {
+    const nft = asset({ compressed: false, interface: "ProgrammableNFT" });
+    const position = asset({ compressed: false });
+    const c = classifyWallet(
+      wallet({
+        assets: [nft, position],
+        tokens: [token(nft.id, 0, { amount: "1", decimals: 0 })],
+        positions: [
+          {
+            position: key(),
+            mint: position.id,
+            registrar: key(),
+            amountDepositedNative: "1",
+          },
+        ],
+      }),
+      prices,
+      opts
+    );
+    expect(c.status).to.equal("edge-case");
+    expect(c.signals).to.deep.equal([
+      {
+        kind: "nft",
+        id: nft.id,
+        interface: "ProgrammableNFT",
+        name: null,
+        collection: null,
+        collectionName: null,
+      },
+    ]);
+    expect(c.positions).to.equal(1);
+    expect(c.unpricedMints).to.deep.equal([]);
+  });
+
+  it("counts a Helium Mobile NFT as the happy path, not a signal", () => {
+    const c = classifyWallet(
+      wallet({
+        assets: [
+          asset({
+            compressed: false,
+            collection: "goosB1rE3VAPERQXC5AChjCsQrmYyga42M799xPMPT4",
+          }),
+        ],
+      }),
+      prices,
+      opts
+    );
+    expect(c.status).to.equal("happy-path");
+    expect(c.heliumNfts).to.equal(1);
+    expect(c.signals).to.deep.equal([]);
+  });
+});
+
+describe("PriceCache", () => {
+  it("asks for each mint once and drops thin prices", async () => {
+    const asked: string[][] = [];
+    const cache = new PriceCache(async (mints) => {
+      asked.push(mints);
+      return new Map([
+        ["a", { usd: 1, liquidity: 5000 }],
+        ["b", { usd: 9, liquidity: 10 }],
+      ]);
+    }, 1000);
+
+    await cache.load(["a", "b", "a"]);
+    const known = await cache.load(["a", "b", "c"]);
+
+    expect(asked).to.deep.equal([["a", "b"], ["c"]]);
+    expect([...known.keys()]).to.deep.equal(["a"]);
+  });
+});
+
+describe("report", () => {
+  it("quotes CSV fields and defuses formulas", () => {
+    expect(csvField("a,b")).to.equal('"a,b"');
+    expect(csvField('say "hi"')).to.equal('"say ""hi"""');
+    expect(csvField("=HYPERLINK(1)")).to.equal("'=HYPERLINK(1)");
+    expect(csvField(3)).to.equal("3");
+  });
+
+  it("gives an email the worst status of its wallets", () => {
+    const summary = new RunSummary();
+    const c = (status: WalletStatus) => ({
+      ...classifyWallet(wallet(), prices, opts),
+      status,
+    });
+    summary.add({
+      line: 2,
+      email: "a@x",
+      magicWallet: key(),
+      classification: c("happy-path"),
+    });
+    summary.add({
+      line: 3,
+      email: "a@x",
+      magicWallet: key(),
+      classification: c("edge-case"),
+    });
+    summary.add({ line: 4, email: "b@x", magicWallet: key(), error: "boom" });
+
+    const md = summary.render({
+      input: "in.csv",
+      minUsd: 1,
+      minLiquidity: 1000,
+    });
+    expect(md).to.match(/\| Edge case \| 1 \|\n\| Read failed \| 1 \|/);
+    expect(md).to.match(
+      /## Emails[\s\S]*\| Happy path \| 0 \|\n\| Edge case \| 1 \|\n\| With a failed read \| 1 \|/
+    );
+  });
+});

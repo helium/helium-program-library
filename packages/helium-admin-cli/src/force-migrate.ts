@@ -1,7 +1,7 @@
 import * as anchor from "@anchor-lang/core";
 import { entityCreatorKey } from "@helium/helium-entity-manager-sdk";
 import { daoKey } from "@helium/helium-sub-daos-sdk";
-import { chunks, HNT_MINT } from "@helium/spl-utils";
+import { chunks, HNT_MINT, sleep } from "@helium/spl-utils";
 import { init as initVsr } from "@helium/voter-stake-registry-sdk";
 import { init as initWelcomePack } from "@helium/welcome-pack-sdk";
 import { PublicKey } from "@solana/web3.js";
@@ -9,6 +9,7 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 import yargs from "yargs/yargs";
+import { classifyWallet, mintsToPrice } from "./force-migrate/classify";
 import { MagicWalletRow, parseMagicWalletCsv } from "./force-migrate/input";
 import { isInsideGitWorkTree } from "./force-migrate/out-dir";
 import {
@@ -16,6 +17,14 @@ import {
   OverviewContext,
   WalletOverview,
 } from "./force-migrate/overview";
+import { jupiterPriceFetcher, PriceCache } from "./force-migrate/prices";
+import {
+  csvLine,
+  EDGE_CASES_HEADER,
+  edgeCaseCsvLine,
+  ReportRow,
+  RunSummary,
+} from "./force-migrate/report";
 import { loadKeypair } from "./utils";
 
 /**
@@ -35,15 +44,24 @@ type WalletReport = {
   columns: Record<string, string>;
 } & ({ overview: WalletOverview } | { error: string });
 
+const READ_ATTEMPTS = 3;
+const READ_RETRY_DELAY_MS = 2000;
+
+/** Reads one Magic wallet. A failed read, usually a rate limit, runs again. */
 const reportWallet = async (
   ctx: OverviewContext,
   { line, email, magicWallet, columns }: MagicWalletRow
 ): Promise<WalletReport> => {
   const base = { line, email, magicWallet: magicWallet.toBase58(), columns };
-  try {
-    return { ...base, overview: await fetchWalletOverview(ctx, magicWallet) };
-  } catch (e) {
-    return { ...base, error: e instanceof Error ? e.message : String(e) };
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return { ...base, overview: await fetchWalletOverview(ctx, magicWallet) };
+    } catch (e) {
+      if (attempt >= READ_ATTEMPTS) {
+        return { ...base, error: e instanceof Error ? e.message : String(e) };
+      }
+      await sleep(READ_RETRY_DELAY_MS * attempt);
+    }
   }
 };
 
@@ -70,6 +88,21 @@ export async function run(args: any = process.argv) {
       type: "string",
       describe: "Report directory. Must be outside any git repository",
       demandOption: true,
+    },
+    minUsd: {
+      type: "number",
+      describe: "A holding below this USD value has no value",
+      default: 1,
+    },
+    minLiquidity: {
+      type: "number",
+      describe: "Ignore a Jupiter price whose liquidity is below this USD",
+      default: 1000,
+    },
+    jupiterUrl: {
+      type: "string",
+      describe: "Jupiter API base URL. Set JUPITER_API_KEY to send a key",
+      default: process.env.JUPITER_API_URL || "https://lite-api.jup.ag",
     },
     concurrency: {
       type: "number",
@@ -111,9 +144,8 @@ export async function run(args: any = process.argv) {
   );
   fs.writeFileSync(
     path.join(outDir, "rejected.csv"),
-    ["line,reason", ...rejected.map((r) => `${r.line},"${r.reason}"`)].join(
-      "\n"
-    ) + "\n"
+    csvLine(["line", "reason"]) +
+      rejected.map((r) => csvLine([r.line, r.reason])).join("")
   );
 
   process.env.ANCHOR_WALLET = argv.wallet;
@@ -128,23 +160,57 @@ export async function run(args: any = process.argv) {
     hotspotCreator: entityCreatorKey(daoKey(HNT_MINT)[0])[0],
   };
 
+  const prices = new PriceCache(
+    jupiterPriceFetcher(argv.jupiterUrl, process.env.JUPITER_API_KEY),
+    argv.minLiquidity
+  );
+  const summary = new RunSummary();
   const out = fs.createWriteStream(path.join(outDir, "wallets.jsonl"));
+  const edgeCases = fs.createWriteStream(path.join(outDir, "edge-cases.csv"));
+  edgeCases.write(EDGE_CASES_HEADER);
   let done = 0;
-  let failed = 0;
   for (const batch of chunks(rows, argv.concurrency)) {
     const reports = await Promise.all(batch.map((r) => reportWallet(ctx, r)));
+    const known = await prices.load(
+      reports.flatMap((r) => ("overview" in r ? mintsToPrice(r.overview) : []))
+    );
     for (const report of reports) {
-      if ("error" in report) failed++;
-      out.write(JSON.stringify(report) + "\n");
+      const row: ReportRow =
+        "overview" in report
+          ? {
+              ...report,
+              classification: classifyWallet(report.overview, known, {
+                minUsd: argv.minUsd,
+              }),
+            }
+          : report;
+      summary.add(row);
+      if (
+        "classification" in row &&
+        row.classification.status === "edge-case"
+      ) {
+        edgeCases.write(edgeCaseCsvLine(row));
+      }
+      out.write(JSON.stringify(row) + "\n");
     }
     done += reports.length;
     console.error(
-      `${done}/${rows.length} Magic wallets read, ${failed} failed`
+      `${done}/${rows.length} Magic wallets read, ${summary.errors} failed`
     );
   }
-  await new Promise((resolve) => out.end(resolve));
+  await Promise.all(
+    [out, edgeCases].map((s) => new Promise((resolve) => s.end(resolve)))
+  );
+  fs.writeFileSync(
+    path.join(outDir, "summary.md"),
+    summary.render({
+      input: path.resolve(argv.input),
+      minUsd: argv.minUsd,
+      minLiquidity: argv.minLiquidity,
+    })
+  );
 
   console.log(
-    `Read ${done} Magic wallets (${failed} failed), rejected ${rejected.length} input rows. Report: ${outDir}`
+    `Read ${done} Magic wallets (${summary.errors} failed, ${summary.byStatus["edge-case"]} edge cases), rejected ${rejected.length} input rows. Report: ${outDir}`
   );
 }

@@ -1,0 +1,182 @@
+import { DC_MINT, HNT_MINT, IOT_MINT, MOBILE_MINT } from "@helium/spl-utils";
+import { NATIVE_MINT } from "@solana/spl-token";
+import { LAMPORTS_PER_SOL } from "@solana/web3.js";
+import { Prices } from "./prices";
+import { TokenHolding, TokenProgram, WalletOverview } from "./overview";
+
+export const USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+export const SOL_MINT = NATIVE_MINT.toBase58();
+
+/** Fungible mints on the Helium happy path. Wrapped SOL counts as SOL. */
+export const HAPPY_PATH_MINTS: ReadonlySet<string> = new Set([
+  SOL_MINT,
+  HNT_MINT.toBase58(),
+  IOT_MINT.toBase58(),
+  MOBILE_MINT.toBase58(),
+  DC_MINT.toBase58(),
+  USDC_MINT,
+]);
+
+/**
+ * Helium Mobile promotional NFT collections. They are Helium holdings, so they
+ * do not make a wallet an edge case, but the migrate endpoint does not move
+ * them.
+ */
+export const HELIUM_NFT_COLLECTIONS: ReadonlySet<string> = new Set([
+  "98i8SnYksYseMvTsK5ji3gkBYUZtzgJN1pSuAzuF4ep8", // Mobile Madness
+  "goosB1rE3VAPERQXC5AChjCsQrmYyga42M799xPMPT4", // Helium Mobile
+  "3gE6oipJ6AqtNkRRqF4iPUQR7aqHPi6cDAC167pJrPi1", // Helium Mobile Pixel Collection
+]);
+
+export type WalletStatus = "already-migrated" | "happy-path" | "edge-case";
+
+export type EdgeCaseSignal =
+  | { kind: "token"; mint: string; program: TokenProgram; usd: number }
+  | {
+      kind: "nft";
+      id: string;
+      interface: string;
+      name: string | null;
+      collection: string | null;
+      collectionName: string | null;
+    };
+
+export type UsdBreakdown = {
+  sol: number;
+  /** Movable happy-path tokens. Frozen DC is not movable and has no price. */
+  happyPath: number;
+  /** Priced tokens off the happy path, at any value. */
+  other: number;
+  total: number;
+};
+
+export type Classification = {
+  status: WalletStatus;
+  usd: UsdBreakdown;
+  hotspots: number;
+  positions: number;
+  welcomePacks: number;
+  /** NFTs from HELIUM_NFT_COLLECTIONS. */
+  heliumNfts: number;
+  /** Compressed NFTs that are not hotspots. Counted, never a signal. */
+  spamNfts: number;
+  signals: EdgeCaseSignal[];
+  /** Mints off the happy path that the wallet holds but that have no price. */
+  unpricedMints: string[];
+};
+
+export type ClassifyOptions = {
+  /** A holding below this USD value has no value. */
+  minUsd: number;
+};
+
+const tokenUsd = (t: TokenHolding, prices: Prices): number | undefined => {
+  const price = prices.get(t.mint);
+  return price && (Number(t.amount) / 10 ** t.decimals) * price.usd;
+};
+
+/** The mints a classification needs priced. */
+export const mintsToPrice = (overview: WalletOverview): string[] => [
+  SOL_MINT,
+  ...overview.tokens.filter((t) => t.amount !== "0").map((t) => t.mint),
+];
+
+/**
+ * Sorts one Magic wallet into already migrated, happy path or edge case.
+ *
+ * Edge-case signals: a token off the happy path worth `minUsd` or more, and
+ * an uncompressed NFT that is neither a hotspot nor a voting position.
+ * Compressed non-hotspot NFTs are airdrop spam in practice, so they are only
+ * counted.
+ */
+export const classifyWallet = (
+  overview: WalletOverview,
+  prices: Prices,
+  { minUsd }: ClassifyOptions
+): Classification => {
+  const positionMints = new Set(overview.positions.map((p) => p.mint));
+  const nftMints = new Set(overview.assets.map((a) => a.id));
+  const solPrice = prices.get(SOL_MINT)?.usd ?? 0;
+
+  const usd: UsdBreakdown = {
+    sol: (overview.lamports / LAMPORTS_PER_SOL) * solPrice,
+    happyPath: 0,
+    other: 0,
+    total: 0,
+  };
+  const signals: EdgeCaseSignal[] = [];
+  const unpricedMints = new Set<string>();
+  let movableTokenOfValue = false;
+
+  for (const token of overview.tokens) {
+    if (token.amount === "0") continue;
+    if (positionMints.has(token.mint) || nftMints.has(token.mint)) continue;
+    const value = tokenUsd(token, prices);
+    const happy = HAPPY_PATH_MINTS.has(token.mint);
+    if (value === undefined) {
+      if (!happy) unpricedMints.add(token.mint);
+      continue;
+    }
+    if (happy) {
+      if (!token.frozen) usd.happyPath += value;
+    } else {
+      usd.other += value;
+      if (value >= minUsd) {
+        signals.push({
+          kind: "token",
+          mint: token.mint,
+          program: token.program,
+          usd: value,
+        });
+      }
+    }
+    if (!token.frozen && value >= minUsd) movableTokenOfValue = true;
+  }
+  usd.total = usd.sol + usd.happyPath + usd.other;
+
+  let hotspots = 0;
+  let heliumNfts = 0;
+  let spamNfts = 0;
+  for (const asset of overview.assets) {
+    if (asset.hotspot) hotspots++;
+    else if (positionMints.has(asset.id)) continue;
+    else if (asset.collection && HELIUM_NFT_COLLECTIONS.has(asset.collection))
+      heliumNfts++;
+    else if (asset.compressed) spamNfts++;
+    else {
+      signals.push({
+        kind: "nft",
+        id: asset.id,
+        interface: asset.interface,
+        name: asset.name,
+        collection: asset.collection,
+        collectionName: asset.collectionName,
+      });
+    }
+  }
+
+  const hasValue =
+    usd.sol >= minUsd ||
+    movableTokenOfValue ||
+    hotspots > 0 ||
+    overview.positions.length > 0 ||
+    heliumNfts > 0 ||
+    overview.welcomePacks.length > 0;
+
+  return {
+    status:
+      signals.length > 0
+        ? "edge-case"
+        : hasValue
+          ? "happy-path"
+          : "already-migrated",
+    usd,
+    hotspots,
+    positions: overview.positions.length,
+    welcomePacks: overview.welcomePacks.length,
+    heliumNfts,
+    spamNfts,
+    signals,
+    unpricedMints: [...unpricedMints],
+  };
+};
