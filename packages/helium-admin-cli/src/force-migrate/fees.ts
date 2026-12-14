@@ -256,7 +256,7 @@ export const mintsToMove = (classification: Classification): Set<string> => {
  */
 export const movableTokens = (
   overview: WalletOverview,
-  moveMints: Set<string>
+  moveMints: ReadonlySet<string>
 ): TokenHolding[] => {
   const positionMints = new Set(overview.positions.map((p) => p.mint));
   return overview.tokens.filter(

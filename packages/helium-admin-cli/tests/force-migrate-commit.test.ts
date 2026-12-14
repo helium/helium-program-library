@@ -16,6 +16,7 @@ import {
   ManualEntry,
   Pacer,
   pendingWork,
+  requirePrices,
   runCommit,
   StopFlag,
 } from "../src/force-migrate/commit";
@@ -428,6 +429,58 @@ describe("runCommit", () => {
     const { counts } = await run(world, [row]);
     expect(counts.manual).to.equal(1);
     expect(world.manual[0].reason).to.equal("express wallet-mismatch");
+    expect(world.destinationCalls).to.deep.equal([]);
+  });
+
+  it("opens a new Express session once when a sign hits an expired one", async () => {
+    const world = new World();
+    const row = world.add(funded());
+    world.replies(row.magicWallet, () =>
+      response([endpointTx(row.magicWallet)])
+    );
+    const base = world.deps();
+    let sessions = 0;
+    let expired = true;
+    const { counts, stop } = await run(world, [row], {
+      express: {
+        session: async (email: string, expected: PublicKey) => {
+          sessions += 1;
+          return base.express.session(email, expected);
+        },
+        signTx: async (session: any, tx: VersionedTransaction) => {
+          if (expired) {
+            expired = false;
+            return { kind: "auth", step: "sign", status: 401 };
+          }
+          return base.express.signTx(session, tx);
+        },
+      },
+    });
+    expect(stop.reason).to.equal(null);
+    expect(sessions).to.equal(2);
+    expect(counts.migrated).to.equal(1);
+  });
+
+  it("stops the run when the new session fails auth too", async () => {
+    const world = new World();
+    const row = world.add(funded());
+    world.replies(row.magicWallet, () =>
+      response([endpointTx(row.magicWallet)])
+    );
+    const base = world.deps();
+    let sessions = 0;
+    const { counts, stop } = await run(world, [row], {
+      express: {
+        session: async (email: string, expected: PublicKey) =>
+          ++sessions === 1
+            ? base.express.session(email, expected)
+            : { kind: "auth", step: "oauth", status: 401 },
+        signTx: async () => ({ kind: "auth", step: "sign", status: 401 }),
+      },
+    });
+    expect(stop.reason).to.equal("express auth at sign");
+    expect(counts.skipped).to.equal(1);
+    expect(world.sent).to.deep.equal([]);
   });
 
   it("fails a wallet whose send expired, keeping the signatures", async () => {
@@ -483,6 +536,27 @@ describe("pendingWork", () => {
     const tok = { ...empty(), tokens: [hnt(10)] };
     expect(pendingWork(sol, c(sol), 1)).to.equal(true);
     expect(pendingWork(tok, c(tok), 1)).to.equal(true);
+  });
+});
+
+describe("requirePrices", () => {
+  const solOnly = new Map([[SOL_MINT, prices.get(SOL_MINT)!]]);
+
+  it("passes when SOL and every held happy-path token are priced", () => {
+    expect(() => requirePrices(funded(), prices)).to.not.throw();
+    expect(() => requirePrices(empty(), new Map())).to.not.throw();
+  });
+
+  it("throws on SOL held without a SOL price", () => {
+    const o = { ...empty(), lamports: 1 as Lamports };
+    expect(() => requirePrices(o, new Map())).to.throw("no SOL price");
+  });
+
+  it("throws on an unpriced happy-path token, not on an empty one", () => {
+    const held = { ...empty(), tokens: [hnt(10)] };
+    const zero = { ...empty(), tokens: [hnt(0)] };
+    expect(() => requirePrices(held, solOnly)).to.throw(HNT);
+    expect(() => requirePrices(zero, solOnly)).to.not.throw();
   });
 });
 

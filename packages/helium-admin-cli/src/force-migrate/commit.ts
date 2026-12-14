@@ -9,12 +9,13 @@ import {
   RateLimited,
   shapeOf,
 } from "./calibrate";
-import { Classification } from "./classify";
+import { Classification, HAPPY_PATH_MINTS, SOL_MINT } from "./classify";
 import { Destination } from "./destination";
 import { ExpressSession, SessionResult, SignFailure, vetTx } from "./express";
 import { mintsToMove, movableTokens } from "./fees";
 import { MagicWalletRow } from "./input";
 import { WalletOverview } from "./overview";
+import { Prices } from "./prices";
 import { RunEvent, WalletOutcome } from "./runlog";
 import {
   Chain,
@@ -136,6 +137,21 @@ export const pendingWork = (
   );
 };
 
+/**
+ * Throws when a price the done-check needs is missing. Without it, SOL or a
+ * happy-path token would count as worth nothing, and a wallet that still
+ * holds value would read as migrated.
+ */
+export const requirePrices = (overview: WalletOverview, prices: Prices) => {
+  if (overview.lamports > 0 && !prices.has(SOL_MINT))
+    throw new Error("no SOL price");
+  const missing = movableTokens(overview, HAPPY_PATH_MINTS).filter(
+    (t) => t.amount !== "0" && !prices.has(t.mint)
+  );
+  if (missing.length > 0)
+    throw new Error(`no price for ${missing.map((t) => t.mint).join(", ")}`);
+};
+
 /** Edge-case signals the migrate endpoint leaves behind. */
 export const leftovers = (
   overview: WalletOverview,
@@ -216,6 +232,21 @@ export const migrateWallet = async (
     return rest ? manual(rest) : { outcome: "already-migrated" };
   }
 
+  // Express first: a row that ends on the manual list creates no Privy user.
+  let session = await deps.express.session(row.email, owner);
+  if (session.kind === "auth") {
+    stop.stop(`express auth at ${session.step}`, deps.log);
+    return { outcome: "skipped", reason: "express auth" };
+  }
+  if (session.kind === "no-user" || session.kind === "wallet-mismatch")
+    return manual(`express ${session.kind}`);
+  if (session.kind === "error")
+    return {
+      outcome: "failed",
+      reason: `express ${session.step} ${session.status}`,
+    };
+
+  if (stop.reason) return { outcome: "skipped", reason: "stopped" };
   const dest = await destinationOf(row.email);
   if (dest.kind === "auth" || dest.kind === "rate-limited") {
     stop.stop(`privy ${dest.kind}`, deps.log);
@@ -227,20 +258,6 @@ export const migrateWallet = async (
   const destination = new PublicKey(dest.wallet);
   if (destination.equals(owner)) return manual("destination is the source");
   const destStr = destination.toBase58();
-
-  const session = await deps.express.session(row.email, owner);
-  if (session.kind === "auth") {
-    stop.stop(`express auth at ${session.step}`, deps.log);
-    return { outcome: "skipped", reason: "express auth", destination: destStr };
-  }
-  if (session.kind === "no-user" || session.kind === "wallet-mismatch")
-    return manual(`express ${session.kind}`, destStr);
-  if (session.kind === "error")
-    return {
-      outcome: "failed",
-      reason: `express ${session.step} ${session.status}`,
-      destination: destStr,
-    };
 
   const fail = (reason: string): Result => ({
     outcome: "failed",
@@ -328,7 +345,17 @@ export const migrateWallet = async (
         return skip("fee payer below floor");
       }
       for (const tx of decoded.txs) {
-        const signed = await deps.express.signTx(session.session, tx);
+        let signed = await deps.express.signTx(session.session, tx);
+        if (signed?.kind === "auth") {
+          // A session can expire between paced calls: open a new one once.
+          const again = await deps.express.session(row.email, owner);
+          if (again.kind !== "ok") {
+            stop.stop("express auth at sign", deps.log);
+            return skip("express auth");
+          }
+          session = again;
+          signed = await deps.express.signTx(session.session, tx);
+        }
         if (signed?.kind === "auth") {
           stop.stop("express auth at sign", deps.log);
           return skip("express auth");

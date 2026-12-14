@@ -39,7 +39,13 @@ import {
   renderCalibration,
   Sampler,
 } from "./force-migrate/calibrate";
-import { CommitDeps, Pacer, runCommit, StopFlag } from "./force-migrate/commit";
+import {
+  CommitDeps,
+  Pacer,
+  requirePrices,
+  runCommit,
+  StopFlag,
+} from "./force-migrate/commit";
 import { privyDestination } from "./force-migrate/destination";
 import { axiosHeaderHttp, ExpressClient } from "./force-migrate/express";
 import { RunLog } from "./force-migrate/runlog";
@@ -631,6 +637,7 @@ async function commit(a: CommitArgs): Promise<void> {
     assess: async (owner) => {
       const overview = await fetchWalletOverview(a.ctx, owner);
       const known = await a.prices.load(mintsToPrice(overview));
+      requirePrices(overview, known);
       return {
         overview,
         classification: classifyWallet(overview, known, { minUsd: a.minUsd }),
