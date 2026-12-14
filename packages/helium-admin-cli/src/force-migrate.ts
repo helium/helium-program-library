@@ -16,7 +16,6 @@ import {
 import { Connection, Keypair, PublicKey } from "@solana/web3.js";
 import axios from "axios";
 import fs from "fs";
-import os from "os";
 import path from "path";
 import yargs from "yargs/yargs";
 import {
@@ -45,6 +44,7 @@ import {
   Rent,
 } from "./force-migrate/fees";
 import { MagicWalletRow, parseMagicWalletCsv } from "./force-migrate/input";
+import { parseCommitCredentials } from "./force-migrate/credentials";
 import { isInsideGitWorkTree } from "./force-migrate/out-dir";
 import {
   fetchWalletOverview,
@@ -65,17 +65,6 @@ import {
   ReportRow,
   RunSummary,
 } from "./force-migrate/report";
-import { loadKeypair } from "./utils";
-
-/**
- * The key that pays for the force migration. Only it may run this command.
- * The package is public, so this stops mistakes, not people: the credentials
- * the migration needs are the real gate.
- *
- * Placeholder until the dedicated fee-payer key exists. The default key
- * matches no keypair, so the command refuses to run.
- */
-const FORCE_MIGRATION_FEE_PAYER = PublicKey.default;
 
 type WalletReport = {
   line: number;
@@ -173,11 +162,6 @@ const livePriority = async (url: string): Promise<PriorityPrices> => {
 
 export async function run(args: any = process.argv) {
   const yarg = yargs(args).options({
-    wallet: {
-      alias: "k",
-      describe: "Force-migration fee-payer keypair",
-      default: `${os.homedir()}/.config/solana/id.json`,
-    },
     url: {
       alias: "u",
       type: "string",
@@ -238,6 +222,15 @@ export async function run(args: any = process.argv) {
   const argv = await yarg.argv;
 
   if (argv.commit) {
+    // The credentials are the gate: the package is public, so a key check
+    // would stop no one.
+    const parsedCredentials = parseCommitCredentials(process.env);
+    if (parsedCredentials.kind === "missing") {
+      console.error(
+        `--commit needs credentials:\n${parsedCredentials.problems.join("\n")}`
+      );
+      process.exit(1);
+    }
     console.error("--commit is not implemented. Run without it for a dry run.");
     process.exit(1);
   }
@@ -249,14 +242,6 @@ export async function run(args: any = process.argv) {
   ) {
     console.error(
       `--calibrate takes a whole number from 0 to ${MAX_CALIBRATE}.`
-    );
-    process.exit(1);
-  }
-
-  const signer = loadKeypair(argv.wallet).publicKey;
-  if (!signer.equals(FORCE_MIGRATION_FEE_PAYER)) {
-    console.error(
-      `Wallet ${signer.toBase58()} is not the force-migration fee payer (${FORCE_MIGRATION_FEE_PAYER.toBase58()}). Aborting.`
     );
     process.exit(1);
   }
@@ -280,10 +265,12 @@ export async function run(args: any = process.argv) {
       rejected.map((r) => csvLine([r.line, r.reason])).join("")
   );
 
-  process.env.ANCHOR_WALLET = argv.wallet;
-  process.env.ANCHOR_PROVIDER_URL = argv.url;
-  anchor.setProvider(anchor.AnchorProvider.local(argv.url));
-  const provider = anchor.getProvider() as anchor.AnchorProvider;
+  // Reads only: the provider's wallet never signs.
+  const provider = new anchor.AnchorProvider(
+    new Connection(argv.url, "confirmed"),
+    new anchor.Wallet(Keypair.generate()),
+    { commitment: "confirmed" }
+  );
   const ctx: OverviewContext = {
     connection: provider.connection,
     dasUrl: argv.url,
