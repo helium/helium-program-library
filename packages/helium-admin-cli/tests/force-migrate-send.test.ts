@@ -1,0 +1,179 @@
+import { expect } from "chai";
+import {
+  Keypair,
+  SystemProgram,
+  TransactionMessage,
+  VersionedTransaction,
+} from "@solana/web3.js";
+import bs58 from "bs58";
+import {
+  Chain,
+  SigStatus,
+  feePayerFunded,
+  sendAndConfirm,
+} from "../src/force-migrate/send";
+
+const payer = Keypair.generate();
+const blockhash = bs58.encode(Buffer.alloc(32, 3));
+
+const signedTx = (lamports: number) => {
+  const tx = new VersionedTransaction(
+    new TransactionMessage({
+      payerKey: payer.publicKey,
+      recentBlockhash: blockhash,
+      instructions: [
+        SystemProgram.transfer({
+          fromPubkey: payer.publicKey,
+          toPubkey: payer.publicKey,
+          lamports,
+        }),
+      ],
+    }).compileToV0Message()
+  );
+  tx.sign([payer]);
+  return tx;
+};
+
+const sigOf = (tx: VersionedTransaction) => bs58.encode(tx.signatures[0]);
+
+/** A chain that lands txs after `landAfter` polls, unless told otherwise. */
+class FakeChain implements Chain {
+  bundles: string[][] = [];
+  sent: string[] = [];
+  polls = 0;
+  validPolls = Infinity;
+  landAfter = 1;
+  status: (sig: string) => SigStatus = () => ({
+    err: null,
+    confirmationStatus: "confirmed",
+  });
+  bundleError: string | null = null;
+  balance = 10e9;
+
+  async sendBundle(txs: string[]) {
+    if (this.bundleError) throw new Error(this.bundleError);
+    this.bundles.push(txs);
+  }
+  async sendTransaction(tx: string) {
+    this.sent.push(tx);
+  }
+  async signatureStatuses(sigs: string[]) {
+    this.polls += 1;
+    return sigs.map((s) =>
+      this.polls > this.landAfter ? this.status(s) : null
+    );
+  }
+  async blockhashValid() {
+    return this.polls < this.validPolls;
+  }
+  async lamports() {
+    return this.balance;
+  }
+}
+
+const opts = { pollMs: 0, resendEvery: 2, sleep: async () => {} };
+
+describe("sendAndConfirm", () => {
+  it("sends a single tx through RPC and waits for confirmation", async () => {
+    const chain = new FakeChain();
+    const tx = signedTx(1);
+    const r = await sendAndConfirm(chain, [tx], opts);
+    expect(r).to.deep.equal({ kind: "landed", signatures: [sigOf(tx)] });
+    expect(chain.bundles).to.deep.equal([]);
+    expect(chain.sent[0]).to.equal(
+      Buffer.from(tx.serialize()).toString("base64")
+    );
+  });
+
+  it("sends several txs as one Jito bundle in order", async () => {
+    const chain = new FakeChain();
+    const txs = [signedTx(1), signedTx(2), signedTx(3)];
+    const r = await sendAndConfirm(chain, txs, opts);
+    expect(r.kind).to.equal("landed");
+    expect(chain.sent).to.deep.equal([]);
+    expect(chain.bundles[0]).to.deep.equal(
+      txs.map((t) => Buffer.from(t.serialize()).toString("base64"))
+    );
+  });
+
+  it("resends while the blockhash is valid and nothing landed", async () => {
+    const chain = new FakeChain();
+    chain.landAfter = 5;
+    await sendAndConfirm(chain, [signedTx(1), signedTx(2)], opts);
+    expect(chain.bundles.length).to.be.greaterThan(1);
+  });
+
+  it("reports an expired blockhash after one last status check", async () => {
+    const chain = new FakeChain();
+    chain.landAfter = Infinity;
+    chain.validPolls = 3;
+    const r = await sendAndConfirm(chain, [signedTx(1)], opts);
+    expect(r.kind).to.equal("expired");
+  });
+
+  it("reports the first tx that failed on chain", async () => {
+    const chain = new FakeChain();
+    const txs = [signedTx(1), signedTx(2)];
+    const bad = sigOf(txs[1]);
+    chain.status = (s) =>
+      s === bad
+        ? {
+            err: { InstructionError: [0, "Custom"] },
+            confirmationStatus: "confirmed",
+          }
+        : { err: null, confirmationStatus: "confirmed" };
+    const r = await sendAndConfirm(chain, txs, opts);
+    expect(r).to.deep.equal({
+      kind: "failed",
+      signatures: txs.map(sigOf),
+      index: 1,
+      error: JSON.stringify({ InstructionError: [0, "Custom"] }),
+    });
+  });
+
+  it("waits while a tx is only processed", async () => {
+    const chain = new FakeChain();
+    let calls = 0;
+    chain.status = () =>
+      ++calls < 3
+        ? { err: null, confirmationStatus: "processed" }
+        : { err: null, confirmationStatus: "finalized" };
+    const r = await sendAndConfirm(chain, [signedTx(1)], opts);
+    expect(r.kind).to.equal("landed");
+    expect(calls).to.equal(3);
+  });
+
+  it("reports a send the block engine refused", async () => {
+    const chain = new FakeChain();
+    chain.bundleError = "bundle rejected: x".repeat(50);
+    const r = await sendAndConfirm(chain, [signedTx(1), signedTx(2)], opts);
+    expect(r.kind).to.equal("send-error");
+    if (r.kind === "send-error") expect(r.message.length).to.be.at.most(200);
+  });
+
+  it("refuses txs with different blockhashes", async () => {
+    const other = new VersionedTransaction(
+      new TransactionMessage({
+        payerKey: payer.publicKey,
+        recentBlockhash: bs58.encode(Buffer.alloc(32, 4)),
+        instructions: [],
+      }).compileToV0Message()
+    );
+    const r = await sendAndConfirm(new FakeChain(), [signedTx(1), other], opts);
+    expect(r).to.deep.equal({
+      kind: "send-error",
+      message: "transactions use different blockhashes",
+    });
+  });
+});
+
+describe("feePayerFunded", () => {
+  it("compares the fee payer balance with the floor", async () => {
+    const chain = new FakeChain();
+    chain.balance = 5e8;
+    expect(await feePayerFunded(chain, payer.publicKey, 5e8)).to.equal(true);
+    expect(await feePayerFunded(chain, payer.publicKey, 5e8 + 1)).to.equal(
+      false
+    );
+  });
+});
