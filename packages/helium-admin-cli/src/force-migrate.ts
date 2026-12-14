@@ -104,6 +104,10 @@ export async function run(args: any = process.argv) {
       describe: "Jupiter API base URL. Set JUPITER_API_KEY to send a key",
       default: process.env.JUPITER_API_URL || "https://lite-api.jup.ag",
     },
+    limit: {
+      type: "number",
+      describe: "Read only the first N Magic wallets, for a smoke run",
+    },
     concurrency: {
       type: "number",
       describe: "Magic wallets read in parallel",
@@ -139,9 +143,10 @@ export async function run(args: any = process.argv) {
     process.exit(1);
   }
 
-  const { rows, rejected } = parseMagicWalletCsv(
-    fs.readFileSync(argv.input, "utf8")
-  );
+  const parsed = parseMagicWalletCsv(fs.readFileSync(argv.input, "utf8"));
+  const rejected = parsed.rejected;
+  const rows =
+    argv.limit === undefined ? parsed.rows : parsed.rows.slice(0, argv.limit);
   fs.writeFileSync(
     path.join(outDir, "rejected.csv"),
     csvLine(["line", "reason"]) +

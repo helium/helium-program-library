@@ -186,7 +186,7 @@ describe("classifyWallet", () => {
     expect(c.unpricedMints).to.deep.equal([]);
   });
 
-  it("counts a Helium Mobile NFT as the happy path, not a signal", () => {
+  it("counts a Helium Mobile NFT, neither a signal nor a value", () => {
     const c = classifyWallet(
       wallet({
         assets: [
@@ -199,7 +199,7 @@ describe("classifyWallet", () => {
       prices,
       opts
     );
-    expect(c.status).to.equal("happy-path");
+    expect(c.status).to.equal("already-migrated");
     expect(c.heliumNfts).to.equal(1);
     expect(c.signals).to.deep.equal([]);
   });

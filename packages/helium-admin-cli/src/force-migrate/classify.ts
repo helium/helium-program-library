@@ -19,8 +19,9 @@ export const HAPPY_PATH_MINTS: ReadonlySet<string> = new Set([
 
 /**
  * Helium Mobile promotional NFT collections. They are Helium holdings, so they
- * do not make a wallet an edge case, but the migrate endpoint does not move
- * them.
+ * do not make a wallet an edge case. They have no market value, so they alone
+ * do not stop a wallet from counting as already migrated. The migrate endpoint
+ * moves an unfrozen legacy one as a plain SPL token when its mint is listed.
  */
 export const HELIUM_NFT_COLLECTIONS: ReadonlySet<string> = new Set([
   "98i8SnYksYseMvTsK5ji3gkBYUZtzgJN1pSuAzuF4ep8", // Mobile Madness
@@ -76,10 +77,18 @@ const tokenUsd = (t: TokenHolding, prices: Prices): number | undefined => {
 };
 
 /** The mints a classification needs priced. */
-export const mintsToPrice = (overview: WalletOverview): string[] => [
-  SOL_MINT,
-  ...overview.tokens.filter((t) => t.amount !== "0").map((t) => t.mint),
-];
+export const mintsToPrice = (overview: WalletOverview): string[] => {
+  const nonFungible = new Set([
+    ...overview.assets.map((a) => a.id),
+    ...overview.positions.map((p) => p.mint),
+  ]);
+  return [
+    SOL_MINT,
+    ...overview.tokens
+      .filter((t) => t.amount !== "0" && !nonFungible.has(t.mint))
+      .map((t) => t.mint),
+  ];
+};
 
 /**
  * Sorts one Magic wallet into already migrated, happy path or edge case.
@@ -160,7 +169,6 @@ export const classifyWallet = (
     movableTokenOfValue ||
     hotspots > 0 ||
     overview.positions.length > 0 ||
-    heliumNfts > 0 ||
     overview.welcomePacks.length > 0;
 
   return {

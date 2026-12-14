@@ -186,7 +186,7 @@ An email takes the worst status of its Magic wallets.
 | Hotspot NFTs | ${this.hotspots} |
 | Voting positions | ${this.positions} |
 | Welcome packs | ${this.welcomePacks} |
-| Helium Mobile NFTs (not moved by the migrate endpoint) | ${this.heliumNfts} |
+| Helium Mobile promo NFTs (no value) | ${this.heliumNfts} |
 | Spam compressed NFTs (ignored) | ${this.spamNfts} |
 
 ## Edge-case tokens
