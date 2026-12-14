@@ -1,9 +1,11 @@
 import { Classification, EdgeCaseSignal, WalletStatus } from "./classify";
+import { PrivyResult } from "./privy";
 
 export type ReportRow = {
   line: number;
   email: string;
   magicWallet: string;
+  privy?: PrivyResult;
 } & ({ classification: Classification } | { error: string });
 
 /**
@@ -83,6 +85,10 @@ export class RunSummary {
   welcomePacks = 0;
   heliumNfts = 0;
   spamNfts = 0;
+  destinationsSelf = 0;
+  destinationsOther = 0;
+  walletCrons = 0;
+  delegationBots = 0;
   /** Worst status per email; an email with a failed wallet is in errorEmails. */
   private readonly emails = new Map<string, WalletStatus>();
   private readonly errorEmails = new Set<string>();
@@ -111,9 +117,13 @@ export class RunSummary {
     this.welcomePacks += c.welcomePacks;
     this.heliumNfts += c.heliumNfts;
     this.spamNfts += c.spamNfts;
+    this.destinationsSelf += c.destinationsSelf;
+    this.destinationsOther += c.destinationsOther;
+    if (c.walletCron) this.walletCrons++;
+    this.delegationBots += c.delegationBots;
     for (const s of c.signals) {
       if (s.kind === "token") tally(this.edgeTokens, s.mint, s.usd);
-      else
+      else if (s.kind === "nft")
         tally(
           this.edgeCollections,
           s.collection
@@ -188,6 +198,15 @@ An email takes the worst status of its Magic wallets.
 | Welcome packs | ${this.welcomePacks} |
 | Helium Mobile promo NFTs (no value) | ${this.heliumNfts} |
 | Spam compressed NFTs (ignored) | ${this.spamNfts} |
+
+## Rewards and automations
+
+| Item | Count |
+|---|---:|
+| Hotspots paying the Magic wallet (reset on move) | ${this.destinationsSelf} |
+| Hotspots paying another wallet (kept) | ${this.destinationsOther} |
+| Wallets with a queued wallet-claim cron (torn down) | ${this.walletCrons} |
+| Delegation claim bots (follow the position) | ${this.delegationBots} |
 
 ## Edge-case tokens
 

@@ -1,4 +1,19 @@
-import { HNT_REWARDS_ORACLE_URL } from "@helium/hpl-crons-sdk";
+import {
+  init as initCron,
+  cronJobKey,
+  cronJobNameMappingKey,
+  cronJobTransactionKey,
+  PROGRAM_ID as CRON_PROGRAM_ID,
+} from "@helium/cron-sdk";
+import {
+  delegationClaimBotKey,
+  ENTITY_CLAIM_CRON_NAME,
+  entityCronAuthorityKey,
+  HNT_REWARDS_ORACLE_URL,
+  TASK_QUEUE_ID,
+} from "@helium/hpl-crons-sdk";
+import { delegatedPositionKey } from "@helium/helium-sub-daos-sdk";
+import { customSignerKey } from "@helium/tuktuk-sdk";
 import {
   init as initLazyDistributor,
   recipientKey,
@@ -90,6 +105,59 @@ export type SplitHolding = {
   preTaskUrl: string | null;
 };
 
+/**
+ * A hotspot whose HNT recipient sends rewards to a wallet, not a split. The
+ * migrate endpoint does not reset it on a plain transfer, so rewards keep
+ * going there after the move.
+ */
+export type RewardDestination = {
+  asset: string;
+  destination: string;
+  /** self: the Magic wallet. other: any other key. */
+  kind: "self" | "other";
+};
+
+/**
+ * What a cron transaction claims. wallet: every hotspot of the Magic wallet
+ * (nothing after the move). entity: one hotspot, whoever owns it.
+ */
+export type ClaimKind = "wallet" | "entity" | "other";
+
+/** The entity-claim cron the hotspot automation creates for a wallet. */
+export type EntityCronHolding = {
+  cronJob: string;
+  removedFromQueue: boolean;
+  schedule: string;
+  /** Live cron transactions by what they claim. */
+  claims: Record<ClaimKind, number>;
+  /**
+   * Lamports a teardown refunds to the Magic wallet: the cron job, its live
+   * transactions, the name mapping and the cron-owned task return accounts.
+   */
+  refundLamports: Lamports;
+};
+
+export type AutomationHolding = {
+  cron: EntityCronHolding | null;
+  /**
+   * SOL in the claim_payer PDA that pays the cron's claims. No instruction
+   * withdraws it, so it stays there after a teardown.
+   */
+  claimPayerLamports: Lamports;
+};
+
+/**
+ * A delegation claim bot. It follows the position and claims for the token
+ * owner, so it keeps working after the move. Its rent goes to rentRefund on
+ * close; closing it needs the position holder to sign.
+ */
+export type DelegationBotHolding = {
+  position: string;
+  bot: string;
+  rentRefund: string;
+  lamports: Lamports;
+};
+
 export type WalletOverview = {
   lamports: Lamports;
   tokens: TokenHolding[];
@@ -97,6 +165,9 @@ export type WalletOverview = {
   positions: PositionHolding[];
   welcomePacks: WelcomePackHolding[];
   splits: SplitHolding[];
+  rewardDestinations: RewardDestination[];
+  automation: AutomationHolding;
+  delegationBots: DelegationBotHolding[];
 };
 
 export type OverviewContext = {
@@ -106,9 +177,18 @@ export type OverviewContext = {
   welcomePackProgram: Awaited<ReturnType<typeof initWelcomePack>>;
   lazyDistributorProgram: Awaited<ReturnType<typeof initLazyDistributor>>;
   miniFanoutProgram: Awaited<ReturnType<typeof initMiniFanout>>;
+  cronProgram: Awaited<ReturnType<typeof initCron>>;
   /** Verified creator of every Helium hotspot NFT. */
   hotspotCreator: PublicKey;
 };
+
+type MiniFanout = NonNullable<
+  Awaited<
+    ReturnType<
+      OverviewContext["miniFanoutProgram"]["account"]["miniFanoutV0"]["fetchNullable"]
+    >
+  >
+>;
 
 const getMultipleAccountsInfo = async (
   connection: Connection,
@@ -284,14 +364,15 @@ export const preTaskUrl = (asset: string) =>
   `${HNT_REWARDS_ORACLE_URL}/v1/tuktuk/asset/${asset}`;
 
 /**
- * Splits behind the given hotspots: the HNT recipient's destination, when it
- * is a live mini fanout. Same lookup as the migrate endpoint without a DB.
+ * Where the given hotspots send HNT rewards: a live mini fanout (a split), or
+ * any other non-default key. Same lookup as the migrate endpoint without a DB.
  */
-const fetchSplits = async (
+const fetchRecipients = async (
   { connection, lazyDistributorProgram, miniFanoutProgram }: OverviewContext,
+  owner: PublicKey,
   assets: string[]
-): Promise<SplitHolding[]> => {
-  if (assets.length === 0) return [];
+): Promise<{ splits: SplitHolding[]; destinations: RewardDestination[] }> => {
+  if (assets.length === 0) return { splits: [], destinations: [] };
   const recipients =
     await lazyDistributorProgram.account.recipientV0.fetchMultiple(
       assets.map((a) => recipientKey(HNT_LAZY_DISTRIBUTOR, new PublicKey(a))[0])
@@ -302,22 +383,32 @@ const fetchSplits = async (
       ? [{ asset, fanout: destination }]
       : [];
   });
-  if (candidates.length === 0) return [];
+  if (candidates.length === 0) return { splits: [], destinations: [] };
   const fanoutKeys = candidates.map((c) => c.fanout);
-  const [fanouts, fanoutInfos] = await Promise.all([
-    miniFanoutProgram.account.miniFanoutV0.fetchMultiple(fanoutKeys),
-    getMultipleAccountsInfo(connection, fanoutKeys),
-  ]);
+  // A destination may be a plain wallet: decode only mini-fanout accounts.
+  const fanoutInfos = await getMultipleAccountsInfo(connection, fanoutKeys);
+  const destinations: RewardDestination[] = [];
   const live = candidates.flatMap((c, i) => {
-    const fanout = fanouts[i];
     const info = fanoutInfos[i];
-    return fanout && info ? [{ ...c, fanout, key: c.fanout, info }] : [];
+    if (info?.owner.equals(miniFanoutProgram.programId)) {
+      const fanout = miniFanoutProgram.coder.accounts.decode(
+        "miniFanoutV0",
+        info.data
+      ) as MiniFanout;
+      return [{ ...c, fanout, key: c.fanout, info }];
+    }
+    destinations.push({
+      asset: c.asset,
+      destination: c.fanout.toBase58(),
+      kind: c.fanout.equals(owner) ? "self" : "other",
+    });
+    return [];
   });
   const tokenInfos = await getMultipleAccountsInfo(
     connection,
     live.map((l) => l.fanout.tokenAccount)
   );
-  return live.map(({ asset, fanout, key, info }, i) => {
+  const splits = live.map(({ asset, fanout, key, info }, i) => {
     const tokenInfo = tokenInfos[i];
     return {
       asset,
@@ -334,6 +425,114 @@ const fetchSplits = async (
       preTaskUrl: fanout.preTask?.remoteV0?.url ?? null,
     };
   });
+  return { splits, destinations };
+};
+
+/** What a claim URL claims, from its path. */
+export const claimKind = (url: string): ClaimKind =>
+  url.includes("/v1/tuktuk/wallet/")
+    ? "wallet"
+    : url.includes("/v1/tuktuk/kta/")
+      ? "entity"
+      : "other";
+
+/** The wallet's entity-claim cron and the claim_payer PDA that funds it. */
+const fetchAutomation = async (
+  { connection, cronProgram }: OverviewContext,
+  owner: PublicKey
+): Promise<AutomationHolding> => {
+  const authority = entityCronAuthorityKey(owner)[0];
+  const cronJob = cronJobKey(authority, 0)[0];
+  const claimPayer = customSignerKey(TASK_QUEUE_ID, [
+    Buffer.from("claim_payer"),
+    owner.toBuffer(),
+  ])[0];
+  const [job, [cronInfo, claimPayerInfo]] = await Promise.all([
+    cronProgram.account.cronJobV0.fetchNullable(cronJob),
+    getMultipleAccountsInfo(connection, [cronJob, claimPayer]),
+  ]);
+  const claimPayerLamports = (claimPayerInfo?.lamports ?? 0) as Lamports;
+  if (!job || !cronInfo) return { cron: null, claimPayerLamports };
+  const txKeys = Array.from(
+    { length: job.nextTransactionId },
+    (_, i) => cronJobTransactionKey(cronJob, i)[0]
+  );
+  const extraKeys = [
+    cronJobNameMappingKey(authority, ENTITY_CLAIM_CRON_NAME)[0],
+    ...["task_return_account_1", "task_return_account_2"].map(
+      (seed) =>
+        PublicKey.findProgramAddressSync(
+          [Buffer.from(seed), cronJob.toBuffer()],
+          CRON_PROGRAM_ID
+        )[0]
+    ),
+  ];
+  const [txs, txInfos, extraInfos] = await Promise.all([
+    cronProgram.account.cronJobTransactionV0.fetchMultiple(txKeys),
+    getMultipleAccountsInfo(connection, txKeys),
+    getMultipleAccountsInfo(connection, extraKeys),
+  ]);
+  const claims: Record<ClaimKind, number> = { wallet: 0, entity: 0, other: 0 };
+  let refund = cronInfo.lamports;
+  txs.forEach((tx, i) => {
+    if (!tx) return;
+    const url = (tx.transaction as any).remoteV0?.url;
+    claims[url ? claimKind(url) : "other"]++;
+    refund += txInfos[i]?.lamports ?? 0;
+  });
+  extraInfos.forEach((info, i) => {
+    // The name mapping always refunds; a task return account only while the
+    // cron program owns it.
+    if (info && (i === 0 || info.owner.equals(CRON_PROGRAM_ID)))
+      refund += info.lamports;
+  });
+  return {
+    cron: {
+      cronJob: cronJob.toBase58(),
+      removedFromQueue: job.removedFromQueue,
+      schedule: job.schedule,
+      claims,
+      refundLamports: refund as Lamports,
+    },
+    claimPayerLamports,
+  };
+};
+
+/** DelegationClaimBotV0: discriminator, delegated_position, task_queue. */
+const BOT_RENT_REFUND_OFFSET = 8 + 32 + 32;
+
+/** Delegation claim bots on the wallet's positions. */
+const fetchDelegationBots = async (
+  { connection }: OverviewContext,
+  positions: PositionHolding[]
+): Promise<DelegationBotHolding[]> => {
+  if (positions.length === 0) return [];
+  const bots = positions.map(
+    (p) =>
+      delegationClaimBotKey(
+        TASK_QUEUE_ID,
+        delegatedPositionKey(new PublicKey(p.position))[0]
+      )[0]
+  );
+  const infos = await getMultipleAccountsInfo(connection, bots);
+  return positions.flatMap((p, i) => {
+    const info = infos[i];
+    return info
+      ? [
+          {
+            position: p.position,
+            bot: bots[i].toBase58(),
+            rentRefund: new PublicKey(
+              info.data.subarray(
+                BOT_RENT_REFUND_OFFSET,
+                BOT_RENT_REFUND_OFFSET + 32
+              )
+            ).toBase58(),
+            lamports: info.lamports as Lamports,
+          },
+        ]
+      : [];
+  });
 };
 
 /** Reads everything a force migration could move out of one Magic wallet. */
@@ -341,19 +540,22 @@ export const fetchWalletOverview = async (
   ctx: OverviewContext,
   owner: PublicKey
 ): Promise<WalletOverview> => {
-  const [lamports, tokens, assets, welcomePacks] = await Promise.all([
-    ctx.connection.getBalance(owner),
-    fetchTokens(ctx.connection, owner),
-    fetchAssets(ctx, owner),
-    fetchWelcomePacks(ctx, owner),
-  ]);
-  const [positions, splits] = await Promise.all([
+  const [lamports, tokens, assets, welcomePacks, automation] =
+    await Promise.all([
+      ctx.connection.getBalance(owner),
+      fetchTokens(ctx.connection, owner),
+      fetchAssets(ctx, owner),
+      fetchWelcomePacks(ctx, owner),
+      fetchAutomation(ctx, owner),
+    ]);
+  const [positions, { splits, destinations }] = await Promise.all([
     fetchPositions(ctx, tokens),
-    fetchSplits(ctx, [
+    fetchRecipients(ctx, owner, [
       ...assets.filter((a) => a.hotspot).map((a) => a.id),
       ...welcomePacks.map((w) => w.asset),
     ]),
   ]);
+  const delegationBots = await fetchDelegationBots(ctx, positions);
   return {
     lamports: lamports as Lamports,
     tokens,
@@ -361,5 +563,8 @@ export const fetchWalletOverview = async (
     positions,
     welcomePacks,
     splits,
+    rewardDestinations: destinations,
+    automation,
+    delegationBots,
   };
 };

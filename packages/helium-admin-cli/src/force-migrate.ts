@@ -1,4 +1,5 @@
 import * as anchor from "@anchor-lang/core";
+import { init as initCron } from "@helium/cron-sdk";
 import { entityCreatorKey } from "@helium/helium-entity-manager-sdk";
 import { daoKey } from "@helium/helium-sub-daos-sdk";
 import { TASK_QUEUE_ID } from "@helium/hpl-crons-sdk";
@@ -8,6 +9,10 @@ import { init as initTuktuk } from "@helium/tuktuk-sdk";
 import { chunks, HNT_MINT, sleep } from "@helium/spl-utils";
 import { init as initVsr } from "@helium/voter-stake-registry-sdk";
 import { init as initWelcomePack } from "@helium/welcome-pack-sdk";
+import {
+  getAssociatedTokenAddressSync,
+  TOKEN_PROGRAM_ID,
+} from "@solana/spl-token";
 import { Connection, PublicKey } from "@solana/web3.js";
 import axios from "axios";
 import fs from "fs";
@@ -35,6 +40,12 @@ import {
   WalletOverview,
 } from "./force-migrate/overview";
 import { jupiterPriceFetcher, PriceCache } from "./force-migrate/prices";
+import {
+  noPrivyLookup,
+  PrivyCache,
+  PrivyResult,
+  privyRestLookup,
+} from "./force-migrate/privy";
 import {
   csvLine,
   EDGE_CASES_HEADER,
@@ -96,6 +107,27 @@ const liveRent = async (connection: Connection): Promise<Rent> => {
     );
   }
   return rent;
+};
+
+/** Mints of the classic SPL token accounts a World wallet holds. */
+const worldWalletMints = async (
+  connection: Connection,
+  wallet: string
+): Promise<string[]> => {
+  const owner = new PublicKey(wallet);
+  const { value } = await connection.getParsedTokenAccountsByOwner(owner, {
+    programId: TOKEN_PROGRAM_ID,
+  });
+  // Only the derived ATA is the destination; another account of the mint is not.
+  return value
+    .map(({ pubkey, account }) => ({
+      pubkey,
+      mint: new PublicKey(account.data.parsed.info.mint),
+    }))
+    .filter(({ pubkey, mint }) =>
+      pubkey.equals(getAssociatedTokenAddressSync(mint, owner, true))
+    )
+    .map(({ mint }) => mint.toBase58());
 };
 
 /** Accounts a migrate transaction writes or calls, for the fee estimate. */
@@ -226,6 +258,7 @@ export async function run(args: any = process.argv) {
     welcomePackProgram: await initWelcomePack(provider),
     lazyDistributorProgram: await initLazyDistributor(provider),
     miniFanoutProgram: await initMiniFanout(provider),
+    cronProgram: await initCron(provider),
     hotspotCreator: entityCreatorKey(daoKey(HNT_MINT)[0])[0],
   };
 
@@ -243,6 +276,43 @@ export async function run(args: any = process.argv) {
     rent,
     crankRewardLamports: taskQueue.minCrankReward.toNumber(),
   });
+  const privyAppId = process.env.PRIVY_APP_ID;
+  const privyAppSecret = process.env.PRIVY_APP_SECRET;
+  if (!privyAppId || !privyAppSecret) {
+    console.error(
+      "PRIVY_APP_ID or PRIVY_APP_SECRET is not set: every World wallet is assumed new."
+    );
+  }
+  const privy = new PrivyCache(
+    privyAppId && privyAppSecret
+      ? privyRestLookup(privyAppId, privyAppSecret)
+      : noPrivyLookup
+  );
+  /**
+   * The Privy result of each email. It records the World wallet ATAs with
+   * the fee run once, before any Magic wallet of that email is costed.
+   */
+  const destinations = new Map<string, Promise<PrivyResult>>();
+  const destinationOf = (email: string): Promise<PrivyResult> => {
+    let pending = destinations.get(email);
+    if (!pending) {
+      pending = (async () => {
+        const result = await privy.get(email);
+        let atas: string[] = [];
+        if (result.kind === "existing") {
+          try {
+            atas = await worldWalletMints(provider.connection, result.wallet);
+          } catch (e) {
+            console.error(`World wallet read failed; assuming no ATAs: ${e}`);
+          }
+        }
+        fees.destination(email, result, atas);
+        return result;
+      })();
+      destinations.set(email, pending);
+    }
+    return pending;
+  };
   let solUsd = 0;
   const summary = new RunSummary();
   const out = fs.createWriteStream(path.join(outDir, "wallets.jsonl"));
@@ -251,20 +321,30 @@ export async function run(args: any = process.argv) {
   let done = 0;
   for (const batch of chunks(rows, argv.concurrency)) {
     const reports = await Promise.all(batch.map((r) => reportWallet(ctx, r)));
+    // Before any fee: destination() must see an email before its wallets.
+    const privyResults = new Map(
+      await Promise.all(
+        [...new Set(reports.map((r) => r.email))].map(
+          async (e) => [e, await destinationOf(e)] as const
+        )
+      )
+    );
     const known = await prices.load(
       reports.flatMap((r) => ("overview" in r ? mintsToPrice(r.overview) : []))
     );
     solUsd = known.get(SOL_MINT)?.usd ?? solUsd;
     for (const report of reports) {
+      const privyResult = privyResults.get(report.email);
       const row: ReportRow =
         "overview" in report
           ? {
               ...report,
+              privy: privyResult,
               classification: classifyWallet(report.overview, known, {
                 minUsd: argv.minUsd,
               }),
             }
-          : report;
+          : { ...report, privy: privyResult };
       summary.add(row);
       if ("overview" in report && "classification" in row) {
         fees.add(

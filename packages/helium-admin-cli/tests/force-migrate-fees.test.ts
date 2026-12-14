@@ -8,6 +8,7 @@ import {
   emptyTally,
   FeeInputs,
   FeeRun,
+  COMPUTE_UNITS,
   feeTotals,
   linearRent,
   miniFanoutDistTaskSpace,
@@ -18,6 +19,7 @@ import {
 } from "../src/force-migrate/fees";
 import {
   DasAssetHolding,
+  EntityCronHolding,
   Lamports,
   preTaskUrl,
   SplitHolding,
@@ -68,6 +70,9 @@ const wallet = (over: Partial<WalletOverview> = {}): WalletOverview => ({
   positions: [],
   welcomePacks: [],
   splits: [],
+  rewardDestinations: [],
+  automation: { cron: null, claimPayerLamports: 0 as Lamports },
+  delegationBots: [],
   ...over,
 });
 
@@ -99,13 +104,137 @@ const classification = (
   welcomePacks: 0,
   heliumNfts: 0,
   spamNfts: 0,
+  destinationsSelf: 0,
+  destinationsOther: 0,
+  walletCron: false,
+  delegationBots: 0,
   signals: [],
   unpricedMints: [],
 });
 
 const moveAll = new Set([HNT, IOT]);
 
+const cron = (over: Partial<EntityCronHolding> = {}): EntityCronHolding => ({
+  cronJob: key(),
+  removedFromQueue: false,
+  schedule: "0 0 * * * *",
+  claims: { wallet: 9, entity: 0, other: 0 },
+  refundLamports: 3_000_000 as Lamports,
+  ...over,
+});
+
 describe("walletCost", () => {
+  it("resets only a destination on the Magic wallet", () => {
+    const owner = key();
+    const [a, b, c] = [key(), key(), key()];
+    const plain = walletCost(
+      owner,
+      wallet({ assets: [hotspot(a)] }),
+      moveAll,
+      new Set(),
+      inputs
+    );
+    const t = walletCost(
+      owner,
+      wallet({
+        assets: [hotspot(a), hotspot(b), hotspot(c)],
+        rewardDestinations: [
+          { asset: a, destination: owner, kind: "self" },
+          { asset: b, destination: key(), kind: "other" },
+        ],
+      }),
+      moveAll,
+      new Set(),
+      inputs
+    );
+    expect(t.destinationResetsSelf).to.equal(1);
+    expect(t.destinationsKept).to.equal(1);
+    expect(t.txs).to.equal(plain.txs * 3);
+    const resetTx = Math.ceil(
+      (COMPUTE_UNITS.computeBudget +
+        COMPUTE_UNITS.bubblegumTransfer +
+        COMPUTE_UNITS.updateCompressionDestination) *
+        ASSUMPTIONS.computeScaleUp
+    );
+    expect(t.computeUnits).to.equal(resetTx + 2 * plain.computeUnits);
+  });
+
+  it("tears a cron down in its own call and moves its rent with the SOL", () => {
+    const owner = key();
+    const t = walletCost(
+      owner,
+      wallet({
+        automation: { cron: cron(), claimPayerLamports: 40_000 as Lamports },
+      }),
+      moveAll,
+      new Set(),
+      inputs
+    );
+    expect(t.cronsTornDown).to.equal(1);
+    expect(t.cronsLeft).to.equal(0);
+    expect(t.cronWalletClaims).to.equal(9);
+    expect(t.cronRefunds).to.equal(3_000_000);
+    expect(t.claimPayerStranded).to.equal(40_000);
+    // 9 removals at 8 per tx plus the close: 3 txs, one call. Then the SOL
+    // move the refund makes possible: one more call, no second pass.
+    expect(t.calls).to.equal(2);
+    expect(t.txs).to.equal(4);
+    expect(t.secondPasses).to.equal(0);
+    expect(t.strandedOnSource).to.equal(0);
+  });
+
+  it("leaves a cron that claims only by hotspot running", () => {
+    const owner = key();
+    const t = walletCost(
+      owner,
+      wallet({
+        automation: {
+          cron: cron({ claims: { wallet: 0, entity: 4, other: 0 } }),
+          claimPayerLamports: 40_000 as Lamports,
+        },
+      }),
+      moveAll,
+      new Set(),
+      inputs
+    );
+    expect(t.cronsTornDown).to.equal(0);
+    expect(t.cronsLeft).to.equal(1);
+    expect(t.cronEntityClaims).to.equal(4);
+    expect(t.cronRefunds).to.equal(0);
+    expect(t.cronRentLeft).to.equal(3_000_000);
+    expect(t.claimPayerStranded).to.equal(0);
+    expect(t.txs).to.equal(0);
+  });
+
+  it("leaves delegation bots running and notes rent bound for the source", () => {
+    const owner = key();
+    const t = walletCost(
+      owner,
+      wallet({
+        delegationBots: [
+          {
+            position: key(),
+            bot: key(),
+            rentRefund: owner,
+            lamports: 9 as Lamports,
+          },
+          {
+            position: key(),
+            bot: key(),
+            rentRefund: key(),
+            lamports: 5 as Lamports,
+          },
+        ],
+      }),
+      moveAll,
+      new Set(),
+      inputs
+    );
+    expect(t.delegationBots).to.equal(2);
+    expect(t.delegationBotRentOnSource).to.equal(9);
+    expect(t.txs).to.equal(0);
+  });
+
   it("gives the rent surplus only to the first wallet per email and mint", () => {
     const atas = new Set<string>();
     const first = walletCost(
@@ -365,5 +494,27 @@ describe("FeeRun", () => {
     });
     expect(md).to.contain("Partial run");
     expect(md).to.contain("0 wallets");
+  });
+
+  it("needs no ATA rent where the World wallet already has the ATA", () => {
+    const md = (atas: string[]) => {
+      const run = new FeeRun(inputs);
+      run.destination(
+        "a@x",
+        { kind: "existing", wallet: key(), solanaWallets: 2 },
+        atas
+      );
+      run.add("a@x", key(), wallet({ tokens: [token(HNT)] }), classification());
+      return run.render({
+        priority: { base: 1, stress: 2 },
+        solUsd: 100,
+        limited: false,
+      });
+    };
+    expect(md([HNT])).to.contain("Destination ATAs created (0 token");
+    expect(md([])).to.contain("Destination ATAs created (1 token");
+    expect(md([HNT])).to.contain(
+      "1 exist (1 with more than one Solana wallet)"
+    );
   });
 });

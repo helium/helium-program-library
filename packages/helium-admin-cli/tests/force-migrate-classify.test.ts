@@ -54,6 +54,9 @@ const wallet = (over: Partial<WalletOverview> = {}): WalletOverview => ({
   positions: [],
   welcomePacks: [],
   splits: [],
+  rewardDestinations: [],
+  automation: { cron: null, claimPayerLamports: 0 as Lamports },
+  delegationBots: [],
   ...over,
 });
 
@@ -203,6 +206,83 @@ describe("classifyWallet", () => {
     expect(c.status).to.equal("already-migrated");
     expect(c.heliumNfts).to.equal(1);
     expect(c.signals).to.deep.equal([]);
+  });
+});
+
+describe("classifyWallet, rewards and automations", () => {
+  const cron = (removedFromQueue: boolean, wallet = 1) => ({
+    cronJob: key(),
+    removedFromQueue,
+    schedule: "0 0 * * * *",
+    claims: { wallet, entity: 1, other: 0 },
+    refundLamports: 1 as Lamports,
+  });
+
+  it("keeps a hotspot whose rewards go to a third party on the happy path", () => {
+    const owner = key();
+    const [a, b] = [asset({ hotspot: true }), asset({ hotspot: true })];
+    const third = key();
+    const c = classifyWallet(
+      wallet({
+        assets: [a, b],
+        rewardDestinations: [
+          { asset: a.id, destination: owner, kind: "self" },
+          { asset: b.id, destination: third, kind: "other" },
+        ],
+      }),
+      prices,
+      opts
+    );
+    expect(c.status).to.equal("happy-path");
+    expect(c.destinationsSelf).to.equal(1);
+    expect(c.destinationsOther).to.equal(1);
+    expect(c.signals).to.deep.equal([]);
+  });
+
+  it("keeps a self destination on the happy path", () => {
+    const a = asset({ hotspot: true });
+    const c = classifyWallet(
+      wallet({
+        assets: [a],
+        rewardDestinations: [{ asset: a.id, destination: key(), kind: "self" }],
+      }),
+      prices,
+      opts
+    );
+    expect(c.status).to.equal("happy-path");
+  });
+
+  it("calls a wallet with only a queued cron the happy path", () => {
+    const live = classifyWallet(
+      wallet({
+        automation: { cron: cron(false), claimPayerLamports: 0 as Lamports },
+      }),
+      prices,
+      opts
+    );
+    expect(live.status).to.equal("happy-path");
+    expect(live.walletCron).to.equal(true);
+    const stopped = classifyWallet(
+      wallet({
+        automation: { cron: cron(true), claimPayerLamports: 0 as Lamports },
+      }),
+      prices,
+      opts
+    );
+    expect(stopped.status).to.equal("already-migrated");
+    expect(stopped.walletCron).to.equal(false);
+  });
+
+  it("leaves a queued cron that claims only by hotspot alone", () => {
+    const c = classifyWallet(
+      wallet({
+        automation: { cron: cron(false, 0), claimPayerLamports: 0 as Lamports },
+      }),
+      prices,
+      opts
+    );
+    expect(c.walletCron).to.equal(false);
+    expect(c.status).to.equal("already-migrated");
   });
 });
 

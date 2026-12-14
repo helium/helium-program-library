@@ -1580,6 +1580,9 @@ importers:
       '@helium/circuit-breaker-sdk':
         specifier: workspace:^
         version: link:../circuit-breaker-sdk
+      '@helium/cron-sdk':
+        specifier: ^0.1.2
+        version: 0.1.2(bufferutil@4.0.7)(encoding@0.1.13)(fastestsmallesttextencoderdecoder@1.0.22)(typescript@5.9.3)(utf-8-validate@5.0.10)
       '@helium/crypto':
         specifier: ^4.14.2
         version: 4.14.2

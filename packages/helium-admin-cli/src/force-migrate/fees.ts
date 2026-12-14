@@ -5,6 +5,7 @@ import {
 } from "./classify";
 import { HNT_MINT } from "@helium/spl-utils";
 import { preTaskUrl, WalletOverview } from "./overview";
+import { PrivyResult } from "./privy";
 
 /**
  * Packing and compute assumptions. Iteration 5 calibrates them against real
@@ -30,6 +31,8 @@ export const ASSUMPTIONS = {
   txsPerSplitHotspot: 3,
   /** Lamports the endpoint sends to every new fanout (FANOUT_FUNDING_AMOUNT). */
   fanoutFundingLamports: 10_000_000,
+  /** remove_entity_from_cron_v0 calls per teardown transaction. */
+  cronRemovalsPerTx: 8,
   /** The endpoint simulates and asks for this much more compute. */
   computeScaleUp: 1.1,
   /** Priority price cap in micro-lamports per CU (MAX_PRIO_FEE). */
@@ -55,6 +58,10 @@ export const COMPUTE_UNITS = {
   initializeMiniFanout: 58_576,
   scheduleMiniFanoutTask: 160_736,
   updateCompressionDestination: 36_484,
+  /** hpl-crons remove_entity_from_cron_v0. Not in the table: an estimate. */
+  removeEntityFromCron: 20_000,
+  /** hpl-crons close_entity_claim_cron_v0. Not in the table: an estimate. */
+  closeEntityClaimCron: 40_000,
 } as const;
 
 const DEFAULT_KEY = "11111111111111111111111111111111";
@@ -158,6 +165,28 @@ export type CostTally = {
   secondPasses: number;
   /** Old fanout and welcome-pack rent that goes to a third party. */
   thirdPartyRefunds: number;
+  /** Plain hotspots whose rewards go to the Magic wallet: reset before the move. */
+  destinationResetsSelf: number;
+  /** Plain hotspots whose rewards go to another wallet: kept as is. */
+  destinationsKept: number;
+  /** Crons with a claim by wallet, torn down before the migrate call. */
+  cronsTornDown: number;
+  /** Crons that claim only by hotspot: left running, they follow the hotspot. */
+  cronsLeft: number;
+  /** Cron transactions that claim by wallet: nothing after the move. */
+  cronWalletClaims: number;
+  /** Cron transactions that claim one hotspot: they follow the hotspot. */
+  cronEntityClaims: number;
+  /** Teardown rent back to the Magic wallet; the main SOL move takes it. */
+  cronRefunds: number;
+  /** Rent of crons left running; a later close sends it to the Magic wallet. */
+  cronRentLeft: number;
+  /** claim_payer SOL of torn-down crons: no instruction withdraws it. */
+  claimPayerStranded: number;
+  /** Delegation claim bots. They follow the position; left running. */
+  delegationBots: number;
+  /** Bot rent that a later close sends to the Magic wallet. */
+  delegationBotRentOnSource: number;
 };
 
 export const emptyTally = (): CostTally => ({
@@ -184,6 +213,17 @@ export const emptyTally = (): CostTally => ({
   strandedOnSource: 0,
   secondPasses: 0,
   thirdPartyRefunds: 0,
+  destinationResetsSelf: 0,
+  destinationsKept: 0,
+  cronsTornDown: 0,
+  cronsLeft: 0,
+  cronRentLeft: 0,
+  cronWalletClaims: 0,
+  cronEntityClaims: 0,
+  cronRefunds: 0,
+  claimPayerStranded: 0,
+  delegationBots: 0,
+  delegationBotRentOnSource: 0,
 });
 
 export const addTally = (into: CostTally, from: CostTally): void => {
@@ -298,7 +338,42 @@ export const walletCost = (
       tokenCu += COMPUTE_UNITS.ataCreate;
     }
   }
-  const solMoves = overview.lamports > 0;
+  // Automation: a cron with a claim by wallet gets nothing after the move.
+  // Tear it down in its own call before the migrate call, so its rent reaches
+  // the Magic wallet before the SOL move. A cron that claims only by hotspot
+  // pays the destination or new owner, so it stays and keeps its claim_payer.
+  const { cron, claimPayerLamports } = overview.automation;
+  const teardownRuns: number[] = [];
+  if (cron) {
+    t.cronWalletClaims += cron.claims.wallet;
+    t.cronEntityClaims += cron.claims.entity;
+  }
+  if (cron && cron.claims.wallet === 0) {
+    t.cronsLeft++;
+    t.cronRentLeft += cron.refundLamports;
+  } else {
+    t.claimPayerStranded += claimPayerLamports;
+  }
+  if (cron && cron.claims.wallet > 0) {
+    t.cronsTornDown++;
+    t.cronRefunds += cron.refundLamports;
+    const live = cron.claims.wallet + cron.claims.entity + cron.claims.other;
+    const removalTxs = Math.ceil(live / ASSUMPTIONS.cronRemovalsPerTx);
+    for (let left = live; left > 0; left -= ASSUMPTIONS.cronRemovalsPerTx) {
+      t.computeUnits += txCompute(
+        COMPUTE_UNITS.removeEntityFromCron *
+          Math.min(left, ASSUMPTIONS.cronRemovalsPerTx)
+      );
+    }
+    t.computeUnits += txCompute(COMPUTE_UNITS.closeEntityClaimCron);
+    teardownRuns.push(removalTxs + 1);
+  }
+  for (const bot of overview.delegationBots) {
+    t.delegationBots++;
+    if (bot.rentRefund === owner) t.delegationBotRentOnSource += bot.lamports;
+  }
+
+  const solMoves = overview.lamports + t.cronRefunds > 0;
   if (solMoves) tokenCu += COMPUTE_UNITS.systemTransfer;
   const tokenTxs = Math.ceil(
     (tokens.length + (solMoves ? 1 : 0)) / ASSUMPTIONS.tokenGroupsPerTx
@@ -325,6 +400,9 @@ export const walletCost = (
     ...overview.assets.filter((a) => a.hotspot).map((a) => a.id),
     ...overview.welcomePacks.map((w) => w.asset),
   ];
+  const destinations = new Map(
+    overview.rewardDestinations.map((d) => [d.asset, d])
+  );
   const splitRuns: number[] = [];
   let plainTxs = 0;
   for (const asset of hotspotAssets) {
@@ -337,14 +415,23 @@ export const walletCost = (
     } else t.hotspots++;
     const split = splits.get(asset);
     if (!split) {
+      // The endpoint leaves the destination as is. One on the Magic wallet
+      // is reset in the transfer transaction, so rewards go to the new owner.
+      // One on another wallet was the user's choice and stays.
+      const destination = destinations.get(asset);
+      const reset = destination?.kind === "self";
+      if (reset) t.destinationResetsSelf++;
+      if (destination?.kind === "other") t.destinationsKept++;
+      const transferCu =
+        COMPUTE_UNITS.bubblegumTransfer +
+        (reset ? COMPUTE_UNITS.updateCompressionDestination : 0);
       if (pack) {
         plainTxs += ASSUMPTIONS.txsPerWelcomePackHotspot;
         t.computeUnits +=
-          txCompute(COMPUTE_UNITS.closeWelcomePack) +
-          txCompute(COMPUTE_UNITS.bubblegumTransfer);
+          txCompute(COMPUTE_UNITS.closeWelcomePack) + txCompute(transferCu);
       } else {
         plainTxs += 1;
-        t.computeUnits += txCompute(COMPUTE_UNITS.bubblegumTransfer);
+        t.computeUnits += txCompute(transferCu);
       }
       continue;
     }
@@ -412,7 +499,7 @@ export const walletCost = (
     ...Array<number>(plainTxs).fill(1),
     ...splitRuns,
   ].filter((r) => r > 0);
-  const calls = packCalls(runs);
+  const calls = [...packCalls(teardownRuns), ...packCalls(runs)];
   t.txs = calls.reduce((a, b) => a + b, 0);
   t.calls = calls.length;
   t.tippedCalls = calls.filter((c) => c > 1).length;
@@ -494,7 +581,6 @@ type ScenarioRun = {
 
 const SCENARIOS: { name: string; scenario: Scenario }[] = [
   { name: "Promo NFTs stay", scenario: { movePromoNfts: false } },
-  { name: "Promo NFTs move", scenario: { movePromoNfts: true } },
 ];
 
 /**
@@ -509,8 +595,29 @@ export class FeeRun {
   }));
   /** Old fanout and welcome-pack rent by the third party it goes to. */
   readonly thirdParties = new Map<string, number>();
+  /** Emails by Privy result. */
+  readonly privy: Record<PrivyResult["kind"], number> = {
+    existing: 0,
+    "no-wallet": 0,
+    new: 0,
+    unknown: 0,
+  };
+  /** Emails with more than one Privy Solana wallet: the first one counts. */
+  privyMultiWallet = 0;
 
   constructor(private readonly inputs: FeeInputs) {}
+
+  /**
+   * Records the World wallet of one email, before its Magic wallets. When it
+   * exists, `atas` holds the mints of its associated token accounts: those
+   * destination ATAs need no rent and refund no source ATA to us.
+   */
+  destination(email: string, result: PrivyResult, atas: string[]): void {
+    this.privy[result.kind]++;
+    if (result.kind === "existing" && result.solanaWallets > 1)
+      this.privyMultiWallet++;
+    for (const run of this.runs) run.destinationAtas.set(email, new Set(atas));
+  }
 
   add(
     email: string,
@@ -597,6 +704,20 @@ ${row("Peak outlay (before refunds)", base.outlay, stress.outlay)}
 | Split hotspots | ${t.splits} |
 | Splits the Magic wallet does not own (close fails) | ${t.splitsNotOwned} |
 | Wallets needing a source top-up | ${t.sourceTopUps} |
+
+| Rewards and automations | Count or SOL |
+|---|---:|
+| Hotspots paying the Magic wallet (destination reset) | ${t.destinationResetsSelf} |
+| Hotspots paying another wallet (kept) | ${t.destinationsKept} |
+| Crons with a claim by wallet (torn down) | ${t.cronsTornDown} |
+| Crons that claim only by hotspot (left running) | ${t.cronsLeft} |
+| Cron claims by wallet (claim nothing after the move) | ${t.cronWalletClaims} |
+| Cron claims by hotspot (follow the hotspot) | ${t.cronEntityClaims} |
+| Teardown rent back to Magic wallets (user SOL, moved) | ${both(t.cronRefunds)} |
+| claim_payer SOL of torn-down crons (user SOL, no withdraw) | ${both(t.claimPayerStranded)} |
+| Rent of crons left running (a later close sends it to the Magic wallet) | ${both(t.cronRentLeft)} |
+| Delegation claim bots (follow the position, left running) | ${t.delegationBots} |
+| Bot rent a later close sends to a Magic wallet | ${both(t.delegationBotRentOnSource)} |
 `;
       };
       return `## ${name}
@@ -630,7 +751,14 @@ ${
 | Priority price, stress (Helius High) | ${meta.priority.stress} µlamports/CU |
 | SOL price | $${meta.solUsd.toFixed(2)} |
 
-Each World wallet is assumed new. Destinations are shared per email, so only
+World wallets from Privy: ${this.privy.existing} exist (${
+      this.privyMultiWallet
+    } with more than one Solana wallet), ${
+      this.privy["no-wallet"]
+    } users have no Solana wallet, ${this.privy.new} have no user, ${
+      this.privy.unknown
+    } unknown. Only an existing World wallet's ATAs count as present; every
+other destination is assumed new. Destinations are shared per email, so only
 the first wallet per email and mint creates the destination ATA and gets the
 source rent back. Later closes refund the destination wallet. Only happy-path
 and edge-case wallets count; edge cases count their Helium holdings and
@@ -660,8 +788,19 @@ ${Object.entries(COMPUTE_UNITS)
   .map(([k, v]) => `| ${k} | ${v} |`)
   .join("\n")}
 
+Hotspot destinations: the migrate endpoint resets a split but leaves any
+other destination as is. A plain hotspot that pays the Magic wallet gets an
+update_compression_destination in its transfer transaction, so rewards go to
+the new owner. A destination on another wallet was the user's choice and
+stays. A cron with a claim by wallet is torn down in its own call before the
+migrate call. A cron that claims only by hotspot stays: a claim pays the
+hotspot's destination or, with none, its owner, so it follows the move.
+Nothing is recreated on the World wallet: the app prompts the user.
+
 Not counted: the loaded-accounts data size, Helius or Jito outages, failed
-bundles that land again, and destination accounts that already exist.
+bundles that land again, splits or destinations on hotspots the Magic wallet
+does not own that pay it (finding them needs a full recipient scan; the
+migration cannot change them), and recreating automations on the World wallet.
 `;
   }
 }

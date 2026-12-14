@@ -61,6 +61,16 @@ export type Classification = {
   heliumNfts: number;
   /** Compressed NFTs that are not hotspots. Counted, never a signal. */
   spamNfts: number;
+  /** Plain hotspots paying the Magic wallet itself. */
+  destinationsSelf: number;
+  /** Plain hotspots paying another wallet. Kept as is: the user chose it. */
+  destinationsOther: number;
+  /**
+   * The wallet has a queued cron with a claim by wallet. That claim gets
+   * nothing after the move, so the migration tears the cron down.
+   */
+  walletCron: boolean;
+  delegationBots: number;
   signals: EdgeCaseSignal[];
   /** Mints off the happy path that the wallet holds but that have no price. */
   unpricedMints: string[];
@@ -164,7 +174,15 @@ export const classifyWallet = (
     }
   }
 
+  const { cron } = overview.automation;
+  const walletCron = Boolean(
+    cron && !cron.removedFromQueue && cron.claims.wallet > 0
+  );
+
+  // A wallet-claim cron needs a teardown. A cron that claims only by hotspot
+  // keeps paying the hotspot's destination or new owner, so it stays.
   const hasValue =
+    walletCron ||
     usd.sol >= minUsd ||
     movableTokenOfValue ||
     hotspots > 0 ||
@@ -184,6 +202,14 @@ export const classifyWallet = (
     welcomePacks: overview.welcomePacks.length,
     heliumNfts,
     spamNfts,
+    destinationsSelf: overview.rewardDestinations.filter(
+      (d) => d.kind === "self"
+    ).length,
+    destinationsOther: overview.rewardDestinations.filter(
+      (d) => d.kind === "other"
+    ).length,
+    walletCron,
+    delegationBots: overview.delegationBots.length,
     signals,
     unpricedMints: [...unpricedMints],
   };
