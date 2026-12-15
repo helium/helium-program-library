@@ -22,10 +22,19 @@ const PRIVY_API = "https://api.privy.io/v1";
 const ATTEMPTS = 4;
 const RETRY_DELAY_MS = 1000;
 
-/** Reads a Privy user object's linked Solana wallets, in link order. */
+/**
+ * Reads a Privy user object's embedded Solana wallets, in link order. The
+ * World app migrates to the first embedded wallet. A linked external wallet
+ * (Phantom and the like) is not one of them.
+ */
 export const solanaWallets = (user: any): string[] =>
   (user?.linked_accounts ?? [])
-    .filter((a: any) => a.type === "wallet" && a.chain_type === "solana")
+    .filter(
+      (a: any) =>
+        a.type === "wallet" &&
+        a.chain_type === "solana" &&
+        a.wallet_client_type === "privy"
+    )
     .map((a: any) => a.address as string);
 
 export const privyResult = (user: any): PrivyResult => {

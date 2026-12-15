@@ -9,6 +9,7 @@ const wallet = (chain_type: string, address: string) => ({
   type: "wallet",
   chain_type,
   address,
+  wallet_client_type: "privy",
 });
 
 describe("privyResult", () => {
@@ -25,6 +26,20 @@ describe("privyResult", () => {
       kind: "existing",
       wallet: "First",
       solanaWallets: 2,
+    });
+  });
+
+  it("skips a linked external Solana wallet", () => {
+    const user = {
+      linked_accounts: [
+        { ...wallet("solana", "Phantom"), wallet_client_type: "phantom" },
+        wallet("solana", "Embedded"),
+      ],
+    };
+    expect(privyResult(user)).to.deep.equal({
+      kind: "existing",
+      wallet: "Embedded",
+      solanaWallets: 1,
     });
   });
 

@@ -9,6 +9,7 @@ const wallet = (address: string, chain_type = "solana") => ({
   type: "wallet",
   chain_type,
   address,
+  wallet_client_type: "privy",
 });
 const user = (id: string, ...wallets: object[]) => ({
   id,
