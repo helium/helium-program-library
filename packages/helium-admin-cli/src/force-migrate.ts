@@ -210,6 +210,12 @@ export async function run(args: any = process.argv) {
         "A holding below this USD value has no value. 0 counts any value above zero",
       default: 0,
     },
+    edgeUsd: {
+      type: "number",
+      describe:
+        "An off-path token below this USD value still moves, but does not make the wallet an edge case",
+      default: 1,
+    },
     minLiquidity: {
       type: "number",
       describe: "Ignore a Jupiter price whose liquidity is below this USD",
@@ -378,6 +384,7 @@ export async function run(args: any = process.argv) {
       apiUrl: argv.apiUrl.replace(/\/+$/, ""),
       jitoUrl: argv.jitoUrl,
       minUsd: argv.minUsd,
+      edgeUsd: argv.edgeUsd,
       minFeePayerLamports: Math.round(argv.minFeePayerSol * LAMPORTS_PER_SOL),
       callsPerHour: argv.callsPerHour,
       maxCallsPerWallet: argv.maxCallsPerWallet,
@@ -463,6 +470,7 @@ export async function run(args: any = process.argv) {
               privy: privyResult,
               classification: classifyWallet(report.overview, known, {
                 minUsd: argv.minUsd,
+                edgeUsd: argv.edgeUsd,
               }),
             }
           : { ...report, privy: privyResult };
@@ -503,6 +511,7 @@ export async function run(args: any = process.argv) {
     summary.render({
       input: path.resolve(argv.input),
       minUsd: argv.minUsd,
+      edgeUsd: argv.edgeUsd,
       minLiquidity: argv.minLiquidity,
     })
   );
@@ -600,6 +609,7 @@ type CommitArgs = {
   apiUrl: string;
   jitoUrl: string;
   minUsd: number;
+  edgeUsd: number;
   minFeePayerLamports: number;
   callsPerHour: number;
   maxCallsPerWallet: number;
@@ -640,7 +650,10 @@ async function commit(a: CommitArgs): Promise<void> {
       const known = await a.prices.load(mintsToPrice(overview));
       return {
         overview,
-        classification: classifyWallet(overview, known, { minUsd: a.minUsd }),
+        classification: classifyWallet(overview, known, {
+          minUsd: a.minUsd,
+          edgeUsd: a.edgeUsd,
+        }),
         unpriced: unpricedMovable(overview, known),
       };
     },

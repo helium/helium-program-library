@@ -121,7 +121,7 @@ export class RunSummary {
     this.destinationsOther += c.destinationsOther;
     if (c.walletCron) this.walletCrons++;
     this.delegationBots += c.delegationBots;
-    for (const s of c.signals) {
+    for (const s of c.status === "edge-case" ? c.signals : []) {
       if (s.kind === "token") tally(this.edgeTokens, s.mint, s.usd);
       else if (s.kind === "nft")
         tally(
@@ -134,7 +134,12 @@ export class RunSummary {
     for (const mint of c.unpricedMints) tally(this.unpriced, mint);
   }
 
-  render(meta: { input: string; minUsd: number; minLiquidity: number }) {
+  render(meta: {
+    input: string;
+    minUsd: number;
+    edgeUsd: number;
+    minLiquidity: number;
+  }) {
     const emailStatus = {
       "already-migrated": 0,
       "happy-path": 0,
@@ -161,9 +166,9 @@ export class RunSummary {
 
 Input: ${meta.input}
 Generated: ${new Date().toISOString()}
-Edge-case threshold: ${usd(meta.minUsd)}. Prices below ${usd(
-      meta.minLiquidity
-    )} liquidity are ignored.
+Value threshold: ${usd(meta.minUsd)}. Edge-case threshold: ${usd(
+      meta.edgeUsd
+    )}. Prices below ${usd(meta.minLiquidity)} liquidity are ignored.
 
 ## Magic wallets
 

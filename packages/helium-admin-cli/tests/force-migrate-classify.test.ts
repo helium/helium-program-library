@@ -17,6 +17,7 @@ import {
 } from "../src/force-migrate/overview";
 import { Price, PriceCache } from "../src/force-migrate/prices";
 import { csvField, RunSummary } from "../src/force-migrate/report";
+import { mintsToMove } from "../src/force-migrate/fees";
 
 const key = () => Keypair.generate().publicKey.toBase58();
 const OTHER_MINT = key();
@@ -125,6 +126,40 @@ describe("classifyWallet", () => {
       opts
     );
     expect(c.status).to.equal("happy-path");
+  });
+
+  it("moves off-path dust below edgeUsd without an edge case", () => {
+    const c = classifyWallet(
+      wallet({ tokens: [token(OTHER_MINT, 0.1)] }),
+      prices,
+      { minUsd: 0, edgeUsd: 1 }
+    );
+    expect(c.status).to.equal("happy-path");
+    expect(c.signals.map((s) => s.kind === "token" && s.mint)).to.deep.equal([
+      OTHER_MINT,
+    ]);
+    expect(mintsToMove(c).has(OTHER_MINT)).to.equal(true);
+  });
+
+  it("calls a token at edgeUsd an edge case", () => {
+    const c = classifyWallet(
+      wallet({ tokens: [token(OTHER_MINT, 0.2)] }),
+      prices,
+      { minUsd: 0, edgeUsd: 1 }
+    );
+    expect(c.status).to.equal("edge-case");
+  });
+
+  it("calls an off-path NFT an edge case whatever edgeUsd is", () => {
+    const c = classifyWallet(
+      wallet({ assets: [asset({ compressed: false })] }),
+      prices,
+      {
+        minUsd: 0,
+        edgeUsd: 1000,
+      }
+    );
+    expect(c.status).to.equal("edge-case");
   });
 
   it("flags a valuable token off the happy path, Token-2022 included", () => {
@@ -338,6 +373,7 @@ describe("report", () => {
     const md = summary.render({
       input: "in.csv",
       minUsd: 1,
+      edgeUsd: 1,
       minLiquidity: 1000,
     });
     expect(md).to.match(/\| Edge case \| 1 \|\n\| Read failed \| 1 \|/);

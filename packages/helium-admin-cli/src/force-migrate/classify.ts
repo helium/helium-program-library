@@ -85,6 +85,11 @@ export type Classification = {
 export type ClassifyOptions = {
   /** A holding below this USD value has no value. */
   minUsd: number;
+  /**
+   * An off-path token below this USD value still moves, but does not make
+   * the wallet an edge case. Defaults to minUsd.
+   */
+  edgeUsd?: number;
 };
 
 /** Worth something: above zero and at least minUsd. minUsd 0 means any value. */
@@ -113,15 +118,16 @@ export const mintsToPrice = (overview: WalletOverview): string[] => {
 /**
  * Sorts one Magic wallet into already migrated, happy path or edge case.
  *
- * Edge-case signals: a token off the happy path worth `minUsd` or more, and
- * an uncompressed NFT that is neither a hotspot nor a voting position.
+ * Signals: a token off the happy path worth `minUsd` or more, and an
+ * uncompressed NFT that is neither a hotspot nor a voting position.
  * Compressed non-hotspot NFTs are airdrop spam in practice, so they are only
- * counted.
+ * counted. A wallet is an edge case when it has an NFT signal or a token
+ * signal worth `edgeUsd` or more. Smaller token signals still move.
  */
 export const classifyWallet = (
   overview: WalletOverview,
   prices: Prices,
-  { minUsd }: ClassifyOptions
+  { minUsd, edgeUsd = minUsd }: ClassifyOptions
 ): Classification => {
   const positionMints = new Set(overview.positions.map((p) => p.mint));
   const nftMints = new Set(overview.assets.map((a) => a.id));
@@ -200,12 +206,11 @@ export const classifyWallet = (
     overview.welcomePacks.length > 0;
 
   return {
-    status:
-      signals.length > 0
-        ? "edge-case"
-        : hasValue
-          ? "happy-path"
-          : "already-migrated",
+    status: signals.some((s) => s.kind === "nft" || ofValue(s.usd, edgeUsd))
+      ? "edge-case"
+      : hasValue
+        ? "happy-path"
+        : "already-migrated",
     usd,
     hotspots,
     positions: overview.positions.length,
