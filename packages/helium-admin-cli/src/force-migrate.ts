@@ -206,8 +206,9 @@ export async function run(args: any = process.argv) {
     },
     minUsd: {
       type: "number",
-      describe: "A holding below this USD value has no value",
-      default: 1,
+      describe:
+        "A holding below this USD value has no value. 0 counts any value above zero",
+      default: 0,
     },
     minLiquidity: {
       type: "number",

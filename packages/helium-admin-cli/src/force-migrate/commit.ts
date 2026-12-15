@@ -9,7 +9,12 @@ import {
   RateLimited,
   shapeOf,
 } from "./calibrate";
-import { Classification, HAPPY_PATH_MINTS, SOL_MINT } from "./classify";
+import {
+  Classification,
+  HAPPY_PATH_MINTS,
+  ofValue,
+  SOL_MINT,
+} from "./classify";
 import { Destination } from "./destination";
 import { ExpressSession, SessionResult, SignFailure, vetTx } from "./express";
 import { mintsToMove, movableTokens } from "./fees";
@@ -125,7 +130,7 @@ export const pendingWork = (
 ): boolean => {
   if (c.walletCron || c.hotspots > 0 || c.positions > 0 || c.welcomePacks > 0)
     return true;
-  if (c.usd.sol >= minUsd) return true;
+  if (ofValue(c.usd.sol, minUsd)) return true;
   const movable = movableTokens(overview, mintsToMove(c));
   if (movable.length === 0) return false;
   const valued = new Set(
@@ -135,7 +140,8 @@ export const pendingWork = (
   );
   return (
     movable.some((t) => valued.has(t.mint)) ||
-    (c.usd.happyPath >= minUsd && movable.some((t) => !valued.has(t.mint)))
+    (ofValue(c.usd.happyPath, minUsd) &&
+      movable.some((t) => !valued.has(t.mint)))
   );
 };
 
@@ -278,155 +284,167 @@ export const migrateWallet = async (
     destination: destStr,
   });
 
-  let body: Record<string, unknown> | null = null;
-  for (let call = 1; ; call++) {
-    if (stop.reason) return skip("stopped");
-    if (call > deps.maxCallsPerWallet) return skip("call cap");
-    await deps.pacer.take();
-    if (stop.reason) return skip("stopped");
+  // Round 2 picks up value that reached the source after round 1 built its
+  // calls, such as rent refunded by a teardown. It starts from a fresh read.
+  let current = first;
+  let call = 0;
+  for (let round = 1; ; round++) {
+    let body: Record<string, unknown> | null = null;
+    for (;;) {
+      call += 1;
+      if (stop.reason) return skip("stopped");
+      if (call > deps.maxCallsPerWallet) return skip("call cap");
+      await deps.pacer.take();
+      if (stop.reason) return skip("stopped");
 
-    if (body === null) {
-      const { overview, classification } = first;
-      const hasHotspots =
-        overview.welcomePacks.length > 0 ||
-        overview.assets.some((a) => a.hotspot);
-      let keys: string[] = [];
-      if (hasHotspots) {
-        let fetched: string[] | EndpointError;
-        try {
-          fetched = await deps.entityKeys(ownerStr);
-        } catch (e) {
-          if (e instanceof RateLimited) {
-            stop.stop("rate-limited", deps.log);
-            return skip("rate-limited");
+      if (body === null) {
+        const { overview, classification } = current;
+        const hasHotspots =
+          overview.welcomePacks.length > 0 ||
+          overview.assets.some((a) => a.hotspot);
+        let keys: string[] = [];
+        if (hasHotspots) {
+          let fetched: string[] | EndpointError;
+          try {
+            fetched = await deps.entityKeys(ownerStr);
+          } catch (e) {
+            if (e instanceof RateLimited) {
+              stop.stop("rate-limited", deps.log);
+              return skip("rate-limited");
+            }
+            return fail(`hotspots: ${short(e)}`);
           }
-          return fail(`hotspots: ${short(e)}`);
+          if (!Array.isArray(fetched)) return fail(`hotspots ${fetched.code}`);
+          keys = fetched;
         }
-        if (!Array.isArray(fetched)) return fail(`hotspots ${fetched.code}`);
-        keys = fetched;
+        const moveMints = mintsToMove(classification);
+        body = migrateRequest(
+          {
+            owner: ownerStr,
+            overview,
+            moveMints,
+            shape: shapeOf(overview, moveMints),
+          },
+          keys,
+          destination
+        );
       }
-      const moveMints = mintsToMove(classification);
-      body = migrateRequest(
-        {
-          owner: ownerStr,
-          overview,
-          moveMints,
-          shape: shapeOf(overview, moveMints),
-        },
-        keys,
-        destination
-      );
-    }
 
-    let r: HttpResponse;
-    try {
-      r = await deps.migrate(body);
-    } catch (e) {
-      return fail(`migrate: ${short(e)}`);
-    }
-    if (isRateLimited(r)) {
-      stop.stop("rate-limited", deps.log);
-      return skip("rate-limited");
-    }
-    if (r.status !== 200) {
-      const err = errorOf(r);
-      return fail(`migrate ${err.code}`);
-    }
-    const data = r.data as MigrateResponse;
-    const decoded = decode(data);
-    if (decoded.kind === "bad") return fail(`response: ${decoded.reason}`);
-    const hasMore = data.hasMore === true && data.nextParams !== undefined;
+      let r: HttpResponse;
+      try {
+        r = await deps.migrate(body);
+      } catch (e) {
+        return fail(`migrate: ${short(e)}`);
+      }
+      if (isRateLimited(r)) {
+        stop.stop("rate-limited", deps.log);
+        return skip("rate-limited");
+      }
+      if (r.status !== 200) {
+        const err = errorOf(r);
+        return fail(`migrate ${err.code}`);
+      }
+      const data = r.data as MigrateResponse;
+      const decoded = decode(data);
+      if (decoded.kind === "bad") return fail(`response: ${decoded.reason}`);
+      const hasMore = data.hasMore === true && data.nextParams !== undefined;
 
-    if (decoded.txs.length > 0) {
-      for (const tx of decoded.txs) {
-        const vet = vetTx(tx, deps.feePayer, owner);
-        if (vet) return manual(`vet ${vet}`, destStr);
-      }
-      if (
-        !(await feePayerFunded(
-          deps.chain,
-          deps.feePayer,
-          deps.minFeePayerLamports
-        ))
-      ) {
-        stop.stop("fee payer below floor", deps.log);
-        return skip("fee payer below floor");
-      }
-      for (const tx of decoded.txs) {
-        let signed = await deps.express.signTx(session.session, tx);
-        if (signed?.kind === "auth") {
-          // A session can expire between paced calls: open a new one once.
-          const again = await deps.express.session(row.email, owner);
-          if (again.kind === "auth") {
-            stop.stop(`express auth at ${again.step}`, deps.log);
+      if (decoded.txs.length > 0) {
+        for (const tx of decoded.txs) {
+          const vet = vetTx(tx, deps.feePayer, owner);
+          if (vet) return manual(`vet ${vet}`, destStr);
+        }
+        if (
+          !(await feePayerFunded(
+            deps.chain,
+            deps.feePayer,
+            deps.minFeePayerLamports
+          ))
+        ) {
+          stop.stop("fee payer below floor", deps.log);
+          return skip("fee payer below floor");
+        }
+        for (const tx of decoded.txs) {
+          let signed = await deps.express.signTx(session.session, tx);
+          if (signed?.kind === "auth") {
+            // A session can expire between paced calls: open a new one once.
+            const again = await deps.express.session(row.email, owner);
+            if (again.kind === "auth") {
+              stop.stop(`express auth at ${again.step}`, deps.log);
+              return skip("express auth");
+            }
+            if (again.kind === "no-user" || again.kind === "wallet-mismatch")
+              return manual(`express ${again.kind}`, destStr);
+            if (again.kind === "error")
+              return fail(`express ${again.step} ${again.status}`);
+            session = again;
+            signed = await deps.express.signTx(session.session, tx);
+          }
+          if (signed?.kind === "auth") {
+            stop.stop("express auth at sign", deps.log);
             return skip("express auth");
           }
-          if (again.kind === "no-user" || again.kind === "wallet-mismatch")
-            return manual(`express ${again.kind}`, destStr);
-          if (again.kind === "error")
-            return fail(`express ${again.step} ${again.status}`);
-          session = again;
-          signed = await deps.express.signTx(session.session, tx);
+          if (signed) return fail(`sign ${signed.kind}`);
         }
-        if (signed?.kind === "auth") {
-          stop.stop("express auth at sign", deps.log);
-          return skip("express auth");
-        }
-        if (signed) return fail(`sign ${signed.kind}`);
+        const outcome = await sendAndConfirm(
+          deps.chain,
+          decoded.txs,
+          decoded.route!,
+          deps.sendOptions
+        );
+        deps.log.append({
+          event: "bundle",
+          owner: ownerStr,
+          destination: destStr,
+          call,
+          txs: decoded.txs.length,
+          outcome: outcome.kind,
+          signatures: "signatures" in outcome ? outcome.signatures : [],
+          error:
+            "error" in outcome
+              ? outcome.error
+              : "message" in outcome
+                ? outcome.message
+                : undefined,
+          hasMore,
+        });
+        if (outcome.kind !== "landed") return fail(`send ${outcome.kind}`);
       }
-      const outcome = await sendAndConfirm(
-        deps.chain,
-        decoded.txs,
-        decoded.route!,
-        deps.sendOptions
-      );
-      deps.log.append({
-        event: "bundle",
-        owner: ownerStr,
-        destination: destStr,
-        call,
-        txs: decoded.txs.length,
-        outcome: outcome.kind,
-        signatures: "signatures" in outcome ? outcome.signatures : [],
-        error:
-          "error" in outcome
-            ? outcome.error
-            : "message" in outcome
-              ? outcome.message
-              : undefined,
-        hasMore,
-      });
-      if (outcome.kind !== "landed") return fail(`send ${outcome.kind}`);
-    }
 
-    if (!hasMore) break;
-    // The endpoint lists what is left. Our wallets stay pinned.
-    body = {
-      ...data.nextParams,
-      sourceWallet: ownerStr,
-      destinationWallet: destStr,
-    };
-  }
-
-  // Indexers can lag the chain: read again a few times before calling it.
-  for (let read = 1; ; read++) {
-    let after: Assessment;
-    try {
-      after = await deps.assess(owner);
-    } catch (e) {
-      return fail(`final read: ${short(e)}`);
-    }
-    if (!pending(after, deps.minUsd)) {
-      const rest = leftovers(after.overview, after.classification);
-      if (rest) deps.manual({ line: row.line, owner: ownerStr, reason: rest });
-      return {
-        outcome: "migrated",
-        destination: destStr,
-        reason: rest ?? undefined,
+      if (!hasMore) break;
+      // The endpoint lists what is left. Our wallets stay pinned.
+      body = {
+        ...data.nextParams,
+        sourceWallet: ownerStr,
+        destinationWallet: destStr,
       };
     }
-    if (read >= deps.settleReads) return fail("work left after the last call");
-    await deps.sleep(deps.settleMs);
+
+    // Indexers can lag the chain: read again a few times before calling it.
+    for (let read = 1; ; read++) {
+      let after: Assessment;
+      try {
+        after = await deps.assess(owner);
+      } catch (e) {
+        return fail(`final read: ${short(e)}`);
+      }
+      if (!pending(after, deps.minUsd)) {
+        const rest = leftovers(after.overview, after.classification);
+        if (rest)
+          deps.manual({ line: row.line, owner: ownerStr, reason: rest });
+        return {
+          outcome: "migrated",
+          destination: destStr,
+          reason: rest ?? undefined,
+        };
+      }
+      if (read >= deps.settleReads) {
+        if (round >= 2) return fail("work left after the last call");
+        current = after;
+        break;
+      }
+      await deps.sleep(deps.settleMs);
+    }
   }
 };
 

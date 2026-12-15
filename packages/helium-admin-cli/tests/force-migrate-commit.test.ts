@@ -126,6 +126,7 @@ class World {
   routes: string[] = [];
   balance = 10 * LAMPORTS_PER_SOL;
   landOnSend = true;
+  afterLand: (w: Wallet) => void = () => undefined;
   events: RunEvent[] = [];
   manual: ManualEntry[] = [];
   dest = Keypair.generate().publicKey;
@@ -153,7 +154,10 @@ class World {
       const tx = VersionedTransaction.deserialize(Buffer.from(r, "base64"));
       const source = tx.message.staticAccountKeys[1].toBase58();
       const w = this.wallets.get(source);
-      if (w) w.state = empty();
+      if (w) {
+        w.state = empty();
+        this.afterLand(w);
+      }
     }
   }
 
@@ -540,12 +544,38 @@ describe("runCommit", () => {
     const world = new World();
     world.landOnSend = false;
     const row = world.add(funded());
-    world.replies(row.magicWallet, () => response([]));
+    world.replies(
+      row.magicWallet,
+      () => response([]),
+      () => response([])
+    );
     const { counts } = await run(world, [row]);
     expect(counts.failed).to.equal(1);
+    expect(world.bodies).to.have.length(2);
     expect(world.walletEvents()[0].reason).to.equal(
       "work left after the last call"
     );
+  });
+
+  it("runs a second round from a fresh read for SOL refunded after round 1", async () => {
+    const world = new World();
+    const row = world.add(funded());
+    let lands = 0;
+    world.afterLand = (w) => {
+      if (++lands === 1)
+        w.state = { ...empty(), lamports: 2039280 as Lamports };
+    };
+    world.replies(
+      row.magicWallet,
+      () => response([endpointTx(row.magicWallet)]),
+      () => response([endpointTx(row.magicWallet)])
+    );
+    const { counts } = await run(world, [row], { minUsd: 0 });
+    expect(counts.migrated).to.equal(1);
+    expect(world.bodies).to.have.length(2);
+    expect(world.bodies[1].tokens).to.deep.equal([
+      { mint: SOL_MINT, amount: "2039280" },
+    ]);
   });
 
   it("skips every wallet once stopped", async () => {
@@ -565,6 +595,13 @@ describe("pendingWork", () => {
   it("ignores dust below minUsd", () => {
     const o = { ...empty(), lamports: 1000 as Lamports, tokens: [hnt(0.1)] };
     expect(pendingWork(o, c(o), 1)).to.equal(false);
+  });
+
+  it("treats $0 as any value above zero, not as always pending", () => {
+    const c0 = (o: WalletOverview) => classifyWallet(o, prices, { minUsd: 0 });
+    const dust = { ...empty(), lamports: 1 as Lamports };
+    expect(pendingWork(empty(), c0(empty()), 0)).to.equal(false);
+    expect(pendingWork(dust, c0(dust), 0)).to.equal(true);
   });
 
   it("counts SOL and happy-path tokens of value", () => {

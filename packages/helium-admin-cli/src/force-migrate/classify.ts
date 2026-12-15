@@ -87,6 +87,10 @@ export type ClassifyOptions = {
   minUsd: number;
 };
 
+/** Worth something: above zero and at least minUsd. minUsd 0 means any value. */
+export const ofValue = (usd: number, minUsd: number) =>
+  usd > 0 && usd >= minUsd;
+
 const tokenUsd = (t: TokenHolding, prices: Prices): number | undefined => {
   const price = prices.get(t.mint);
   return price && (Number(t.amount) / 10 ** t.decimals) * price.usd;
@@ -146,7 +150,7 @@ export const classifyWallet = (
       if (!token.frozen) usd.happyPath += value;
     } else {
       usd.other += value;
-      if (value >= minUsd) {
+      if (ofValue(value, minUsd)) {
         signals.push({
           kind: "token",
           mint: token.mint,
@@ -155,7 +159,7 @@ export const classifyWallet = (
         });
       }
     }
-    if (!token.frozen && value >= minUsd) movableTokenOfValue = true;
+    if (!token.frozen && ofValue(value, minUsd)) movableTokenOfValue = true;
   }
   usd.total = usd.sol + usd.happyPath + usd.other;
 
@@ -189,7 +193,7 @@ export const classifyWallet = (
   // keeps paying the hotspot's destination or new owner, so it stays.
   const hasValue =
     walletCron ||
-    usd.sol >= minUsd ||
+    ofValue(usd.sol, minUsd) ||
     movableTokenOfValue ||
     hotspots > 0 ||
     overview.positions.length > 0 ||
