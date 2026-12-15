@@ -42,7 +42,7 @@ import {
 } from "./force-migrate/calibrate";
 import {
   CommitDeps,
-  dryRunClassification,
+  dryRunReading,
   Pacer,
   unpricedMovable,
   runCommit,
@@ -449,13 +449,20 @@ export async function run(args: any = process.argv) {
   };
   const classifyForDryRun = (
     overview: WalletOverview,
-    known: Prices
-  ): Classification => {
+    known: Prices,
+    solBelowRent: boolean
+  ): { classification: Classification; leftovers?: string } => {
     try {
-      return dryRunClassification(overview, known, {
-        minUsd: argv.minUsd,
-        edgeUsd: argv.edgeUsd,
-      });
+      const reading = dryRunReading(
+        overview,
+        known,
+        { minUsd: argv.minUsd, edgeUsd: argv.edgeUsd },
+        solBelowRent
+      );
+      return {
+        classification: reading.classification,
+        leftovers: reading.leftovers ?? undefined,
+      };
     } catch (e) {
       console.error(e instanceof Error ? e.message : String(e));
       process.exit(1);
@@ -488,7 +495,13 @@ export async function run(args: any = process.argv) {
           ? {
               ...report,
               privy: privyResult,
-              classification: classifyForDryRun(report.overview, known),
+              // Only an existing World wallet can hold rent already.
+              ...classifyForDryRun(
+                report.overview,
+                known,
+                privyResult?.kind !== "existing" &&
+                  report.overview.lamports < rent(0)
+              ),
             }
           : { ...report, privy: privyResult };
       summary.add(row);
@@ -499,7 +512,10 @@ export async function run(args: any = process.argv) {
           report.overview,
           row.classification
         );
-        if (row.classification.status !== "already-migrated") {
+        if (
+          row.classification.status !== "already-migrated" &&
+          row.classification.status !== "manual"
+        ) {
           sampler.offer(
             row.magicWallet,
             report.overview,

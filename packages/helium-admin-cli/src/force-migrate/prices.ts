@@ -72,7 +72,8 @@ export const jupiterPriceFetcher =
   };
 
 /**
- * Asks for each mint once. A price below `minLiquidity` is dropped, because
+ * Asks for each mint until the price source returns it; a mint the response
+ * leaves out is asked again on every load. A price below `minLiquidity` is dropped, because
  * a spam token can quote any price from an empty pool.
  */
 export class PriceCache {

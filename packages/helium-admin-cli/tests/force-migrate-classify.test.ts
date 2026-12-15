@@ -418,6 +418,17 @@ describe("classifyWallet, movable value", () => {
     expect(c.status).to.equal("already-migrated");
   });
 
+  it("does not count a frozen ATA of value as movable value", () => {
+    const c = classifyWallet(
+      wallet({
+        tokens: [token(HNT_MINT.toBase58(), 100, { frozen: true })],
+      }),
+      prices,
+      edge
+    );
+    expect(c.status).to.equal("already-migrated");
+  });
+
   it("calls a non-associated HNT account already migrated", () => {
     const c = classifyWallet(
       wallet({

@@ -1,4 +1,4 @@
-import { HAPPY_PATH_MINTS, Classification } from "./classify";
+import { HAPPY_PATH_MINTS, Classification, SOL_MINT } from "./classify";
 import { HNT_MINT } from "@helium/spl-utils";
 import { Lamports, preTaskUrl, TokenHolding, WalletOverview } from "./overview";
 import { PrivyResult } from "./privy";
@@ -252,7 +252,10 @@ export const mintsToMove = (classification: Classification): Set<string> => {
 
 /**
  * The token accounts a migrate call moves: classic SPL, the owner's ATA,
- * unfrozen, nonzero, not a position, and a listed mint.
+ * unfrozen, nonzero, not a position, not wrapped SOL, and a listed mint. The
+ * endpoint keeps the first entry per mint and moves SOL_MINT as native
+ * lamports, so a wrapped SOL entry would replace the native amount: wrapped
+ * SOL stays behind as a leftover.
  */
 export const movableTokens = (
   overview: WalletOverview,
@@ -265,6 +268,7 @@ export const movableTokens = (
       tk.associated &&
       !tk.frozen &&
       tk.amount !== "0" &&
+      tk.mint !== SOL_MINT &&
       !positionMints.has(tk.mint) &&
       moveMints.has(tk.mint)
   );
@@ -684,7 +688,11 @@ export class FeeRun {
     overview: WalletOverview,
     classification: Classification
   ): void {
-    if (classification.status === "already-migrated") return;
+    if (
+      classification.status === "already-migrated" ||
+      classification.status === "manual"
+    )
+      return;
     const { run } = this;
     let atas = run.destinationAtas.get(email);
     if (!atas) run.destinationAtas.set(email, (atas = new Set()));

@@ -138,10 +138,7 @@ export const pendingWork = (
   if (c.walletCron || c.hotspots > 0 || c.positions > 0 || c.welcomePacks > 0)
     return true;
   if (solMovable && ofValue(c.usd.sol, minUsd)) return true;
-  // migrateRequest never lists wrapped SOL.
-  const movable = movableTokens(overview, mintsToMove(c)).filter(
-    (t) => t.mint !== SOL_MINT
-  );
+  const movable = movableTokens(overview, mintsToMove(c));
   if (movable.length === 0) return false;
   const valued = new Set(
     c.signals.flatMap((s) =>
@@ -194,6 +191,31 @@ export const dryRunClassification = (
   return unpriced.length > 0 && c.status === "already-migrated"
     ? { ...c, status: "happy-path" }
     : c;
+};
+
+/**
+ * The dry run's reading of a wallet, ended as the commit run ends it: the
+ * leftovers the endpoint leaves behind, and status manual when they are the
+ * only work. Throws as dryRunClassification does.
+ */
+export const dryRunReading = (
+  overview: WalletOverview,
+  prices: Prices,
+  options: ClassifyOptions,
+  /** The destination would be created and the SOL is below 0-byte rent. */
+  solBelowRent = false
+): { classification: Classification; leftovers: string | null } => {
+  const c = dryRunClassification(overview, prices, options);
+  const rest = leftovers(overview, c, solBelowRent);
+  const onlyLeftovers =
+    rest !== null &&
+    c.status !== "edge-case" &&
+    unpricedMovable(overview, prices).length === 0 &&
+    !pendingWork(overview, c, options.minUsd, !solBelowRent);
+  return {
+    classification: onlyLeftovers ? { ...c, status: "manual" } : c,
+    leftovers: rest,
+  };
 };
 
 /** pendingWork, plus any movable happy-path token without a price. */
@@ -315,7 +337,9 @@ export const migrateWallet = async (
     return rest ? manual(rest) : { outcome: "already-migrated" };
   }
 
-  // Express first: a row that ends on the manual list creates no Privy user.
+  // Express first: a row that Express sends to the manual list creates no
+  // Privy user. A row whose only work is SOL below a new destination's rent
+  // does create its Privy destination before it goes to the manual list.
   const firstSession = opened(await deps.express.session(row.email, owner));
   if ("outcome" in firstSession) return firstSession;
   let session = firstSession;
@@ -505,6 +529,12 @@ export const migrateWallet = async (
         after = await deps.assess(owner);
       } catch (e) {
         return fail(`final read: ${short(e)}`);
+      }
+      // A closed source ATA can refund its rent to the destination.
+      try {
+        destLamports = await deps.chain.lamports(destination);
+      } catch (e) {
+        return fail(`destination balance: ${short(e)}`);
       }
       if (!pending(after, deps.minUsd, solMovable(after))) {
         const rest = leftovers(

@@ -58,6 +58,25 @@ describe("RunLog", () => {
     );
   });
 
+  it("redacts an email inside a string in an array", () => {
+    const m = memory();
+    const log = new RunLog("run.jsonl", "run-1", m.write, fixed);
+    log.append({
+      event: "bundle",
+      owner: "Src",
+      destination: "Dst",
+      call: 1,
+      txs: 1,
+      outcome: "landed",
+      signatures: ["sig for a@b.com"],
+      hasMore: false,
+    });
+    expect(m.lines[0]).not.to.include("@");
+    expect(JSON.parse(m.lines[0]).signatures).to.deep.equal([
+      "sig for [redacted]",
+    ]);
+  });
+
   it("keeps the line valid JSON when an email sits inside quotes", () => {
     const m = memory();
     const log = new RunLog("run.jsonl", "run-1", m.write, fixed);

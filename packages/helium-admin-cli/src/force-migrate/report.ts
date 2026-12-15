@@ -6,7 +6,14 @@ export type ReportRow = {
   email: string;
   magicWallet: string;
   privy?: PrivyResult;
-} & ({ classification: Classification } | { error: string });
+} & (
+  | {
+      classification: Classification;
+      /** What the migrate endpoint would leave behind, as manual.csv words it. */
+      leftovers?: string;
+    }
+  | { error: string }
+);
 
 /**
  * Quotes a CSV field when it needs it. A field that a spreadsheet would read
@@ -58,7 +65,8 @@ export const edgeCaseCsvLine = (
 const STATUS_RANK: Record<WalletStatus, number> = {
   "already-migrated": 0,
   "happy-path": 1,
-  "edge-case": 2,
+  manual: 2,
+  "edge-case": 3,
 };
 
 type MintTally = { holders: number; usd: number };
@@ -78,7 +86,10 @@ export class RunSummary {
     "already-migrated": 0,
     "happy-path": 0,
     "edge-case": 0,
+    manual: 0,
   };
+  /** Wallets the migrate endpoint would leave holdings in. */
+  withLeftovers = 0;
   readonly usd = { sol: 0, happyPath: 0, other: 0 };
   hotspots = 0;
   positions = 0;
@@ -95,6 +106,7 @@ export class RunSummary {
   private readonly edgeTokens = new Map<string, MintTally>();
   private readonly edgeCollections = new Map<string, MintTally>();
   private readonly unpriced = new Map<string, MintTally>();
+  private readonly leftoverKinds = new Map<string, MintTally>();
 
   add(row: ReportRow): void {
     this.wallets++;
@@ -132,6 +144,11 @@ export class RunSummary {
         );
     }
     for (const mint of c.unpricedMints) tally(this.unpriced, mint);
+    if (row.leftovers) {
+      this.withLeftovers++;
+      for (const part of row.leftovers.replace(/^leftovers: /, "").split(", "))
+        tally(this.leftoverKinds, part.replace(/^\d+ /, ""));
+    }
   }
 
   render(meta: {
@@ -144,6 +161,7 @@ export class RunSummary {
       "already-migrated": 0,
       "happy-path": 0,
       "edge-case": 0,
+      manual: 0,
     };
     for (const s of this.emails.values()) emailStatus[s]++;
     const top = (map: Map<string, MintTally>, withUsd: boolean, n = 25) => {
@@ -178,6 +196,7 @@ Value threshold: ${usd(meta.minUsd)}. Edge-case threshold: ${usd(
 | Happy path | ${this.byStatus["happy-path"]} |
 | Edge case | ${this.byStatus["edge-case"]} |
 | Read failed | ${this.errors} |
+| Manual (leftovers only) | ${this.byStatus.manual} |
 | **Total** | **${this.wallets}** |
 
 ## Emails
@@ -190,6 +209,7 @@ An email takes the worst status of its Magic wallets.
 | Happy path | ${emailStatus["happy-path"]} |
 | Edge case | ${emailStatus["edge-case"]} |
 | With a failed read | ${this.errorEmails.size} |
+| Manual (leftovers only) | ${emailStatus.manual} |
 
 ## Value held
 
@@ -213,6 +233,11 @@ An email takes the worst status of its Magic wallets.
 | Wallets with a queued wallet-claim cron (torn down) | ${this.walletCrons} |
 | Delegation claim bots (follow the position) | ${this.delegationBots} |
 
+## Manual after move (leftovers)
+
+${this.withLeftovers} wallets keep holdings the migrate endpoint cannot move. The commit run lists them in manual.csv.
+
+${top(this.leftoverKinds, false)}
 ## Edge-case tokens
 
 ${top(this.edgeTokens, true)}

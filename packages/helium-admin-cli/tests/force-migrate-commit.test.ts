@@ -14,6 +14,7 @@ import { classifyWallet, SOL_MINT } from "../src/force-migrate/classify";
 import {
   CommitDeps,
   dryRunClassification,
+  dryRunReading,
   leftovers,
   ManualEntry,
   Pacer,
@@ -691,6 +692,37 @@ describe("wrapped SOL", () => {
     expect(world.manual[0].reason).to.equal("leftovers: 1 wsol");
     expect(world.bodies).to.deep.equal([]);
   });
+
+  it("reads a WSOL-only wallet as manual in the dry run and in commit", async () => {
+    const overview = { ...empty(), tokens: [wsol(5 * LAMPORTS_PER_SOL)] };
+    const options = { minUsd: 0, edgeUsd: 1 };
+    expect(classifyWallet(overview, prices, options).status).to.equal(
+      "already-migrated"
+    );
+    const dry = dryRunReading(overview, prices, options);
+    expect(dry.classification.status).to.equal("manual");
+    expect(dry.leftovers).to.equal("leftovers: 1 wsol");
+
+    const world = new World();
+    const row = world.add(overview);
+    let sessions = 0;
+    const deps = world.deps({ minUsd: 0 });
+    const { counts } = await run(world, [row], {
+      minUsd: 0,
+      express: {
+        ...deps.express,
+        session: (email: string, expected: PublicKey) => {
+          sessions += 1;
+          return deps.express.session(email, expected);
+        },
+      },
+    });
+    expect(counts.manual).to.equal(1);
+    expect(world.manual.map((m) => m.reason)).to.deep.equal([dry.leftovers]);
+    expect(sessions).to.equal(0);
+    expect(world.destinationCalls).to.deep.equal([]);
+    expect(world.bodies).to.deep.equal([]);
+  });
 });
 
 describe("SOL below the destination's rent", () => {
@@ -728,6 +760,98 @@ describe("SOL below the destination's rent", () => {
     expect(world.bodies).to.deep.equal([]);
   });
 
+  it("moves SOL in round 2 once a closed ATA funds the destination", async () => {
+    const world = new World();
+    const row = world.add({
+      ...empty(),
+      lamports: 5000 as Lamports,
+      tokens: [hnt(10)],
+    });
+    let landed = false;
+    world.afterLand = (w) => {
+      if (landed) return;
+      landed = true;
+      w.state = { ...empty(), lamports: 5000 as Lamports };
+    };
+    world.replies(
+      row.magicWallet,
+      () => response([endpointTx(row.magicWallet)]),
+      () => response([endpointTx(row.magicWallet)])
+    );
+    const { counts } = await run(world, [row], {
+      minUsd: 0,
+      chain: {
+        ...world.chain(),
+        lamports: async (key: PublicKey) =>
+          key.equals(world.dest)
+            ? landed
+              ? 2_039_280
+              : 0
+            : 10 * LAMPORTS_PER_SOL,
+      },
+    });
+    expect(counts.migrated).to.equal(1);
+    expect(world.manual).to.deep.equal([]);
+    expect(world.bodies).to.have.length(2);
+    expect(world.bodies[1].tokens).to.deep.equal([
+      { mint: SOL_MINT, amount: "5000" },
+    ]);
+  });
+
+  it("lists SOL dust left after the move when the destination stays empty", async () => {
+    const world = new World();
+    const row = world.add({
+      ...empty(),
+      lamports: 5000 as Lamports,
+      tokens: [hnt(10)],
+    });
+    world.afterLand = (w) => {
+      w.state = { ...empty(), lamports: 5000 as Lamports };
+    };
+    world.replies(row.magicWallet, () =>
+      response([endpointTx(row.magicWallet)])
+    );
+    const { counts } = await run(world, [row], freshDestination(world));
+    expect(counts.migrated).to.equal(1);
+    expect(world.manual.map((m) => m.reason)).to.deep.equal([
+      "leftovers: 1 sol-below-rent",
+    ]);
+    expect(world.bodies).to.have.length(1);
+  });
+
+  it("does not list SOL dust below minUsd left with a funded destination", async () => {
+    const world = new World();
+    const row = world.add(funded());
+    world.afterLand = (w) => {
+      w.state = { ...empty(), lamports: 5000 as Lamports };
+    };
+    world.replies(row.magicWallet, () =>
+      response([endpointTx(row.magicWallet)])
+    );
+    const { counts } = await run(world, [row]);
+    expect(counts.migrated).to.equal(1);
+    expect(world.manual).to.deep.equal([]);
+  });
+
+  it("fails the wallet with no migrate call when the destination balance read fails", async () => {
+    const world = new World();
+    const row = world.add(funded());
+    const { counts } = await run(world, [row], {
+      chain: {
+        ...world.chain(),
+        lamports: async (key: PublicKey) => {
+          if (key.equals(world.dest)) throw new Error("rpc down");
+          return 10 * LAMPORTS_PER_SOL;
+        },
+      },
+    });
+    expect(counts.failed).to.equal(1);
+    expect(world.walletEvents()[0].reason).to.equal(
+      "destination balance: rpc down"
+    );
+    expect(world.bodies).to.deep.equal([]);
+  });
+
   it("still moves SOL dust to a destination that holds rent", async () => {
     const world = new World();
     const row = world.add({ ...empty(), lamports: 5000 as Lamports });
@@ -755,6 +879,24 @@ describe("leftovers", () => {
     };
     const c = classifyWallet(overview, prices, { minUsd: 1 });
     expect(leftovers(overview, c)).to.equal("leftovers: 2 happy-not-movable");
+  });
+
+  it("skips position mints and zero-amount tokens", () => {
+    const position = hnt(1, { associated: false });
+    const overview: WalletOverview = {
+      ...empty(),
+      tokens: [position, wsol(0), hnt(0, { associated: false })],
+      positions: [
+        {
+          position: Keypair.generate().publicKey.toBase58(),
+          mint: position.mint,
+          registrar: Keypair.generate().publicKey.toBase58(),
+          amountDepositedNative: "1",
+        },
+      ],
+    };
+    const c = classifyWallet(overview, prices, { minUsd: 1 });
+    expect(leftovers(overview, c)).to.equal(null);
   });
 
   it("puts a wallet with only a frozen HNT account on the manual list", async () => {

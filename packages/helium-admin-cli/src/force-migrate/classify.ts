@@ -12,7 +12,10 @@ import {
 export const USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 export const SOL_MINT = NATIVE_MINT.toBase58();
 
-/** Fungible mints on the Helium happy path. Wrapped SOL counts as SOL. */
+/**
+ * Fungible mints on the Helium happy path. Wrapped SOL is listed so it gets a
+ * price, but no migrate call moves it: it stays behind as a leftover.
+ */
 export const HAPPY_PATH_MINTS: ReadonlySet<string> = new Set([
   SOL_MINT,
   HNT_MINT.toBase58(),
@@ -35,7 +38,15 @@ export const HELIUM_NFT_COLLECTIONS: ReadonlySet<string> = new Set([
   HELIUM_MOBILE_SUBSCRIBER_COLLECTION,
 ]);
 
-export type WalletStatus = "already-migrated" | "happy-path" | "edge-case";
+/**
+ * manual: set only by the dry run, for a wallet whose only work is holdings
+ * the migrate endpoint leaves behind. The commit run lists it as manual.
+ */
+export type WalletStatus =
+  | "already-migrated"
+  | "happy-path"
+  | "edge-case"
+  | "manual";
 
 export type EdgeCaseSignal =
   | { kind: "token"; mint: string; program: TokenProgram; usd: number }
@@ -171,6 +182,7 @@ export const classifyWallet = (
       token.program === "spl-token" &&
       token.associated &&
       !token.frozen &&
+      token.mint !== SOL_MINT &&
       ofValue(value, minUsd)
     )
       movableTokenOfValue = true;
