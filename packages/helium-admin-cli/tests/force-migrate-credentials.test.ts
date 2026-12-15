@@ -2,7 +2,10 @@ import { expect } from "chai";
 import fs from "fs";
 import os from "os";
 import path from "path";
-import { parseCommitCredentials } from "../src/force-migrate/credentials";
+import {
+  parseCommitCredentials,
+  readPrivyCredentials,
+} from "../src/force-migrate/credentials";
 
 const serviceAccount = {
   project_id: "helium-mobile",
@@ -96,5 +99,30 @@ describe("parseCommitCredentials", () => {
       kind: "missing",
       problems: ["GOOGLE_APPLICATION_CREDENTIALS cannot be read as JSON"],
     });
+  });
+});
+
+describe("readPrivyCredentials", () => {
+  it("accepts the NEXT_PUBLIC_ names", () => {
+    expect(
+      readPrivyCredentials({
+        NEXT_PUBLIC_PRIVY_APP_ID: "app",
+        NEXT_PUBLIC_PRIVY_APP_SECRET: "secret",
+      })
+    ).to.deep.equal({ appId: "app", appSecret: "secret" });
+  });
+
+  it("is undefined when one value is missing", () => {
+    expect(readPrivyCredentials({ PRIVY_APP_ID: "app" })).to.equal(undefined);
+  });
+
+  it("lets the commit run read the NEXT_PUBLIC_ names", () => {
+    const { PRIVY_APP_ID, PRIVY_APP_SECRET, ...env } = fullEnv();
+    const result = parseCommitCredentials({
+      ...env,
+      NEXT_PUBLIC_PRIVY_APP_ID: PRIVY_APP_ID,
+      NEXT_PUBLIC_PRIVY_APP_SECRET: PRIVY_APP_SECRET,
+    });
+    expect(result.kind).to.equal("ok");
   });
 });

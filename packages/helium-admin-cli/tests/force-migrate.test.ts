@@ -68,6 +68,23 @@ describe("parseMagicWalletCsv", () => {
     expect(rows).to.have.length(1);
   });
 
+  it("reports the file line when a blank line comes first", () => {
+    const { rejected } = parseMagicWalletCsv(
+      csv("", "x@example.com,X,notakey,1")
+    );
+
+    expect(rejected).to.deep.equal([
+      { line: 3, reason: "not a public key: notakey" },
+    ]);
+  });
+
+  it("rejects a row with no email", () => {
+    const { rows, rejected } = parseMagicWalletCsv(csv(`,X,${a},1`));
+
+    expect(rows).to.deep.equal([]);
+    expect(rejected).to.deep.equal([{ line: 2, reason: "no email" }]);
+  });
+
   it("refuses a file without the required columns", () => {
     expect(() => parseMagicWalletCsv("email,tier\nx@example.com,1")).to.throw(
       "magic_wallet_addresses"
@@ -93,5 +110,25 @@ describe("isInsideGitWorkTree", () => {
     fs.mkdirSync(nested);
 
     expect(isInsideGitWorkTree(nested)).to.equal(true);
+  });
+
+  it("is true for a path inside this repository that does not exist yet", () => {
+    expect(
+      isInsideGitWorkTree(path.join(__dirname, "no-such", "dir"))
+    ).to.equal(true);
+  });
+
+  it("is false for a path under a temporary directory that does not exist yet", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "force-migrate-"));
+
+    expect(isInsideGitWorkTree(path.join(dir, "a", "b"))).to.equal(false);
+  });
+
+  it("is true when git cannot check the path", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "force-migrate-"));
+    const file = path.join(dir, "file");
+    fs.writeFileSync(file, "");
+
+    expect(isInsideGitWorkTree(path.join(file, "out"))).to.equal(true);
   });
 });

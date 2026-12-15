@@ -404,3 +404,46 @@ describe("isHotspotAsset", () => {
     ).to.equal(false);
   });
 });
+
+describe("classifyWallet, movable value", () => {
+  const edge = { minUsd: 0, edgeUsd: 1 };
+
+  it("calls a Token-2022 balance below the edge already migrated", () => {
+    const t22 = key();
+    const c = classifyWallet(
+      wallet({ tokens: [token(t22, 1, { program: "spl-token-2022" })] }),
+      new Map([...prices, [t22, { usd: 0.5, liquidity: 1e6 }]]),
+      edge
+    );
+    expect(c.status).to.equal("already-migrated");
+  });
+
+  it("calls a non-associated HNT account already migrated", () => {
+    const c = classifyWallet(
+      wallet({
+        tokens: [token(HNT_MINT.toBase58(), 100, { associated: false })],
+      }),
+      prices,
+      edge
+    );
+    expect(c.status).to.equal("already-migrated");
+  });
+});
+
+describe("PriceCache, omitted mints", () => {
+  it("asks again for a mint the fetcher omitted", async () => {
+    let calls = 0;
+    const cache = new PriceCache(async () => {
+      calls++;
+      return calls === 1
+        ? new Map()
+        : new Map([[SOL_MINT, { usd: 100, liquidity: 1e9 }]]);
+    }, 1000);
+
+    await cache.load([SOL_MINT]);
+    const second = await cache.load([SOL_MINT]);
+
+    expect(calls).to.equal(2);
+    expect(second.has(SOL_MINT)).to.equal(true);
+  });
+});

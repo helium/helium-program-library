@@ -78,10 +78,8 @@ export const privyRestLookup =
   };
 
 /** Without credentials every email is unknown and costs assume a new wallet. */
-export const noPrivyLookup: PrivyLookup = async () => ({
-  kind: "unknown",
-  reason: "no Privy credentials",
-});
+export const noPrivyLookup: PrivyLookup = () =>
+  Promise.resolve({ kind: "unknown", reason: "no Privy credentials" });
 
 /** One lookup per email, lowercased, as the client signs in with it. */
 export class PrivyCache {

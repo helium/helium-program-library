@@ -1,15 +1,18 @@
 import { expect } from "chai";
 import {
+  Connection,
   Keypair,
   SystemProgram,
   TransactionMessage,
   VersionedTransaction,
 } from "@solana/web3.js";
+import axios from "axios";
 import bs58 from "bs58";
 import {
   Chain,
   SigStatus,
   feePayerFunded,
+  rpcChain,
   sendAndConfirm,
 } from "../src/force-migrate/send";
 
@@ -53,6 +56,7 @@ class FakeChain implements Chain {
   async sendBundle(txs: string[]) {
     if (this.bundleError) throw new Error(this.bundleError);
     this.bundles.push(txs);
+    return `bundle-${this.bundles.length}`;
   }
   async sendTransaction(tx: string) {
     this.sent.push(tx);
@@ -94,7 +98,11 @@ describe("sendAndConfirm", () => {
     const chain = new FakeChain();
     const txs = [signedTx(1), signedTx(2), signedTx(3)];
     const r = await sendAndConfirm(chain, txs, "bundle", opts);
-    expect(r.kind).to.equal("landed");
+    expect(r).to.deep.equal({
+      kind: "landed",
+      signatures: txs.map(sigOf),
+      bundleId: "bundle-1",
+    });
     expect(chain.sent).to.deep.equal([]);
     expect(chain.bundles[0]).to.deep.equal(
       txs.map((t) => Buffer.from(t.serialize()).toString("base64"))
@@ -133,6 +141,7 @@ describe("sendAndConfirm", () => {
       signatures: txs.map(sigOf),
       index: 1,
       error: JSON.stringify({ InstructionError: [0, "Custom"] }),
+      bundleId: "bundle-1",
     });
   });
 
@@ -151,13 +160,10 @@ describe("sendAndConfirm", () => {
   it("reports a send the block engine refused", async () => {
     const chain = new FakeChain();
     chain.bundleError = "bundle rejected: x".repeat(50);
-    const r = await sendAndConfirm(
-      chain,
-      [signedTx(1), signedTx(2)],
-      "bundle",
-      opts
-    );
+    const txs = [signedTx(1), signedTx(2)];
+    const r = await sendAndConfirm(chain, txs, "bundle", opts);
     expect(r.kind).to.equal("send-error");
+    expect(r.signatures).to.deep.equal(txs.map(sigOf));
     if (r.kind === "send-error") expect(r.message.length).to.be.at.most(200);
   });
 
@@ -169,14 +175,11 @@ describe("sendAndConfirm", () => {
         instructions: [],
       }).compileToV0Message()
     );
-    const r = await sendAndConfirm(
-      new FakeChain(),
-      [signedTx(1), other],
-      "bundle",
-      opts
-    );
+    const txs = [signedTx(1), other];
+    const r = await sendAndConfirm(new FakeChain(), txs, "bundle", opts);
     expect(r).to.deep.equal({
       kind: "send-error",
+      signatures: txs.map(sigOf),
       message: "transactions use different blockhashes",
     });
   });
@@ -185,14 +188,11 @@ describe("sendAndConfirm", () => {
 describe("sendAndConfirm routing and errors", () => {
   it("refuses several txs routed through RPC", async () => {
     const chain = new FakeChain();
-    const r = await sendAndConfirm(
-      chain,
-      [signedTx(1), signedTx(2)],
-      "rpc",
-      opts
-    );
+    const txs = [signedTx(1), signedTx(2)];
+    const r = await sendAndConfirm(chain, txs, "rpc", opts);
     expect(r).to.deep.equal({
       kind: "send-error",
+      signatures: txs.map(sigOf),
       message: "several transactions without a Jito tip",
     });
     expect(chain.sent).to.deep.equal([]);
@@ -200,7 +200,11 @@ describe("sendAndConfirm routing and errors", () => {
 
   it("refuses an empty response", async () => {
     const r = await sendAndConfirm(new FakeChain(), [], "bundle", opts);
-    expect(r).to.deep.equal({ kind: "send-error", message: "no transactions" });
+    expect(r).to.deep.equal({
+      kind: "send-error",
+      signatures: [],
+      message: "no transactions",
+    });
   });
 
   it("keeps the signatures when status reads keep failing", async () => {
@@ -238,5 +242,21 @@ describe("feePayerFunded", () => {
     expect(await feePayerFunded(chain, payer.publicKey, 5e8 + 1)).to.equal(
       false
     );
+  });
+});
+
+describe("rpcChain.sendBundle", () => {
+  it("returns the bundle id Jito answers with", async () => {
+    const post = axios.post;
+    axios.post = (async () => ({
+      status: 200,
+      data: { result: "bundle-id" },
+    })) as typeof axios.post;
+    try {
+      const chain = rpcChain({} as Connection, "http://jito.invalid");
+      expect(await chain.sendBundle(["tx"])).to.equal("bundle-id");
+    } finally {
+      axios.post = post;
+    }
   });
 });

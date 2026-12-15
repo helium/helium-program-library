@@ -1,3 +1,4 @@
+import { DC_MINT } from "@helium/spl-utils";
 import { PublicKey, VersionedTransaction } from "@solana/web3.js";
 import {
   EndpointError,
@@ -11,6 +12,8 @@ import {
 } from "./calibrate";
 import {
   Classification,
+  classifyWallet,
+  ClassifyOptions,
   HAPPY_PATH_MINTS,
   ofValue,
   SOL_MINT,
@@ -65,6 +68,8 @@ export type CommitDeps = {
   /** Below the endpoint's limit of 30 calls per pair per hour. */
   maxCallsPerWallet: number;
   minUsd: number;
+  /** Rent-exempt minimum of a 0-byte account. Read once per run. */
+  zeroByteRentLamports: number;
   assess(owner: PublicKey): Promise<Assessment>;
   destination(email: string): Promise<Destination>;
   express: Express;
@@ -126,12 +131,17 @@ export class Pacer {
 export const pendingWork = (
   overview: WalletOverview,
   c: Classification,
-  minUsd: number
+  minUsd: number,
+  /** False when the SOL would leave the destination below rent. */
+  solMovable = true
 ): boolean => {
   if (c.walletCron || c.hotspots > 0 || c.positions > 0 || c.welcomePacks > 0)
     return true;
-  if (ofValue(c.usd.sol, minUsd)) return true;
-  const movable = movableTokens(overview, mintsToMove(c));
+  if (solMovable && ofValue(c.usd.sol, minUsd)) return true;
+  // migrateRequest never lists wrapped SOL.
+  const movable = movableTokens(overview, mintsToMove(c)).filter(
+    (t) => t.mint !== SOL_MINT
+  );
   if (movable.length === 0) return false;
   const valued = new Set(
     c.signals.flatMap((s) =>
@@ -162,19 +172,58 @@ export const unpricedMovable = (
     .map((t) => t.mint);
 };
 
-/** pendingWork, plus any movable happy-path token without a price. */
-const pending = (a: Assessment, minUsd: number) =>
-  a.unpriced.length > 0 || pendingWork(a.overview, a.classification, minUsd);
+/**
+ * The dry run's classification, read as the commit run reads a wallet: a
+ * movable happy-path token without a price makes it happy-path. Throws when
+ * SOL is held and has no price.
+ */
+export const dryRunClassification = (
+  overview: WalletOverview,
+  prices: Prices,
+  options: ClassifyOptions
+): Classification => {
+  let unpriced: string[];
+  try {
+    unpriced = unpricedMovable(overview, prices);
+  } catch {
+    throw new Error(
+      "SOL has no price, so no wallet can be valued. Run again when the price source answers."
+    );
+  }
+  const c = classifyWallet(overview, prices, options);
+  return unpriced.length > 0 && c.status === "already-migrated"
+    ? { ...c, status: "happy-path" }
+    : c;
+};
 
-/** Edge-case signals the migrate endpoint leaves behind. */
+/** pendingWork, plus any movable happy-path token without a price. */
+const pending = (a: Assessment, minUsd: number, solMovable = true) =>
+  a.unpriced.length > 0 ||
+  pendingWork(a.overview, a.classification, minUsd, solMovable);
+
+/** Edge-case signals and holdings the migrate endpoint leaves behind. */
 export const leftovers = (
   overview: WalletOverview,
-  c: Classification
+  c: Classification,
+  solBelowRent = false
 ): string | null => {
-  const moved = new Set(
-    movableTokens(overview, mintsToMove(c)).map((t) => t.mint)
-  );
+  const movable = movableTokens(overview, mintsToMove(c));
+  const moved = new Set(movable.map((t) => t.mint));
   const counts = new Map<string, number>();
+  const add = (kind: string) => counts.set(kind, (counts.get(kind) ?? 0) + 1);
+  const movedAccounts = new Set(movable.map((t) => t.address));
+  const positionMints = new Set(overview.positions.map((p) => p.mint));
+  for (const t of overview.tokens) {
+    if (t.amount === "0" || positionMints.has(t.mint)) continue;
+    if (t.mint === SOL_MINT) add("wsol");
+    else if (
+      HAPPY_PATH_MINTS.has(t.mint) &&
+      t.mint !== DC_MINT.toBase58() &&
+      !movedAccounts.has(t.address)
+    )
+      add("happy-not-movable");
+  }
+  if (solBelowRent && overview.lamports > 0) add("sol-below-rent");
   for (const s of c.signals) {
     const kind =
       s.kind === "nft"
@@ -184,7 +233,7 @@ export const leftovers = (
           : moved.has(s.mint)
             ? null
             : "spl-not-movable";
-    if (kind) counts.set(kind, (counts.get(kind) ?? 0) + 1);
+    if (kind) add(kind);
   }
   if (counts.size === 0) return null;
   return `leftovers: ${[...counts].map(([k, n]) => `${n} ${k}`).join(", ")}`;
@@ -234,6 +283,26 @@ export const migrateWallet = async (
     return { outcome: "manual", reason, destination };
   };
 
+  /** The Express session cascade, for the first session and a renewal. */
+  const opened = (
+    s: SessionResult,
+    destination?: string
+  ): ExpressSession | Result => {
+    if (s.kind === "auth") {
+      stop.stop(`express auth at ${s.step}`, deps.log);
+      return { outcome: "skipped", reason: "express auth", destination };
+    }
+    if (s.kind === "no-user" || s.kind === "wallet-mismatch")
+      return manual(`express ${s.kind}`, destination);
+    if (s.kind === "error")
+      return {
+        outcome: "failed",
+        reason: `express ${s.step} ${s.status}`,
+        destination,
+      };
+    return s.session;
+  };
+
   if (stop.reason) return { outcome: "skipped", reason: "stopped" };
   let first: Assessment;
   try {
@@ -247,18 +316,9 @@ export const migrateWallet = async (
   }
 
   // Express first: a row that ends on the manual list creates no Privy user.
-  let session = await deps.express.session(row.email, owner);
-  if (session.kind === "auth") {
-    stop.stop(`express auth at ${session.step}`, deps.log);
-    return { outcome: "skipped", reason: "express auth" };
-  }
-  if (session.kind === "no-user" || session.kind === "wallet-mismatch")
-    return manual(`express ${session.kind}`);
-  if (session.kind === "error")
-    return {
-      outcome: "failed",
-      reason: `express ${session.step} ${session.status}`,
-    };
+  const firstSession = opened(await deps.express.session(row.email, owner));
+  if ("outcome" in firstSession) return firstSession;
+  let session = firstSession;
 
   if (stop.reason) return { outcome: "skipped", reason: "stopped" };
   const dest = await destinationOf(row.email);
@@ -283,6 +343,26 @@ export const migrateWallet = async (
     reason,
     destination: destStr,
   });
+
+  // SOL that would leave a new destination below rent cannot move.
+  let destLamports: number;
+  try {
+    destLamports = await deps.chain.lamports(destination);
+  } catch (e) {
+    return fail(`destination balance: ${short(e)}`);
+  }
+  const solMovable = (a: Assessment) =>
+    destLamports + a.overview.lamports >= deps.zeroByteRentLamports;
+  if (!pending(first, deps.minUsd, solMovable(first))) {
+    const rest = leftovers(
+      first.overview,
+      first.classification,
+      !solMovable(first)
+    );
+    return rest
+      ? manual(rest, destStr)
+      : { outcome: "already-migrated", destination: destStr };
+  }
 
   // Round 2 picks up value that reached the source after round 1 built its
   // calls, such as rent refunded by a teardown. It starts from a fresh read.
@@ -326,7 +406,8 @@ export const migrateWallet = async (
             shape: shapeOf(overview, moveMints),
           },
           keys,
-          destination
+          destination,
+          solMovable(current)
         );
       }
 
@@ -365,20 +446,16 @@ export const migrateWallet = async (
           return skip("fee payer below floor");
         }
         for (const tx of decoded.txs) {
-          let signed = await deps.express.signTx(session.session, tx);
+          let signed = await deps.express.signTx(session, tx);
           if (signed?.kind === "auth") {
             // A session can expire between paced calls: open a new one once.
-            const again = await deps.express.session(row.email, owner);
-            if (again.kind === "auth") {
-              stop.stop(`express auth at ${again.step}`, deps.log);
-              return skip("express auth");
-            }
-            if (again.kind === "no-user" || again.kind === "wallet-mismatch")
-              return manual(`express ${again.kind}`, destStr);
-            if (again.kind === "error")
-              return fail(`express ${again.step} ${again.status}`);
+            const again = opened(
+              await deps.express.session(row.email, owner),
+              destStr
+            );
+            if ("outcome" in again) return again;
             session = again;
-            signed = await deps.express.signTx(session.session, tx);
+            signed = await deps.express.signTx(session, tx);
           }
           if (signed?.kind === "auth") {
             stop.stop("express auth at sign", deps.log);
@@ -399,7 +476,8 @@ export const migrateWallet = async (
           call,
           txs: decoded.txs.length,
           outcome: outcome.kind,
-          signatures: "signatures" in outcome ? outcome.signatures : [],
+          signatures: outcome.signatures,
+          bundleId: outcome.bundleId,
           error:
             "error" in outcome
               ? outcome.error
@@ -428,8 +506,12 @@ export const migrateWallet = async (
       } catch (e) {
         return fail(`final read: ${short(e)}`);
       }
-      if (!pending(after, deps.minUsd)) {
-        const rest = leftovers(after.overview, after.classification);
+      if (!pending(after, deps.minUsd, solMovable(after))) {
+        const rest = leftovers(
+          after.overview,
+          after.classification,
+          !solMovable(after)
+        );
         if (rest)
           deps.manual({ line: row.line, owner: ownerStr, reason: rest });
         return {

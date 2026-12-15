@@ -165,7 +165,15 @@ export const classifyWallet = (
         });
       }
     }
-    if (!token.frozen && ofValue(value, minUsd)) movableTokenOfValue = true;
+    // The movableTokens predicate (fees.ts): a non-happy-path token of value
+    // is a signal above, so its mint is listed.
+    if (
+      token.program === "spl-token" &&
+      token.associated &&
+      !token.frozen &&
+      ofValue(value, minUsd)
+    )
+      movableTokenOfValue = true;
   }
   usd.total = usd.sol + usd.happyPath + usd.other;
 

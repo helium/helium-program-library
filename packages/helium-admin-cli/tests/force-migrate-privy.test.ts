@@ -1,5 +1,6 @@
 import { expect } from "chai";
 import {
+  noPrivyLookup,
   PrivyCache,
   PrivyResult,
   privyResult,
@@ -64,5 +65,15 @@ describe("PrivyCache", () => {
       cache.get("b@x.com"),
     ]);
     expect(asked).to.deep.equal(["a@x.com", "b@x.com"]);
+  });
+});
+
+describe("noPrivyLookup", () => {
+  it("is a plain function that resolves to unknown", async () => {
+    expect(noPrivyLookup.constructor.name).to.equal("Function");
+    expect(await noPrivyLookup("x@example.com")).to.deep.equal({
+      kind: "unknown",
+      reason: "no Privy credentials",
+    });
   });
 });

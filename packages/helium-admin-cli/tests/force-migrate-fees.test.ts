@@ -542,3 +542,17 @@ describe("FeeRun", () => {
     );
   });
 });
+
+describe("FeeRun wording", () => {
+  it("points at --calibrate for the unmeasured costs", () => {
+    const run = new FeeRun(inputs);
+    run.add("a@x", key(), wallet({ tokens: [token(HNT)] }), classification());
+    const md = run.render({
+      priority: { base: 1, stress: 2 },
+      solUsd: 100,
+      limited: false,
+    });
+    expect(md).to.contain("`--calibrate` measures");
+    expect(md).not.to.contain("Iteration 5");
+  });
+});

@@ -89,11 +89,11 @@ export class PriceCache {
     if (missing.length > 0) {
       const fetched = await this.fetch(missing);
       for (const mint of missing) {
-        this.asked.add(mint);
         const price = fetched.get(mint);
-        if (price && price.liquidity >= this.minLiquidity) {
-          this.prices.set(mint, price);
-        }
+        // A mint the response left out is asked again on the next load.
+        if (!price) continue;
+        this.asked.add(mint);
+        if (price.liquidity >= this.minLiquidity) this.prices.set(mint, price);
       }
     }
     return this.prices;

@@ -6,8 +6,8 @@ import { Connection, PublicKey, VersionedTransaction } from "@solana/web3.js";
  * Lands one migrate response. The caller routes it: a response with a Jito
  * tip goes to Jito as one atomic bundle, a single tx without one goes through
  * RPC. The response has no lastValidBlockHeight: we poll until the txs
- * confirm or their blockhash expires. Once sent, a call always returns an
- * outcome that carries the signatures.
+ * confirm or their blockhash expires. Every outcome carries the signatures,
+ * and a bundle outcome carries the Jito bundle id once Jito accepts it.
  */
 
 export const DEFAULT_JITO_URL = "https://mainnet.block-engine.jito.wtf";
@@ -19,21 +19,23 @@ export type SigStatus = {
 
 /** The chain access sending needs. Tests inject a fake. */
 export type Chain = {
-  sendBundle(txs: string[]): Promise<void>;
+  /** Resolves to the bundle id Jito returns. */
+  sendBundle(txs: string[]): Promise<string>;
   sendTransaction(tx: string): Promise<void>;
   signatureStatuses(sigs: string[]): Promise<SigStatus[]>;
   blockhashValid(blockhash: string): Promise<boolean>;
   lamports(key: PublicKey): Promise<number>;
 };
 
-export type SendOutcome =
+export type SendOutcome = (
   | { kind: "landed"; signatures: string[] }
   | { kind: "failed"; signatures: string[]; index: number; error: string }
   /** The blockhash expired before the txs landed. Safe to run again. */
   | { kind: "expired"; signatures: string[] }
   /** Sent, but the status reads kept failing. The next run reads the chain. */
   | { kind: "unknown"; signatures: string[]; error: string }
-  | { kind: "send-error"; message: string };
+  | { kind: "send-error"; signatures: string[]; message: string }
+) & { bundleId?: string };
 
 export type Route = "rpc" | "bundle";
 
@@ -89,28 +91,35 @@ export const sendAndConfirm = async (
   route: Route,
   opts: SendOptions
 ): Promise<SendOutcome> => {
+  const signatures = txs.map((t) => bs58.encode(t.signatures[0]));
   if (txs.length === 0)
-    return { kind: "send-error", message: "no transactions" };
+    return { kind: "send-error", signatures, message: "no transactions" };
   if (route === "rpc" && txs.length !== 1)
     return {
       kind: "send-error",
+      signatures,
       message: "several transactions without a Jito tip",
     };
   const blockhash = txs[0].message.recentBlockhash;
   if (txs.some((t) => t.message.recentBlockhash !== blockhash))
     return {
       kind: "send-error",
+      signatures,
       message: "transactions use different blockhashes",
     };
   const raw = txs.map((t) => Buffer.from(t.serialize()).toString("base64"));
-  const signatures = txs.map((t) => bs58.encode(t.signatures[0]));
-  const send = () =>
-    route === "rpc" ? chain.sendTransaction(raw[0]) : chain.sendBundle(raw);
+  let bundleId: string | undefined;
+  const send = async () => {
+    if (route === "rpc") await chain.sendTransaction(raw[0]);
+    else bundleId = await chain.sendBundle(raw);
+  };
+  const done = (o: SendOutcome): SendOutcome =>
+    bundleId === undefined ? o : { ...o, bundleId };
 
   try {
     await send();
   } catch (e) {
-    return { kind: "send-error", message: short(e) };
+    return { kind: "send-error", signatures, message: short(e) };
   }
 
   let errors = 0;
@@ -120,21 +129,21 @@ export const sendAndConfirm = async (
     let valid: boolean;
     try {
       c = check(await chain.signatureStatuses(signatures));
-      if (c.kind === "landed") return { kind: "landed", signatures };
-      if (c.kind === "failed") return { ...c, signatures };
+      if (c.kind === "landed") return done({ kind: "landed", signatures });
+      if (c.kind === "failed") return done({ ...c, signatures });
       valid = await chain.blockhashValid(blockhash);
       if (!valid) {
         // The txs can no longer land. One last look for any that did.
         const last = check(await chain.signatureStatuses(signatures));
-        if (last.kind === "landed") return { kind: "landed", signatures };
-        if (last.kind === "failed") return { ...last, signatures };
-        return { kind: "expired", signatures };
+        if (last.kind === "landed") return done({ kind: "landed", signatures });
+        if (last.kind === "failed") return done({ ...last, signatures });
+        return done({ kind: "expired", signatures });
       }
       errors = 0;
     } catch (e) {
       errors += 1;
       if (errors >= opts.maxPollErrors)
-        return { kind: "unknown", signatures, error: short(e) };
+        return done({ kind: "unknown", signatures, error: short(e) });
       continue;
     }
     if (!c.anyLanded && poll % opts.resendEvery === 0) {
@@ -170,6 +179,7 @@ export const rpcChain = (
     const error = (r.data as { error?: { message?: string } })?.error;
     if (r.status !== 200 || error)
       throw new Error(`Jito HTTP ${r.status}: ${error?.message ?? ""}`);
+    return String((r.data as { result?: unknown }).result);
   },
   sendTransaction: async (tx) => {
     await connection.sendRawTransaction(Buffer.from(tx, "base64"), {

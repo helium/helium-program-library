@@ -35,29 +35,36 @@ const toPublicKey = (value: string): PublicKey | null => {
 export const parseMagicWalletCsv = (
   text: string
 ): { rows: MagicWalletRow[]; rejected: RejectedRow[] } => {
-  const records: Record<string, string>[] = parse(text, {
-    columns: (header: string[]) => {
-      for (const required of [EMAIL_COLUMN, WALLETS_COLUMN]) {
-        if (!header.includes(required)) {
-          throw new Error(`Input has no "${required}" column`);
+  const records: { record: Record<string, string>; info: { lines: number } }[] =
+    parse(text, {
+      columns: (header: string[]) => {
+        for (const required of [EMAIL_COLUMN, WALLETS_COLUMN]) {
+          if (!header.includes(required)) {
+            throw new Error(`Input has no "${required}" column`);
+          }
         }
-      }
-      return header;
-    },
-    skip_empty_lines: true,
-    trim: true,
-  });
+        return header;
+      },
+      skip_empty_lines: true,
+      trim: true,
+      info: true,
+    });
 
   const candidates: MagicWalletRow[] = [];
   const rejected: RejectedRow[] = [];
-  records.forEach((record, i) => {
-    const line = i + 2;
+  records.forEach(({ record, info }) => {
+    // The file line, blank lines included.
+    const line = info.lines;
     const {
       [EMAIL_COLUMN]: rawEmail,
       [WALLETS_COLUMN]: rawWallets,
       ...columns
     } = record;
     const email = rawEmail.trim().toLowerCase() as Email;
+    if (!email) {
+      rejected.push({ line, reason: "no email" });
+      return;
+    }
     const addresses = rawWallets
       .split(WALLET_SEPARATOR)
       .map((a) => a.trim())

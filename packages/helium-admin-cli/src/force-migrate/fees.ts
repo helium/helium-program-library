@@ -4,8 +4,8 @@ import { Lamports, preTaskUrl, TokenHolding, WalletOverview } from "./overview";
 import { PrivyResult } from "./privy";
 
 /**
- * Packing and compute assumptions. Iteration 5 calibrates them against real
- * migrate calls; fees.md prints them so a reader knows what they rest on.
+ * Packing and compute assumptions. `--calibrate` measures them against the
+ * migrate endpoint; fees.md prints them so a reader knows what they rest on.
  */
 export const ASSUMPTIONS = {
   /** Signatures on every migrate transaction: fee payer and source. */
@@ -833,7 +833,7 @@ ${
 }
 ## Assumptions
 
-Iteration 5 calibrates these against real migrate calls.
+\`--calibrate\` measures these against the migrate endpoint.
 
 | Assumption | Value |
 |---|---:|

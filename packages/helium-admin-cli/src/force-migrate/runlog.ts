@@ -34,6 +34,8 @@ export type RunEvent =
       txs: number;
       outcome: SendOutcome["kind"];
       signatures: string[];
+      /** The Jito bundle id, for a call sent as a bundle. */
+      bundleId?: string;
       error?: string;
       hasMore: boolean;
     }
@@ -48,6 +50,18 @@ export type RunEvent =
   | { event: "end"; counts: Record<string, number> };
 
 const EMAIL_LIKE = /[^\s"]*@[^\s"]*/g;
+
+/** Redacts emails in every string value, so the line stays valid JSON. */
+const redact = (value: unknown): unknown =>
+  typeof value === "string"
+    ? value.replace(EMAIL_LIKE, "[redacted]")
+    : Array.isArray(value)
+      ? value.map(redact)
+      : value !== null && typeof value === "object"
+        ? Object.fromEntries(
+            Object.entries(value).map(([k, v]) => [k, redact(v)])
+          )
+        : value;
 
 type Write = (path: string, data: string) => void;
 
@@ -70,43 +84,9 @@ export class RunLog {
   }
 
   append(event: RunEvent): void {
-    const line = JSON.stringify({
-      ts: this.now().toISOString(),
-      run: this.run,
-      ...event,
-    }).replace(EMAIL_LIKE, "[redacted]");
+    const line = JSON.stringify(
+      redact({ ts: this.now().toISOString(), run: this.run, ...event })
+    );
     this.write(this.path, `${line}\n`);
   }
 }
-
-export type RunLogSummary = {
-  /** The last outcome of each owner. */
-  wallets: Record<string, number>;
-  bundles: Record<string, number>;
-  /** Lines that do not parse, such as one cut off by a crash. */
-  unreadable: number;
-};
-
-export const summarizeRunLog = (text: string): RunLogSummary => {
-  const last = new Map<string, string>();
-  const bundles: Record<string, number> = {};
-  let unreadable = 0;
-  for (const line of text.split("\n")) {
-    if (!line.trim()) continue;
-    let e: { event?: string; owner?: string; outcome?: string };
-    try {
-      e = JSON.parse(line);
-    } catch {
-      unreadable += 1;
-      continue;
-    }
-    if (e.event === "bundle" && e.outcome)
-      bundles[e.outcome] = (bundles[e.outcome] ?? 0) + 1;
-    if (e.event === "wallet" && e.owner && e.outcome)
-      last.set(e.owner, e.outcome);
-  }
-  const wallets: Record<string, number> = {};
-  for (const outcome of last.values())
-    wallets[outcome] = (wallets[outcome] ?? 0) + 1;
-  return { wallets, bundles, unreadable };
-};

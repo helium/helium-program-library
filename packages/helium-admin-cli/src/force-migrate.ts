@@ -24,6 +24,7 @@ import fs from "fs";
 import path from "path";
 import yargs from "yargs/yargs";
 import {
+  Classification,
   classifyWallet,
   mintsToPrice,
   SOL_MINT,
@@ -41,6 +42,7 @@ import {
 } from "./force-migrate/calibrate";
 import {
   CommitDeps,
+  dryRunClassification,
   Pacer,
   unpricedMovable,
   runCommit,
@@ -69,6 +71,7 @@ import { MagicWalletRow, parseMagicWalletCsv } from "./force-migrate/input";
 import {
   CommitCredentials,
   parseCommitCredentials,
+  readPrivyCredentials,
 } from "./force-migrate/credentials";
 import { isInsideGitWorkTree } from "./force-migrate/out-dir";
 import {
@@ -76,7 +79,11 @@ import {
   OverviewContext,
   WalletOverview,
 } from "./force-migrate/overview";
-import { jupiterPriceFetcher, PriceCache } from "./force-migrate/prices";
+import {
+  jupiterPriceFetcher,
+  PriceCache,
+  Prices,
+} from "./force-migrate/prices";
 import {
   noPrivyLookup,
   PrivyCache,
@@ -332,13 +339,13 @@ export async function run(args: any = process.argv) {
   }
 
   const outDir = path.resolve(argv.out);
-  fs.mkdirSync(outDir, { recursive: true });
   if (isInsideGitWorkTree(outDir)) {
     console.error(
       `${outDir} is inside a git work tree. The report holds emails and wallet addresses: pick a directory outside any repository.`
     );
     process.exit(1);
   }
+  fs.mkdirSync(outDir, { recursive: true });
 
   const parsed = parseMagicWalletCsv(fs.readFileSync(argv.input, "utf8"));
   const rejected = parsed.rejected;
@@ -404,16 +411,15 @@ export async function run(args: any = process.argv) {
   };
   const fees = new FeeRun(feeInputs);
   const sampler = new Sampler(argv.calibrate);
-  const privyAppId = process.env.PRIVY_APP_ID;
-  const privyAppSecret = process.env.PRIVY_APP_SECRET;
-  if (!privyAppId || !privyAppSecret) {
+  const privyCredentials = readPrivyCredentials(process.env);
+  if (!privyCredentials) {
     console.error(
       "PRIVY_APP_ID or PRIVY_APP_SECRET is not set: every World wallet is assumed new."
     );
   }
   const privy = new PrivyCache(
-    privyAppId && privyAppSecret
-      ? privyRestLookup(privyAppId, privyAppSecret)
+    privyCredentials
+      ? privyRestLookup(privyCredentials.appId, privyCredentials.appSecret)
       : noPrivyLookup
   );
   /**
@@ -440,6 +446,20 @@ export async function run(args: any = process.argv) {
       destinations.set(email, pending);
     }
     return pending;
+  };
+  const classifyForDryRun = (
+    overview: WalletOverview,
+    known: Prices
+  ): Classification => {
+    try {
+      return dryRunClassification(overview, known, {
+        minUsd: argv.minUsd,
+        edgeUsd: argv.edgeUsd,
+      });
+    } catch (e) {
+      console.error(e instanceof Error ? e.message : String(e));
+      process.exit(1);
+    }
   };
   let solUsd = 0;
   const summary = new RunSummary();
@@ -468,10 +488,7 @@ export async function run(args: any = process.argv) {
           ? {
               ...report,
               privy: privyResult,
-              classification: classifyWallet(report.overview, known, {
-                minUsd: argv.minUsd,
-                edgeUsd: argv.edgeUsd,
-              }),
+              classification: classifyForDryRun(report.overview, known),
             }
           : { ...report, privy: privyResult };
       summary.add(row);
@@ -543,16 +560,16 @@ export async function run(args: any = process.argv) {
 /**
  * Builds the sampled wallets on the migrate endpoint, one at a time, and
  * writes calibration.md and calibration.jsonl. The endpoint signs what it
- * builds with the production fee payer: only derived numbers are kept.
+ * builds with the endpoint's fee payer: only derived numbers are kept.
  */
-async function calibrate(
+const calibrate = async (
   sampler: Sampler,
   requested: number,
   apiUrl: string,
   inputs: FeeInputs,
   basePrice: number,
   outDir: string
-): Promise<void> {
+): Promise<void> => {
   const rows: CalibrationRow[] = [];
   let rateLimited = false;
   const picked = sampler.pick();
@@ -596,7 +613,7 @@ async function calibrate(
     path.join(outDir, "calibration.md"),
     renderCalibration({ rows, rateLimited, requested, apiUrl, basePrice })
   );
-}
+};
 
 type CommitArgs = {
   credentials: CommitCredentials;
@@ -621,7 +638,7 @@ type CommitArgs = {
  * directory, so every run adds to the same record. Ctrl-C stops new work;
  * calls already sent run to an outcome first.
  */
-async function commit(a: CommitArgs): Promise<void> {
+const commit = async (a: CommitArgs): Promise<void> => {
   const chain = rpcChain(a.ctx.connection, a.jitoUrl);
   if (!(await feePayerFunded(chain, a.feePayer, a.minFeePayerLamports))) {
     console.error(
@@ -645,6 +662,8 @@ async function commit(a: CommitArgs): Promise<void> {
     minFeePayerLamports: a.minFeePayerLamports,
     maxCallsPerWallet: a.maxCallsPerWallet,
     minUsd: a.minUsd,
+    zeroByteRentLamports:
+      await a.ctx.connection.getMinimumBalanceForRentExemption(0),
     assess: async (owner) => {
       const overview = await fetchWalletOverview(a.ctx, owner);
       const known = await a.prices.load(mintsToPrice(overview));
@@ -704,4 +723,4 @@ async function commit(a: CommitArgs): Promise<void> {
         ", "
       )}${stop.reason ? ` (stopped: ${stop.reason})` : ""}. Log: ${a.outDir}`
   );
-}
+};

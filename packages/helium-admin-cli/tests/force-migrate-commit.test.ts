@@ -1,4 +1,4 @@
-import { HNT_MINT } from "@helium/spl-utils";
+import { DC_MINT, HNT_MINT } from "@helium/spl-utils";
 import {
   Keypair,
   LAMPORTS_PER_SOL,
@@ -9,10 +9,12 @@ import {
 } from "@solana/web3.js";
 import bs58 from "bs58";
 import { expect } from "chai";
-import { HttpResponse } from "../src/force-migrate/calibrate";
+import { HttpResponse, migrateRequest } from "../src/force-migrate/calibrate";
 import { classifyWallet, SOL_MINT } from "../src/force-migrate/classify";
 import {
   CommitDeps,
+  dryRunClassification,
+  leftovers,
   ManualEntry,
   Pacer,
   pendingWork,
@@ -166,6 +168,7 @@ class World {
       sendBundle: async (txs) => {
         this.routes.push("bundle");
         this.land(txs);
+        return `bundle-${this.sent.length}`;
       },
       sendTransaction: async (tx) => {
         this.routes.push("rpc");
@@ -188,6 +191,7 @@ class World {
       minFeePayerLamports: LAMPORTS_PER_SOL,
       maxCallsPerWallet: 5,
       minUsd: 1,
+      zeroByteRentLamports: 890_880,
       assess: async (owner) => {
         const { state } = this.wallets.get(owner.toBase58())!;
         return {
@@ -649,5 +653,184 @@ describe("Pacer", () => {
     now = 500_000;
     await pacer.take();
     expect(waits).to.have.length(2);
+  });
+});
+
+const wsol = (lamports: number): TokenHolding => ({
+  ...hnt(0),
+  mint: SOL_MINT,
+  amount: String(lamports),
+  decimals: 9,
+});
+
+describe("wrapped SOL", () => {
+  it("sends one SOL entry, the native lamports, and no WSOL entry", () => {
+    const overview = {
+      ...empty(),
+      lamports: 50_000_000 as Lamports,
+      tokens: [wsol(1_000_000)],
+    };
+    const body = migrateRequest(
+      {
+        owner: Keypair.generate().publicKey.toBase58(),
+        overview,
+        moveMints: new Set([SOL_MINT, HNT]),
+        shape: "tokens",
+      },
+      [],
+      Keypair.generate().publicKey
+    );
+    expect(body.tokens).to.deep.equal([{ mint: SOL_MINT, amount: "50000000" }]);
+  });
+
+  it("counts WSOL as a leftover, not as pending work", async () => {
+    const world = new World();
+    const row = world.add({ ...empty(), tokens: [wsol(5 * LAMPORTS_PER_SOL)] });
+    const { counts } = await run(world, [row]);
+    expect(counts.manual).to.equal(1);
+    expect(world.manual[0].reason).to.equal("leftovers: 1 wsol");
+    expect(world.bodies).to.deep.equal([]);
+  });
+});
+
+describe("SOL below the destination's rent", () => {
+  const freshDestination = (world: World) => ({
+    chain: {
+      ...world.chain(),
+      lamports: async (key: PublicKey) =>
+        key.equals(world.dest) ? 0 : 10 * LAMPORTS_PER_SOL,
+    },
+    minUsd: 0,
+  });
+
+  it("leaves the SOL entry out when it cannot fund a new destination", async () => {
+    const world = new World();
+    const row = world.add({
+      ...empty(),
+      lamports: 5000 as Lamports,
+      tokens: [hnt(10)],
+    });
+    world.replies(row.magicWallet, () =>
+      response([endpointTx(row.magicWallet)])
+    );
+    await run(world, [row], freshDestination(world));
+    expect(world.bodies[0].tokens).to.deep.equal([
+      { mint: HNT, amount: String(10 * 1e8) },
+    ]);
+  });
+
+  it("lists SOL dust for a new destination as a leftover", async () => {
+    const world = new World();
+    const row = world.add({ ...empty(), lamports: 5000 as Lamports });
+    const { counts } = await run(world, [row], freshDestination(world));
+    expect(counts.manual).to.equal(1);
+    expect(world.manual[0].reason).to.equal("leftovers: 1 sol-below-rent");
+    expect(world.bodies).to.deep.equal([]);
+  });
+
+  it("still moves SOL dust to a destination that holds rent", async () => {
+    const world = new World();
+    const row = world.add({ ...empty(), lamports: 5000 as Lamports });
+    world.replies(row.magicWallet, () =>
+      response([endpointTx(row.magicWallet)])
+    );
+    const { counts } = await run(world, [row], { minUsd: 0 });
+    expect(counts.migrated).to.equal(1);
+    expect(world.bodies[0].tokens).to.deep.equal([
+      { mint: SOL_MINT, amount: "5000" },
+    ]);
+  });
+});
+
+describe("leftovers", () => {
+  it("counts a happy-path account that will not move, but not DC", () => {
+    const overview = {
+      ...empty(),
+      tokens: [
+        hnt(10, { frozen: true }),
+        hnt(10, { associated: false }),
+        hnt(10),
+        { ...hnt(10), mint: DC_MINT.toBase58(), associated: false },
+      ],
+    };
+    const c = classifyWallet(overview, prices, { minUsd: 1 });
+    expect(leftovers(overview, c)).to.equal("leftovers: 2 happy-not-movable");
+  });
+
+  it("puts a wallet with only a frozen HNT account on the manual list", async () => {
+    const world = new World();
+    const row = world.add({ ...empty(), tokens: [hnt(10, { frozen: true })] });
+    const { counts } = await run(world, [row]);
+    expect(counts.manual).to.equal(1);
+    expect(world.manual[0].reason).to.equal("leftovers: 1 happy-not-movable");
+  });
+});
+
+describe("Express session cascade", () => {
+  it("stops the run on auth at the first session", async () => {
+    const world = new World();
+    const row = world.add(funded());
+    const { counts, stop } = await run(world, [row], {
+      express: {
+        ...world.deps().express,
+        session: async () => ({ kind: "auth", step: "oauth", status: 401 }),
+      },
+    });
+    expect(stop.reason).to.equal("express auth at oauth");
+    expect(counts.skipped).to.equal(1);
+    expect(world.walletEvents()[0].reason).to.equal("express auth");
+    expect(world.destinationCalls).to.deep.equal([]);
+  });
+
+  it("fails the wallet on an error at the first session", async () => {
+    const world = new World();
+    const row = world.add(funded());
+    const { counts, stop } = await run(world, [row], {
+      express: {
+        ...world.deps().express,
+        session: async () => ({ kind: "error", step: "lookup", status: 500 }),
+      },
+    });
+    expect(stop.reason).to.equal(null);
+    expect(counts.failed).to.equal(1);
+    expect(world.walletEvents()[0].reason).to.equal("express lookup 500");
+    expect(world.walletEvents()[0].destination).to.equal(undefined);
+  });
+});
+
+describe("bundle id", () => {
+  it("records the Jito bundle id in the bundle event", async () => {
+    const world = new World();
+    const row = world.add(funded());
+    const src = row.magicWallet;
+    world.replies(src, () =>
+      response([endpointTx(src), endpointTx(src)], { tip: true })
+    );
+    await run(world, [row]);
+    const bundle = world.events.find((e) => e.event === "bundle");
+    expect(bundle).to.include({ outcome: "landed", bundleId: "bundle-1" });
+  });
+});
+
+describe("dryRunClassification", () => {
+  it("reads a wallet with an unpriced movable HNT account as happy-path", () => {
+    const overview = { ...empty(), tokens: [hnt(500)] };
+    const solOnly = new Map([[SOL_MINT, prices.get(SOL_MINT)!]]);
+    expect(classifyWallet(overview, solOnly, { minUsd: 0 }).status).to.equal(
+      "already-migrated"
+    );
+    expect(
+      dryRunClassification(overview, solOnly, { minUsd: 0 }).status
+    ).to.equal("happy-path");
+  });
+
+  it("refuses to value a wallet holding SOL without a SOL price", () => {
+    const overview = {
+      ...empty(),
+      lamports: (5 * LAMPORTS_PER_SOL) as Lamports,
+    };
+    expect(() =>
+      dryRunClassification(overview, new Map(), { minUsd: 0 })
+    ).to.throw("SOL has no price");
   });
 });

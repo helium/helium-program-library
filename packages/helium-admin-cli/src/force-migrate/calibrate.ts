@@ -260,13 +260,15 @@ export const fetchEntityKeys = async (
 export const migrateRequest = (
   c: Candidate,
   entityKeys: string[],
-  destination: PublicKey
+  destination: PublicKey,
+  sol = true
 ) => {
-  const tokens = movableTokens(c.overview, c.moveMints).map((tk) => ({
-    mint: tk.mint,
-    amount: tk.amount,
-  }));
-  if (c.overview.lamports > 0)
+  // The endpoint keeps the first entry per mint and moves SOL_MINT as native
+  // lamports, so a wrapped SOL entry would replace the native amount.
+  const tokens = movableTokens(c.overview, c.moveMints)
+    .filter((tk) => tk.mint !== SOL_MINT)
+    .map((tk) => ({ mint: tk.mint, amount: tk.amount }));
+  if (sol && c.overview.lamports > 0)
     tokens.push({ mint: SOL_MINT, amount: String(c.overview.lamports) });
   return {
     sourceWallet: c.owner,

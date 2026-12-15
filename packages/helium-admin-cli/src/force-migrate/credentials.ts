@@ -16,7 +16,6 @@ export type ExpressCredentials = {
   firebaseApiKey: string;
   magicApiKey: string;
   magicProviderId: string;
-  /** Express answers 403 without World's origin. */
   referrer: string;
 };
 
@@ -62,12 +61,24 @@ const readServiceAccount = (
   };
 };
 
+/** World's env file uses NEXT_PUBLIC_ names; accept them as they are. */
+const fromEnv = (env: Env, name: string): string | undefined =>
+  env[name] || env[`NEXT_PUBLIC_${name}`];
+
+/** The Privy pair from env, or undefined when either value is missing. */
+export const readPrivyCredentials = (
+  env: Env
+): PrivyCredentials | undefined => {
+  const appId = fromEnv(env, "PRIVY_APP_ID");
+  const appSecret = fromEnv(env, "PRIVY_APP_SECRET");
+  return appId && appSecret ? { appId, appSecret } : undefined;
+};
+
 /** Parses the commit credentials from env, at the trust boundary. */
 export const parseCommitCredentials = (env: Env): CredentialsResult => {
   const problems: string[] = [];
-  // World's env file uses NEXT_PUBLIC_ names; accept them as they are.
   const read = (name: string): string => {
-    const value = env[name] || env[`NEXT_PUBLIC_${name}`];
+    const value = fromEnv(env, name);
     if (!value) problems.push(`${name} is not set`);
     return value ?? "";
   };
@@ -76,8 +87,10 @@ export const parseCommitCredentials = (env: Env): CredentialsResult => {
   const firebaseApiKey = read("FIREBASE_API_KEY");
   const magicApiKey = read("MAGIC_API_KEY");
   const magicProviderId = read("MAGIC_PROVIDER_ID");
-  const appId = read("PRIVY_APP_ID");
-  const appSecret = read("PRIVY_APP_SECRET");
+  const privy = readPrivyCredentials(env);
+  if (!fromEnv(env, "PRIVY_APP_ID")) problems.push("PRIVY_APP_ID is not set");
+  if (!fromEnv(env, "PRIVY_APP_SECRET"))
+    problems.push("PRIVY_APP_SECRET is not set");
 
   let serviceAccount: ServiceAccount | undefined;
   if (saFile) {
@@ -91,7 +104,7 @@ export const parseCommitCredentials = (env: Env): CredentialsResult => {
     else serviceAccount = sa;
   }
 
-  if (problems.length > 0 || !serviceAccount)
+  if (problems.length > 0 || !serviceAccount || !privy)
     return { kind: "missing", problems };
   return {
     kind: "ok",
@@ -103,7 +116,7 @@ export const parseCommitCredentials = (env: Env): CredentialsResult => {
         magicProviderId,
         referrer: env.MAGIC_REFERRER || "https://world.helium.com",
       },
-      privy: { appId, appSecret },
+      privy,
     },
   };
 };
