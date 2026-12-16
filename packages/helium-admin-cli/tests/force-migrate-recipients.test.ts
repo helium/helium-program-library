@@ -1,5 +1,7 @@
 import { BN, BorshInstructionCoder, Idl } from "@anchor-lang/core";
+import { TASK_QUEUE_ID } from "@helium/hpl-crons-sdk";
 import { recipientKey } from "@helium/lazy-distributor-sdk";
+import { HNT_MINT } from "@helium/spl-utils";
 import {
   createApproveInstruction,
   createAssociatedTokenAccountIdempotentInstruction,
@@ -1017,6 +1019,7 @@ describe("checkRecipients", () => {
             rent_refund: source,
             user_authority: source,
           }),
+          sol(source, destination),
           anchorIx("close_entity_claim_cron_v0", {
             payer: feePayer,
             rent_refund: destination,
@@ -1032,6 +1035,27 @@ describe("checkRecipients", () => {
           check([anchorIx("remove_entity_from_cron_v0", { rent_refund: to })]),
           "tx 1 ix 1 hpl-crons remove_entity_from_cron_v0: the rent refund is not the source"
         );
+    });
+
+    it("refuses a removal whose rent is not forwarded to the destination", () => {
+      const removal = anchorIx("remove_entity_from_cron_v0", {
+        rent_refund: source,
+      });
+      const why =
+        "tx 1 ix 1 hpl-crons remove_entity_from_cron_v0: the cron rent is not forwarded to the destination";
+      refused(check([removal]), why);
+      refused(check([removal, sol(feePayer, JITO_TIP_ACCOUNTS[0])]), why);
+      refused(
+        check([
+          removal,
+          anchorIx("close_entity_claim_cron_v0", {
+            payer: feePayer,
+            rent_refund: destination,
+          }),
+          sol(source, destination),
+        ]),
+        why
+      );
     });
 
     it("refuses a close that refunds any other account", () => {
@@ -1117,8 +1141,11 @@ describe("checkRecipients", () => {
     const init = {
       payer: feePayer,
       owner: destination,
+      namespace: feePayer,
       mini_fanout: fanout,
+      task_queue: TASK_QUEUE_ID,
       rent_refund: feePayer,
+      mint: HNT_MINT,
     };
     const initIx = (data = args(), accounts = init) =>
       anchorIx("initialize_mini_fanout_v0", accounts, data);
@@ -1148,8 +1175,32 @@ describe("checkRecipients", () => {
     const otherShares = `${at}: the shares are not the shares of the closed mini fanout, with the destination for the source`;
     const notClosed = `${at}: the mini fanout it replaces is not one this response closes`;
 
-    it("takes the close of the source's mini fanout", () => {
-      ok(check([anchorIx("close_mini_fanout_v0", { owner: source })]));
+    it("refuses a close of the source's mini fanout that is not replaced", () => {
+      refused(
+        checkSplit([close]),
+        "tx 1 ix 1 mini-fanout close_mini_fanout_v0: the closed split is not replaced"
+      );
+      refused(
+        checkSplit([close, initIx()]),
+        "tx 1 ix 1 mini-fanout close_mini_fanout_v0: the closed split is not replaced"
+      );
+    });
+
+    it("takes the close of the source's mini fanout with its replacement", () => {
+      ok(
+        checkSplit([
+          close,
+          initIx(),
+          anchorIx("update_compression_destination_v0", point),
+        ])
+      );
+    });
+
+    it("refuses a close of a mini fanout that is not one of the source's splits", () => {
+      refused(
+        check([anchorIx("close_mini_fanout_v0", { owner: source })]),
+        "tx 1 ix 1 mini-fanout close_mini_fanout_v0: the closed mini fanout is not one of the source's splits"
+      );
     });
 
     it("takes a new mini fanout of the destination, funded, scheduled and set as the rewards destination", () => {
@@ -1178,17 +1229,28 @@ describe("checkRecipients", () => {
         checkSplit([
           close,
           initIx(args(), { ...init, rent_refund: destination }),
+          anchorIx("update_compression_destination_v0", point),
         ])
       );
     });
 
     it("takes the shares of the closed mini fanout, with the destination for the source", () => {
-      ok(checkSplit([close, initIx()]));
+      ok(
+        checkSplit([
+          close,
+          initIx(),
+          anchorIx("update_compression_destination_v0", point),
+        ])
+      );
       // The source has no share: the shares stay as they are.
       const kept = [share(partner, 40), fixed(stranger, "7")];
       ok(
         checkSplit(
-          [close, initIx(args(kept))],
+          [
+            close,
+            initIx(args(kept)),
+            anchorIx("update_compression_destination_v0", point),
+          ],
           [
             {
               ...splits[0],
@@ -1288,6 +1350,27 @@ describe("checkRecipients", () => {
           checkSplit([close, initIx(args(), { ...init, rent_refund: to })]),
           `tx 1 ix 2 ${at}: the rent refund is not the fee payer or the destination`
         );
+    });
+
+    it("refuses a new mini fanout with any other namespace", () => {
+      refused(
+        checkSplit([close, initIx(args(), { ...init, namespace: stranger })]),
+        `tx 1 ix 2 ${at}: the namespace is not the fee payer`
+      );
+    });
+
+    it("refuses a new mini fanout on any other task queue", () => {
+      refused(
+        checkSplit([close, initIx(args(), { ...init, task_queue: stranger })]),
+        `tx 1 ix 2 ${at}: the task queue is not the Helium task queue`
+      );
+    });
+
+    it("refuses a new mini fanout of any other mint", () => {
+      refused(
+        checkSplit([close, initIx(args(), { ...init, mint: NATIVE_MINT })]),
+        `tx 1 ix 2 ${at}: the fanout mint is not HNT`
+      );
     });
 
     it("refuses SOL from the source to a new mini fanout", () => {
@@ -1406,7 +1489,16 @@ describe("checkRecipients", () => {
         },
         { preTaskUrl: oracleUrl, preTaskSigner: stranger.toBase58() },
       ])
-        ok(checkSplit([close, initIx(none)], [{ ...splits[0], ...read }]));
+        ok(
+          checkSplit(
+            [
+              close,
+              initIx(none),
+              anchorIx("update_compression_destination_v0", point),
+            ],
+            [{ ...splits[0], ...read }]
+          )
+        );
     });
 
     it("refuses a pre task that the endpoint does not carry over", () => {

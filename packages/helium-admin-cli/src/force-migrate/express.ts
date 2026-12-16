@@ -20,6 +20,11 @@ const IDENTITY_AUD =
 const IDENTITY_SCOPE = "https://www.googleapis.com/auth/identitytoolkit";
 /** Renew the OAuth token this long before Google says it expires. */
 const TOKEN_MARGIN_MS = 5 * 60_000;
+/**
+ * 401 or 403 at the wallet step, this many wallets in a row: the refusal is
+ * about our credentials, not about one owner, so the run stops.
+ */
+const WALLET_REFUSALS_TO_STOP = 5;
 
 /** POST with headers. Tests inject a fake. */
 export type HeaderHttp = {
@@ -128,6 +133,8 @@ export const vetTx = (
 
 export class ExpressClient {
   private oauth: { token: string; expiresAt: number } | null = null;
+  /** 401 and 403 results in a row at the wallet step, across wallets. */
+  private walletRefusals = 0;
 
   private readonly creds: ExpressCredentials;
   private readonly http: HeaderHttp;
@@ -235,6 +242,11 @@ export class ExpressClient {
     const address = (w.data as { public_address?: string })?.public_address;
     // This call acts as one owner. A refusal here is about that owner, not
     // about our credentials, so it fails the wallet and the run goes on.
+    // Refusals for many wallets in a row are about our credentials.
+    const refused = w.status === 401 || w.status === 403;
+    this.walletRefusals = refused ? this.walletRefusals + 1 : 0;
+    if (refused && this.walletRefusals >= WALLET_REFUSALS_TO_STOP)
+      return failure("wallet", w.status);
     if (w.status !== 200 || !address)
       return { kind: "error", step: "wallet", status: w.status };
     if (address !== expected.toBase58()) return { kind: "wallet-mismatch" };

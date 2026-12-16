@@ -1,3 +1,5 @@
+import { TASK_QUEUE_ID } from "@helium/hpl-crons-sdk";
+import { recipientKey } from "@helium/lazy-distributor-sdk";
 import { DC_MINT, HNT_MINT } from "@helium/spl-utils";
 import {
   createAssociatedTokenAccountIdempotentInstruction,
@@ -39,6 +41,7 @@ import { Destination } from "../src/force-migrate/destination";
 import { Email, MagicWalletRow } from "../src/force-migrate/input";
 import {
   DasAssetHolding,
+  HNT_LAZY_DISTRIBUTOR,
   Lamports,
   TokenHolding,
   WalletOverview,
@@ -314,7 +317,7 @@ describe("runCommit", () => {
     expect(world.walletEvents()[0].reason).to.equal(undefined);
   });
 
-  it("says below minUsd when a wallet holds only dust", async () => {
+  it("skips a wallet that holds only dust and says below minUsd", async () => {
     const world = new World();
     const row = world.add({
       ...empty(),
@@ -322,7 +325,8 @@ describe("runCommit", () => {
       tokens: [hnt(0.1)],
     });
     const { counts } = await run(world, [row]);
-    expect(counts["already-migrated"]).to.equal(1);
+    expect(counts.skipped).to.equal(1);
+    expect(counts["already-migrated"]).to.equal(0);
     expect(world.walletEvents()[0].reason).to.equal("below minUsd ($1)");
     expect(world.bodies).to.deep.equal([]);
   });
@@ -517,6 +521,7 @@ describe("runCommit", () => {
     );
     const asset = Keypair.generate().publicKey;
     const oldFanout = Keypair.generate().publicKey;
+    const newFanout = Keypair.generate().publicKey;
     const u32 = (n: number) => {
       const b = Buffer.alloc(4);
       b.writeUInt32LE(n);
@@ -528,7 +533,8 @@ describe("runCommit", () => {
       isWritable: true,
     });
     // close_mini_fanout_v0, then initialize_mini_fanout_v0 with one share of
-    // weight 100 for the destination, the hotspot as seed and no pre task.
+    // weight 100 for the destination, the hotspot as seed and no pre task,
+    // then update_compression_destination_v0 to the new mini fanout.
     const swap = (source: PublicKey) => {
       const tx = new VersionedTransaction(
         new TransactionMessage({
@@ -545,10 +551,11 @@ describe("runCommit", () => {
               keys: [
                 meta(feePayer.publicKey, true),
                 meta(destination),
-                meta(Keypair.generate().publicKey),
-                meta(Keypair.generate().publicKey),
-                meta(Keypair.generate().publicKey),
                 meta(feePayer.publicKey),
+                meta(newFanout),
+                meta(TASK_QUEUE_ID),
+                meta(feePayer.publicKey),
+                meta(HNT_MINT),
               ],
               data: Buffer.concat([
                 Buffer.from([12, 208, 96, 31, 251, 243, 182, 247]),
@@ -561,6 +568,17 @@ describe("runCommit", () => {
                 asset.toBuffer(),
                 Buffer.from([0]),
               ]),
+            }),
+            new TransactionInstruction({
+              programId: new PublicKey(
+                "1azyuavdMyvsivtNxPoz6SucD18eDHeXzFCUPq5XU7w"
+              ),
+              keys: [
+                meta(recipientKey(HNT_LAZY_DISTRIBUTOR, asset)[0]),
+                meta(source, true),
+                meta(newFanout),
+              ],
+              data: Buffer.from([117, 200, 55, 44, 62, 195, 201, 81]),
             }),
           ],
         }).compileToV0Message()

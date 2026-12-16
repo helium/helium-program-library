@@ -21,7 +21,7 @@ import {
 import {
   DasAssetHolding,
   EntityCronHolding,
-  Lamports,
+  lamports,
   preTaskUrl,
   SplitHolding,
   TokenHolding,
@@ -48,7 +48,7 @@ const token = (
   amount: "100",
   decimals: 6,
   frozen: false,
-  lamports: OLD_ATA as Lamports,
+  lamports: lamports(OLD_ATA),
   associated: true,
   ...over,
 });
@@ -66,14 +66,14 @@ const hotspot = (id = key()): DasAssetHolding => ({
 });
 
 const wallet = (over: Partial<WalletOverview> = {}): WalletOverview => ({
-  lamports: 0 as Lamports,
+  lamports: lamports(0),
   tokens: [],
   assets: [],
   positions: [],
   welcomePacks: [],
   splits: [],
   rewardDestinations: [],
-  automation: { cron: null, claimPayerLamports: 0 as Lamports },
+  automation: { cron: null, claimPayerLamports: lamports(0) },
   delegationBots: [],
   ...over,
 });
@@ -87,8 +87,8 @@ const split = (
   fanout: key(),
   owner,
   rentRefund: key(),
-  lamports: 5_000_000 as Lamports,
-  tokenAccountLamports: OLD_ATA as Lamports,
+  lamports: lamports(5_000_000),
+  tokenAccountLamports: lamports(OLD_ATA),
   tokenAmount: "0",
   numShares: 2,
   shares: [],
@@ -111,7 +111,8 @@ const classification = (
   destinationsSelf: 0,
   destinationsOther: 0,
   walletCron: false,
-  claimPayerStranded: 0 as Lamports,
+  claimPayerStranded: lamports(0),
+  claimPayerOrphaned: lamports(0),
   delegationBots: 0,
   signals: [],
   unpricedMints: [],
@@ -124,7 +125,7 @@ const cron = (over: Partial<EntityCronHolding> = {}): EntityCronHolding => ({
   removedFromQueue: false,
   schedule: "0 0 * * * *",
   claims: { wallet: 9, entity: 0, other: 0 },
-  refundLamports: 3_000_000 as Lamports,
+  refundLamports: lamports(3_000_000),
   ...over,
 });
 
@@ -234,8 +235,8 @@ describe("walletCost", () => {
     const t = walletCost(
       owner,
       wallet({
-        lamports: 1_000_000 as Lamports,
-        automation: { cron: cron(), claimPayerLamports: 40_000 as Lamports },
+        lamports: lamports(1_000_000),
+        automation: { cron: cron(), claimPayerLamports: lamports(40_000) },
       }),
       moveAll,
       new Set(),
@@ -259,7 +260,7 @@ describe("walletCost", () => {
     const t = walletCost(
       key(),
       wallet({
-        automation: { cron: cron(), claimPayerLamports: 0 as Lamports },
+        automation: { cron: cron(), claimPayerLamports: lamports(0) },
       }),
       moveAll,
       new Set(),
@@ -289,7 +290,7 @@ describe("walletCost", () => {
       wallet({
         automation: {
           cron: cron({ claims: { wallet: 0, entity: 4, other: 0 } }),
-          claimPayerLamports: 40_000 as Lamports,
+          claimPayerLamports: lamports(40_000),
         },
       }),
       moveAll,
@@ -310,7 +311,7 @@ describe("walletCost", () => {
     const t = walletCost(
       owner,
       wallet({
-        automation: { cron: null, claimPayerLamports: 40_000 as Lamports },
+        automation: { cron: null, claimPayerLamports: lamports(40_000) },
       }),
       moveAll,
       new Set(),
@@ -331,13 +332,13 @@ describe("walletCost", () => {
             position: key(),
             bot: key(),
             rentRefund: owner,
-            lamports: 9 as Lamports,
+            lamports: lamports(9),
           },
           {
             position: key(),
             bot: key(),
             rentRefund: key(),
-            lamports: 5 as Lamports,
+            lamports: lamports(5),
           },
         ],
       }),
@@ -426,7 +427,7 @@ describe("walletCost", () => {
     const t = walletCost(
       owner,
       wallet({
-        lamports: 10_000_000 as Lamports,
+        lamports: lamports(10_000_000),
         assets: [hotspot(asset)],
         splits: [split(owner, asset, { preTaskUrl: url })],
       }),
@@ -456,7 +457,7 @@ describe("walletCost", () => {
     const t = walletCost(
       owner,
       wallet({
-        lamports: 10_000_000 as Lamports,
+        lamports: lamports(10_000_000),
         assets: [hotspot(asset)],
         splits: [split(owner, asset, { preTaskUrl: "https://elsewhere" })],
       }),
@@ -474,7 +475,7 @@ describe("walletCost", () => {
     const t = walletCost(
       owner,
       wallet({
-        lamports: 10_000_000 as Lamports,
+        lamports: lamports(10_000_000),
         assets: [hotspot(asset)],
         splits: [split(owner, asset, { rentRefund: owner, tokenAmount: "5" })],
       }),
@@ -521,7 +522,7 @@ describe("walletCost", () => {
       walletCost(
         owner,
         wallet({
-          lamports: 10_000_000 as Lamports,
+          lamports: lamports(10_000_000),
           assets: [{ ...hotspot(asset), leafDelegate }],
           splits: [split(owner, asset)],
         }),
@@ -555,7 +556,7 @@ describe("walletCost", () => {
     const t = walletCost(
       owner,
       wallet({
-        lamports: 10_000_000 as Lamports,
+        lamports: lamports(10_000_000),
         tokens: [token(HNT), token(IOT)],
         assets: [hotspot(asset), hotspot()],
         splits: [split(owner, asset)],
@@ -576,12 +577,12 @@ describe("addTally", () => {
     const into = {
       ...emptyTally(),
       txs: 1,
-      claimPayerStranded: 5 as Lamports,
+      claimPayerStranded: lamports(5),
     };
     addTally(into, {
       ...emptyTally(),
       txs: 2,
-      claimPayerStranded: 7 as Lamports,
+      claimPayerStranded: lamports(7),
     });
     expect(into.txs).to.equal(3);
     expect(into.claimPayerStranded).to.equal(12);
@@ -696,7 +697,7 @@ describe("FeeRun wording", () => {
       "a@x",
       key(),
       wallet({
-        automation: { cron: cron(), claimPayerLamports: 0 as Lamports },
+        automation: { cron: cron(), claimPayerLamports: lamports(0) },
       }),
       classification()
     );

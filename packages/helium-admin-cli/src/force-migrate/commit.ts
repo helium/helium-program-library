@@ -281,19 +281,16 @@ export const leftovers = (
 
 type Result = { outcome: WalletOutcome; reason?: string; destination?: string };
 
-/** Nothing to move. A wallet that holds only dust says why. */
+/** Nothing to move. A wallet that holds only dust is skipped and says why. */
 const nothingToMove = (
   a: Assessment,
   minUsd: number,
   destination?: string
 ): Result => {
   const { total } = a.classification.usd;
-  return {
-    outcome: "already-migrated",
-    destination,
-    reason:
-      total > 0 && total < minUsd ? `below minUsd ($${minUsd})` : undefined,
-  };
+  return total > 0 && total < minUsd
+    ? { outcome: "skipped", destination, reason: `below minUsd ($${minUsd})` }
+    : { outcome: "already-migrated", destination };
 };
 
 type Decoded =
@@ -668,14 +665,14 @@ export const migrateWallet = async (
           reason: rest ?? undefined,
         };
       }
-      if (read >= deps.settleReads) {
-        if (holdsHotspots(after)) {
-          const left = await hotspotKeys();
-          if (!Array.isArray(left)) return left;
-          const unlisted = left.filter((k) => !manualHotspots.has(k));
+      if (holdsHotspots(after)) {
+        const left = await hotspotKeys();
+        if (!Array.isArray(left)) return left;
+        const unlisted = left.filter((k) => !manualHotspots.has(k));
+        if (unlisted.length > 0 || left.length === 0) {
           // A hotspot the endpoint did not list is not done. A new call in
           // this run would not move it: a later run takes it.
-          if (unlisted.length > 0 || left.length === 0) {
+          if (read >= deps.settleReads) {
             const said = [...warnings].filter((w) =>
               unlisted.some((k) => w.includes(k))
             );
@@ -685,8 +682,10 @@ export const migrateWallet = async (
                 : "hotspot left on source"
             );
           }
+        } else {
           // Only hotspots for a manual migration are left: with no other
-          // work, the wallet is as far as the endpoint takes it.
+          // work, the wallet is as far as the endpoint takes it. More reads
+          // do not change that, so the check runs on every read.
           const { overview, classification } = after;
           const rest = leftovers(
             overview,
@@ -710,7 +709,18 @@ export const migrateWallet = async (
           );
           if (rest && !others) return manual(rest, destStr);
         }
-        if (round >= 2) return fail("work left after the last call");
+      }
+      if (read >= deps.settleReads) {
+        if (round >= 2) {
+          const listed = [...manualHotspots].map(
+            ([entityKey, reason]) => `${entityKey}: ${reason}`
+          );
+          return fail(
+            listed.length > 0
+              ? `work left after the last call; manual: ${listed.join(", ")}`
+              : "work left after the last call"
+          );
+        }
         current = after;
         break;
       }

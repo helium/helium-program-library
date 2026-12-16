@@ -31,7 +31,7 @@ export const csvLine = (fields: (string | number)[]): string =>
 
 const usd = (n: number) => `$${n.toFixed(2)}`;
 
-const sol = (lamports: Lamports) => `${(lamports / 1e9).toFixed(9)} SOL`;
+const sol = (amount: Lamports) => `${(amount / 1e9).toFixed(9)} SOL`;
 
 /** The total, the max and the median of the amounts, or null with none. */
 const lamportSpread = (
@@ -123,6 +123,8 @@ export class RunSummary {
   walletCrons = 0;
   /** claim_payer lamports per wallet that strands some. In no fee or SOL total. */
   private readonly claimPayerStranded: Lamports[] = [];
+  /** claim_payer lamports per wallet with no cron. In no fee or SOL total. */
+  private readonly claimPayerOrphaned: Lamports[] = [];
   delegationBots = 0;
   /** Worst status per email; an email with a failed wallet is in errorEmails. */
   private readonly emails = new Map<string, WalletStatus>();
@@ -158,6 +160,8 @@ export class RunSummary {
     if (c.walletCron) this.walletCrons++;
     if (c.claimPayerStranded > 0)
       this.claimPayerStranded.push(c.claimPayerStranded);
+    if (c.claimPayerOrphaned > 0)
+      this.claimPayerOrphaned.push(c.claimPayerOrphaned);
     this.delegationBots += c.delegationBots;
     for (const s of c.status === "edge-case" ? c.signals : []) {
       if (s.kind === "token") tally(this.edgeTokens, s.mint, s.usd);
@@ -207,6 +211,7 @@ export class RunSummary {
       return `${head}\n${rows.join("\n")}${more}\n`;
     };
     const stranded = lamportSpread(this.claimPayerStranded);
+    const orphaned = lamportSpread(this.claimPayerOrphaned);
     return `# Force migration dry run
 
 Input: ${meta.input}
@@ -267,6 +272,10 @@ Stranded claim_payer SOL (not returned by teardown): ${sol(
         ? ` Max ${sol(stranded.max)}, median ${sol(stranded.median)}.`
         : ""
     }
+
+Orphaned claim_payer SOL (no cron, stranded before the move): ${sol(
+      orphaned?.total ?? lamports(0)
+    )} across ${this.claimPayerOrphaned.length} wallets.
 
 ## Manual after move (leftovers)
 

@@ -250,6 +250,36 @@ describe("ExpressClient", () => {
     }
   });
 
+  it("stops the run at the fifth 401 or 403 in a row at the wallet step", async () => {
+    let status = 401;
+    const routes = happyRoutes(source.publicKey.toBase58());
+    routes["/v2/wallet"] = () =>
+      status === 200
+        ? { status, data: { public_address: source.publicKey.toBase58() } }
+        : { status, data: { error: "secret" } };
+    const client = new ExpressClient(creds, new FakeHttp(routes));
+    const session = () => client.session("a@x", source.publicKey);
+    for (const s of [401, 403, 401, 403]) {
+      status = s;
+      expect(await session()).to.deep.equal({
+        kind: "error",
+        step: "wallet",
+        status: s,
+      });
+    }
+    // Any other result starts the count again.
+    status = 200;
+    expect((await session()).kind).to.equal("ok");
+    status = 403;
+    for (let i = 0; i < 4; i++)
+      expect((await session()).kind).to.equal("error");
+    expect(await session()).to.deep.equal({
+      kind: "auth",
+      step: "wallet",
+      status: 403,
+    });
+  });
+
   it("keeps response bodies out of other failures", async () => {
     const routes = happyRoutes(source.publicKey.toBase58());
     routes.signInWithCustomToken = () => ({

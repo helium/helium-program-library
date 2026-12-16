@@ -198,13 +198,13 @@ export type CostTally = {
   /** Cron transactions that claim one hotspot: they follow the hotspot. */
   cronEntityClaims: number;
   /** Teardown rent. The endpoint sends it to the World wallet. */
-  cronRefunds: number;
+  cronRefunds: Lamports;
   /** Rent of crons left running; a later close sends it to the Magic wallet. */
-  cronRentLeft: number;
+  cronRentLeft: Lamports;
   /** claim_payer SOL of torn-down crons: no instruction withdraws it. */
   claimPayerStranded: Lamports;
   /** claim_payer SOL with no cron: a cron closed before, the SOL stayed. */
-  claimPayerOrphaned: number;
+  claimPayerOrphaned: Lamports;
   /** Delegation claim bots. They follow the position; left running. */
   delegationBots: number;
   /** Bot rent that a later close sends to the Magic wallet. */
@@ -239,24 +239,21 @@ export const emptyTally = (): CostTally => ({
   destinationsKept: 0,
   cronsTornDown: 0,
   cronsLeft: 0,
-  cronRentLeft: 0,
+  cronRentLeft: lamports(0),
   cronWalletClaims: 0,
   cronEntityClaims: 0,
-  cronRefunds: 0,
+  cronRefunds: lamports(0),
   claimPayerStranded: lamports(0),
-  claimPayerOrphaned: 0,
+  claimPayerOrphaned: lamports(0),
   delegationBots: 0,
   delegationBotRentOnSource: 0,
 });
 
+/** A sum of two counts is a count, and a sum of two Lamports is Lamports. */
 export const addTally = (into: CostTally, from: CostTally): void => {
-  const { claimPayerStranded, ...counts } = from;
-  for (const key of Object.keys(counts) as (keyof typeof counts)[]) {
-    into[key] += counts[key];
-  }
-  into.claimPayerStranded = lamports(
-    into.claimPayerStranded + claimPayerStranded
-  );
+  const sums = into as Record<keyof CostTally, number>;
+  for (const key of Object.keys(from) as (keyof CostTally)[])
+    sums[key] += from[key];
 };
 
 /**
@@ -390,16 +387,16 @@ export const walletPlan = (
     t.cronEntityClaims += cron.claims.entity;
   }
   if (!cron) {
-    t.claimPayerOrphaned += claimPayerLamports;
+    t.claimPayerOrphaned = lamports(t.claimPayerOrphaned + claimPayerLamports);
   } else if (cron.claims.wallet === 0) {
     t.cronsLeft++;
-    t.cronRentLeft += cron.refundLamports;
+    t.cronRentLeft = lamports(t.cronRentLeft + cron.refundLamports);
   } else {
     t.claimPayerStranded = lamports(t.claimPayerStranded + claimPayerLamports);
   }
   if (cron && cron.claims.wallet > 0) {
     t.cronsTornDown++;
-    t.cronRefunds += cron.refundLamports;
+    t.cronRefunds = lamports(t.cronRefunds + cron.refundLamports);
     // One removal per live claim; the close goes with the last removal. The
     // transaction count is an estimate: the endpoint packs them by size.
     const live = cron.claims.wallet + cron.claims.entity + cron.claims.other;

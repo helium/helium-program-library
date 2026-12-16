@@ -95,6 +95,11 @@ export type Classification = {
    * such cron.
    */
   claimPayerStranded: Lamports;
+  /**
+   * Lamports in the claim_payer PDA of a wallet with no cron: a cron closed
+   * before, and the SOL stayed. 0 with a cron.
+   */
+  claimPayerOrphaned: Lamports;
   delegationBots: number;
   signals: EdgeCaseSignal[];
   /** Mints off the happy path that the wallet holds but that have no price. */
@@ -254,6 +259,9 @@ export const classifyWallet = (
     claimPayerStranded: walletCron
       ? overview.automation.claimPayerLamports
       : lamports(0),
+    claimPayerOrphaned: cron
+      ? lamports(0)
+      : overview.automation.claimPayerLamports,
     delegationBots: overview.delegationBots.length,
     signals,
     unpricedMints: [...unpricedMints],

@@ -1,9 +1,13 @@
-import { PROGRAM_ID as HPL_CRONS_PROGRAM_ID } from "@helium/hpl-crons-sdk";
+import {
+  PROGRAM_ID as HPL_CRONS_PROGRAM_ID,
+  TASK_QUEUE_ID,
+} from "@helium/hpl-crons-sdk";
 import {
   PROGRAM_ID as LAZY_DISTRIBUTOR_PROGRAM_ID,
   recipientKey,
 } from "@helium/lazy-distributor-sdk";
 import { PROGRAM_ID as MINI_FANOUT_PROGRAM_ID } from "@helium/mini-fanout-sdk";
+import { HNT_MINT } from "@helium/spl-utils";
 import { PROGRAM_ID as VSR_PROGRAM_ID } from "@helium/voter-stake-registry-sdk";
 import { PROGRAM_ID as WELCOME_PACK_PROGRAM_ID } from "@helium/welcome-pack-sdk";
 import {
@@ -20,6 +24,7 @@ import {
   SystemProgram,
   VersionedTransaction,
 } from "@solana/web3.js";
+import { ORACLE_SIGNER } from "../create-common-lut";
 import {
   HNT_LAZY_DISTRIBUTOR,
   preTaskUrl,
@@ -81,11 +86,6 @@ const MEMO_PROGRAM_ID = new PublicKey(
 const BUBBLEGUM_PROGRAM_ID = new PublicKey(
   "BGUMAp9Gq7iTEuizy4pqaxsTyUCBK68MDfK752saRPUY"
 );
-/**
- * The signer of the oracle's pre task: the default of the endpoint's
- * ORACLE_SIGNER. The endpoint carries a pre task over only with this signer.
- */
-const ORACLE_SIGNER = "orc1TYY5L4B4ZWDEMayTqu99ikPM9bQo9fqzoaCPP5Q";
 
 /** The lookup tables the messages name, each one time. */
 export const lookupTableKeys = (txs: VersionedTransaction[]): PublicKey[] => {
@@ -463,17 +463,25 @@ const argsFault = (data: Buffer, ctx: FanoutContext): string | null => {
     : "the pre task is not the one the endpoint carries over";
 };
 
-// Accounts: 0 payer, 1 owner, 3 mini_fanout, 5 rent_refund.
+// Accounts: 0 payer, 1 owner, 2 namespace, 3 mini_fanout, 4 task_queue,
+// 5 rent_refund, 6 mint. The endpoint leaves the namespace signer unset, so
+// Anchor fills it with the provider wallet: the fee payer.
 const initializeMiniFanout: Known<FanoutContext> = {
-  accounts: 6,
+  accounts: 7,
   check: (keys, ctx, data) =>
     !keys[0].equals(ctx.feePayer)
       ? NOT_FEE_PAYER
       : !keys[1].equals(ctx.destination)
         ? NOT_DESTINATION_OWNER
-        : !isOneOf(keys[5], [ctx.feePayer, ctx.destination])
-          ? "the rent refund is not the fee payer or the destination"
-          : argsFault(data, ctx),
+        : !keys[2].equals(ctx.feePayer)
+          ? "the namespace is not the fee payer"
+          : !keys[4].equals(TASK_QUEUE_ID)
+            ? "the task queue is not the Helium task queue"
+            : !isOneOf(keys[5], [ctx.feePayer, ctx.destination])
+              ? "the rent refund is not the fee payer or the destination"
+              : !keys[6].equals(HNT_MINT)
+                ? "the fanout mint is not HNT"
+                : argsFault(data, ctx),
 };
 
 // Accounts: 0 payer, 1 mini_fanout.
@@ -694,6 +702,84 @@ export const checkRecipients = (
             fault.why
           }`
         );
+    }
+  }
+  return setFault(resolved, ctx);
+};
+
+const REMOVE_ENTITY_FROM_CRON = "remove_entity_from_cron_v0";
+const UPDATE_COMPRESSION_DESTINATION = "update_compression_destination_v0";
+
+/** A system transfer from the source to the destination. */
+const isSourceToDestination = (ix: Instruction | undefined, ctx: Context) =>
+  !!ix &&
+  ix.program.equals(SystemProgram.programId) &&
+  ix.data.length >= 4 &&
+  ix.data.readUInt32LE(0) === SYSTEM_TRANSFER &&
+  ix.keys.length >= 2 &&
+  ix.keys[0].equals(ctx.source) &&
+  ix.keys[1].equals(ctx.destination);
+
+/**
+ * The rules that read more than one instruction. A cron removal refunds the
+ * source, so the next instruction must send that rent on to the destination.
+ * A closed mini fanout must be a split of the source, and the response must
+ * create its replacement and point the hotspot's rewards to it.
+ */
+const setFault = (
+  resolved: Instruction[][],
+  ctx: Context
+): RecipientVerdict => {
+  const all = resolved.flat();
+  for (const [t, instructions] of resolved.entries()) {
+    for (const [i, ix] of instructions.entries()) {
+      const at = `tx ${t + 1} ix ${i + 1}`;
+      if (
+        isKnown(
+          ix,
+          HPL_CRONS_PROGRAM_ID,
+          REMOVE_ENTITY_FROM_CRON,
+          removeEntityFromCron
+        ) &&
+        !isSourceToDestination(instructions[i + 1], ctx)
+      )
+        return refused(
+          `${at} hpl-crons ${REMOVE_ENTITY_FROM_CRON}: the cron rent is not forwarded to the destination`
+        );
+      if (
+        !isKnown(ix, MINI_FANOUT_PROGRAM_ID, CLOSE_MINI_FANOUT, { accounts: 2 })
+      )
+        continue;
+      const label = `${at} mini-fanout ${CLOSE_MINI_FANOUT}`;
+      const split = ctx.splits.find((s) =>
+        ix.keys[1].equals(new PublicKey(s.fanout))
+      );
+      if (!split)
+        return refused(
+          `${label}: the closed mini fanout is not one of the source's splits`
+        );
+      const recipient = recipientKey(
+        HNT_LAZY_DISTRIBUTOR,
+        new PublicKey(split.asset)
+      )[0];
+      const replacement = ctx.fanouts.find((f) =>
+        f.recipient.equals(recipient)
+      );
+      const pointed =
+        !!replacement &&
+        all.some(
+          (u) =>
+            isKnown(
+              u,
+              LAZY_DISTRIBUTOR_PROGRAM_ID,
+              UPDATE_COMPRESSION_DESTINATION,
+              updateCompressionDestination
+            ) &&
+            u.keys[0].equals(recipient) &&
+            u.keys[2].equals(replacement.key)
+        );
+      if (!pointed)
+        return refused(`${label}: the closed split is not replaced`);
     }
   }
   return { kind: "ok" };
