@@ -4,6 +4,7 @@ import { LAMPORTS_PER_SOL } from "@solana/web3.js";
 import { Prices } from "./prices";
 import {
   HELIUM_MOBILE_SUBSCRIBER_COLLECTION,
+  Lamports,
   TokenHolding,
   TokenProgram,
   WalletOverview,
@@ -83,8 +84,8 @@ export type Classification = {
   /** Plain hotspots paying another wallet. Kept as is: the user chose it. */
   destinationsOther: number;
   /**
-   * The wallet has a queued cron with a claim by wallet. That claim gets
-   * nothing after the move, so the migration tears the cron down.
+   * The wallet has a cron with a claim by wallet, queued or not. That claim
+   * gets nothing after the move, so the migration tears the cron down.
    */
   walletCron: boolean;
   /**
@@ -92,7 +93,7 @@ export type Classification = {
    * instruction withdraws them, so the teardown leaves them there. 0 with no
    * such cron.
    */
-  claimPayerStranded: number;
+  claimPayerStranded: Lamports;
   delegationBots: number;
   signals: EdgeCaseSignal[];
   /** Mints off the happy path that the wallet holds but that have no price. */
@@ -217,9 +218,8 @@ export const classifyWallet = (
   }
 
   const { cron } = overview.automation;
-  const walletCron = Boolean(
-    cron && !cron.removedFromQueue && cron.claims.wallet > 0
-  );
+  // The endpoint's rule: it reads the claims, not the queue state.
+  const walletCron = Boolean(cron && cron.claims.wallet > 0);
 
   // A wallet-claim cron needs a teardown. A cron that claims only by hotspot
   // keeps paying the hotspot's destination or new owner, so it stays.
@@ -250,7 +250,9 @@ export const classifyWallet = (
       (d) => d.kind === "other"
     ).length,
     walletCron,
-    claimPayerStranded: walletCron ? overview.automation.claimPayerLamports : 0,
+    claimPayerStranded: walletCron
+      ? overview.automation.claimPayerLamports
+      : (0 as Lamports),
     delegationBots: overview.delegationBots.length,
     signals,
     unpricedMints: [...unpricedMints],

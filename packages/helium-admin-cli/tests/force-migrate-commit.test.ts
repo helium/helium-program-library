@@ -5,6 +5,7 @@ import {
   LAMPORTS_PER_SOL,
   PublicKey,
   SystemProgram,
+  TransactionInstruction,
   TransactionMessage,
   VersionedTransaction,
 } from "@solana/web3.js";
@@ -116,7 +117,7 @@ const response = (
   opts: {
     tip?: boolean;
     next?: Record<string, unknown>;
-    warnings?: string[];
+    warnings?: unknown;
   } = {}
 ): HttpResponse => ({
   status: 200,
@@ -364,6 +365,25 @@ describe("runCommit", () => {
     ]);
   });
 
+  it("keeps only the text warnings of a response", async () => {
+    const world = new World();
+    const row = world.add(funded());
+    world.replies(row.magicWallet, () =>
+      response([endpointTx(row.magicWallet)], { warnings: [7, "w", null] })
+    );
+    await run(world, [row]);
+    expect(
+      world.events.filter((e) => e.event === "warning").map((e) => e.warnings)
+    ).to.deep.equal([["w"]]);
+    const other = new World();
+    const next = other.add(funded());
+    other.replies(next.magicWallet, () =>
+      response([endpointTx(next.magicWallet)], { warnings: "not a list" })
+    );
+    await run(other, [next]);
+    expect(other.events.filter((e) => e.event === "warning")).to.deep.equal([]);
+  });
+
   it("writes no warning event for a response without warnings", async () => {
     const world = new World();
     const row = world.add(funded());
@@ -473,6 +493,108 @@ describe("runCommit", () => {
     });
     expect(world.signed).to.equal(0);
     expect(world.sent).to.deep.equal([]);
+  });
+
+  it("checks a new mini fanout against the split it read for the wallet", async () => {
+    const programId = new PublicKey(
+      "mfanLprNnaiP4RX9Zz1BMcDosYHCqnG24H1fMEbi9Gn"
+    );
+    const asset = Keypair.generate().publicKey;
+    const oldFanout = Keypair.generate().publicKey;
+    const u32 = (n: number) => {
+      const b = Buffer.alloc(4);
+      b.writeUInt32LE(n);
+      return b;
+    };
+    const meta = (pubkey: PublicKey, isSigner = false) => ({
+      pubkey,
+      isSigner,
+      isWritable: true,
+    });
+    // close_mini_fanout_v0, then initialize_mini_fanout_v0 with one share of
+    // weight 100 for the destination, the hotspot as seed and no pre task.
+    const swap = (source: PublicKey) => {
+      const tx = new VersionedTransaction(
+        new TransactionMessage({
+          payerKey: feePayer.publicKey,
+          recentBlockhash: blockhash,
+          instructions: [
+            new TransactionInstruction({
+              programId,
+              keys: [meta(source, true), meta(oldFanout)],
+              data: Buffer.from([109, 146, 148, 131, 197, 10, 203, 100]),
+            }),
+            new TransactionInstruction({
+              programId,
+              keys: [
+                meta(feePayer.publicKey, true),
+                meta(destination),
+                meta(Keypair.generate().publicKey),
+                meta(Keypair.generate().publicKey),
+                meta(Keypair.generate().publicKey),
+                meta(feePayer.publicKey),
+              ],
+              data: Buffer.concat([
+                Buffer.from([12, 208, 96, 31, 251, 243, 182, 247]),
+                u32(0),
+                u32(1),
+                destination.toBuffer(),
+                Buffer.from([0]),
+                u32(100),
+                u32(32),
+                asset.toBuffer(),
+                Buffer.from([0]),
+              ]),
+            }),
+          ],
+        }).compileToV0Message()
+      );
+      tx.sign([feePayer]);
+      return Buffer.from(tx.serialize()).toString("base64");
+    };
+    const world = new World();
+    const add = (email: string, shareOf: (source: PublicKey) => PublicKey) => {
+      const state = funded();
+      const row = world.add(state, email);
+      state.splits = [
+        {
+          asset: asset.toBase58(),
+          fanout: oldFanout.toBase58(),
+          owner: row.magicWallet.toBase58(),
+          rentRefund: row.magicWallet.toBase58(),
+          lamports: 5_000_000 as Lamports,
+          tokenAccountLamports: 2_039_280 as Lamports,
+          tokenAmount: "0",
+          numShares: 1,
+          shares: [
+            {
+              wallet: shareOf(row.magicWallet).toBase58(),
+              kind: "share",
+              amount: "100",
+            },
+          ],
+          scheduleLen: 0,
+          preTaskUrl: null,
+        },
+      ];
+      world.replies(row.magicWallet, () => response([swap(row.magicWallet)]));
+      return row;
+    };
+    const partner = Keypair.generate().publicKey;
+    const rows = [
+      add("a@x.io", (source) => source),
+      add("b@x.io", () => partner),
+    ];
+    const { counts } = await run(world, rows);
+    expect(counts.migrated).to.equal(1);
+    expect(counts.manual).to.equal(1);
+    expect(world.manual[0]).to.deep.equal({
+      line: rows[1].line,
+      owner: rows[1].magicWallet.toBase58(),
+      reason:
+        "recipient: tx 1 ix 2 mini-fanout initialize_mini_fanout_v0: the shares are not the shares of the closed mini fanout, with the destination for the source",
+    });
+    expect(world.signed).to.equal(1);
   });
 
   describe("lookup tables", () => {

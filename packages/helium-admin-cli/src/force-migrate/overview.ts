@@ -103,6 +103,13 @@ export type WelcomePackHolding = {
   rentRefund: string;
 };
 
+/** One share of a mini fanout: a weight ("share") or a fixed token amount. */
+export type SplitShare = {
+  wallet: string;
+  kind: "share" | "fixed";
+  amount: string;
+};
+
 /** A hotspot whose HNT rewards go to a mini fanout (a split). */
 export type SplitHolding = {
   asset: string;
@@ -116,6 +123,8 @@ export type SplitHolding = {
   /** HNT in the fanout. The close sends it to the owner's HNT account. */
   tokenAmount: string;
   numShares: number;
+  /** Who the fanout pays, in the order on chain. */
+  shares: SplitShare[];
   scheduleLen: number;
   /** The pre task URL, when the fanout has a remote pre task. */
   preTaskUrl: string | null;
@@ -440,6 +449,14 @@ const fetchRecipients = async (
         ? unpackAccount(fanout.tokenAccount, tokenInfo).amount.toString()
         : "0",
       numShares: fanout.shares.length,
+      shares: fanout.shares.map(
+        ({ wallet, share }): SplitShare => ({
+          wallet: wallet.toBase58(),
+          ...(share.fixed
+            ? { kind: "fixed", amount: share.fixed.amount.toString() }
+            : { kind: "share", amount: String(share.share?.amount) }),
+        })
+      ),
       scheduleLen: Buffer.byteLength(fanout.schedule),
       preTaskUrl: fanout.preTask?.remoteV0?.url ?? null,
     };

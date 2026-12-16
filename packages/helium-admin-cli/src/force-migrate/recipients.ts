@@ -6,6 +6,7 @@ import { PROGRAM_ID as WELCOME_PACK_PROGRAM_ID } from "@helium/welcome-pack-sdk"
 import {
   ASSOCIATED_TOKEN_PROGRAM_ID,
   getAssociatedTokenAddressSync,
+  NATIVE_MINT,
   TOKEN_PROGRAM_ID,
 } from "@solana/spl-token";
 import { createHash } from "crypto";
@@ -16,14 +17,16 @@ import {
   SystemProgram,
   VersionedTransaction,
 } from "@solana/web3.js";
+import { SplitHolding, SplitShare } from "./overview";
 
 /**
  * The recipient check of a migrate response. The run signs for the source
  * wallet, so every instruction must be one the migrate endpoint builds, and
  * each one that moves value must pay an account this file can name: the
  * destination, its token accounts, the fee payer, a Jito tip account, or a
- * mini fanout the response creates for the destination. All else is refused:
- * an unknown program, an unknown instruction, another recipient.
+ * mini fanout the response creates for the destination with the shares of the
+ * one it closes. All else is refused: an unknown program, an unknown
+ * instruction, another recipient.
  */
 
 export type RecipientContext = {
@@ -33,6 +36,8 @@ export type RecipientContext = {
   feePayer: PublicKey;
   /** Every lookup table the messages name. */
   tables: AddressLookupTableAccount[];
+  /** The mini fanouts of the source's hotspots, as read on chain. */
+  splits: Pick<SplitHolding, "asset" | "fanout" | "shares">[];
 };
 
 export type RecipientVerdict =
@@ -76,10 +81,19 @@ type Instruction = { program: PublicKey; keys: PublicKey[]; data: Buffer };
 /** Why an instruction is refused. Without a name, it is not one we know. */
 type Fault = { instruction?: string; why: string };
 
-/** The context, and the mini fanouts the response creates. See newFanouts. */
-type Context = RecipientContext & { fanouts: PublicKey[] };
+/** The context, and the mini fanouts the response closes. */
+type FanoutContext = RecipientContext & { closedFanouts: PublicKey[] };
 
-type Rule = (ix: Instruction, ctx: Context) => Fault | null;
+/** The context, and what the whole response gives: see checkRecipients. */
+type Context = FanoutContext & {
+  /** The mini fanouts the response creates. See newFanouts. */
+  fanouts: PublicKey[];
+  /** See feePayerRefunds. */
+  feePayerRefunds: PublicKey[];
+};
+
+/** A rule states the context it reads, so a first pass can use it early. */
+type Rule<C = Context> = (ix: Instruction, ctx: C) => Fault | null;
 
 const isOneOf = (key: PublicKey, list: PublicKey[]) =>
   list.some((k) => k.equals(key));
@@ -114,8 +128,13 @@ const system: Rule = ({ keys, data }, ctx) => {
 };
 
 /** The token account of the destination wallet for a mint. */
-const destinationAta = (mint: PublicKey, ctx: Context) =>
+const destinationAta = (mint: PublicKey, ctx: RecipientContext) =>
   getAssociatedTokenAddressSync(mint, ctx.destination, true);
+
+const NOT_DESTINATION_ATA =
+  "the recipient is not the destination's token account for the mint";
+const NOT_DESTINATION_OWNER = "the owner is not the destination";
+const NOT_FEE_PAYER = "the payer is not the fee payer";
 
 const TOKEN_CLOSE_ACCOUNT = 9;
 const TOKEN_TRANSFER_CHECKED = 12;
@@ -126,32 +145,40 @@ const token: Rule = ({ keys, data }, ctx) => {
     const [, mint, to] = keys;
     return to.equals(destinationAta(mint, ctx))
       ? null
-      : {
-          instruction: "token transferChecked",
-          why: "the recipient is not the destination's token account for the mint",
-        };
+      : { instruction: "token transferChecked", why: NOT_DESTINATION_ATA };
   }
-  if (data[0] === TOKEN_CLOSE_ACCOUNT && keys.length >= 3)
-    return isOneOf(keys[1], [ctx.destination, ctx.feePayer])
+  if (data[0] === TOKEN_CLOSE_ACCOUNT && keys.length >= 3) {
+    const instruction = "token closeAccount";
+    const [account, to] = keys;
+    if (to.equals(ctx.destination)) return null;
+    if (!to.equals(ctx.feePayer))
+      return {
+        instruction,
+        why: "the rent goes to an account that is not the destination or the fee payer",
+      };
+    return isOneOf(account, ctx.feePayerRefunds)
       ? null
       : {
-          instruction: "token closeAccount",
-          why: "the rent goes to an account that is not the destination or the fee payer",
+          instruction,
+          why: "the rent goes to the fee payer for an account that must refund the destination",
         };
+  }
   return { why: `token instruction ${data[0]} is not allowed` };
 };
 
-/** Only create and createIdempotent. Create can have no data. */
-const associatedToken: Rule = ({ keys, data }, ctx) => {
+/**
+ * Only create and createIdempotent. Create can have no data. Keys: 0 payer,
+ * 1 token account, 2 owner, 3 mint.
+ */
+const associatedToken: Rule<RecipientContext> = ({ keys, data }, ctx) => {
   const type = data[0] ?? 0;
   if (type > 1 || keys.length < 4)
     return { why: `associated token instruction ${type} is not allowed` };
   const instruction = "associated token create";
   const [payer, , owner] = keys;
   if (!owner.equals(ctx.destination))
-    return { instruction, why: "the owner is not the destination" };
-  if (!payer.equals(ctx.feePayer))
-    return { instruction, why: "the payer is not the fee payer" };
+    return { instruction, why: NOT_DESTINATION_OWNER };
+  if (!payer.equals(ctx.feePayer)) return { instruction, why: NOT_FEE_PAYER };
   return null;
 };
 
@@ -167,11 +194,26 @@ const discriminator = (name: string) =>
 
 const discriminatorOf = (data: Buffer) => data.subarray(0, 8).toString("hex");
 
-/** Why the accounts of a known instruction are refused, or null. */
-type AccountCheck = (keys: PublicKey[], ctx: Context) => string | null;
+/** Why a known instruction is refused, or null. */
+type AccountCheck<C> = (
+  keys: PublicKey[],
+  ctx: C,
+  data: Buffer
+) => string | null;
 
 /** An Anchor instruction we take: the accounts the check reads, and the check. */
-type Known = { accounts: number; check: AccountCheck };
+type Known<C = Context> = { accounts: number; check: AccountCheck<C> };
+
+/** The named instruction of the program, with the accounts its check reads. */
+const isKnown = (
+  ix: Instruction,
+  program: PublicKey,
+  name: string,
+  known: { accounts: number }
+) =>
+  ix.program.equals(program) &&
+  discriminatorOf(ix.data) === discriminator(name) &&
+  ix.keys.length >= known.accounts;
 
 /** A rule that takes only the named instructions of an Anchor program. */
 const anchorProgram = (label: string, known: Record<string, Known>): Rule => {
@@ -186,15 +228,15 @@ const anchorProgram = (label: string, known: Record<string, Known>): Rule => {
     const k = byDiscriminator.get(tag);
     if (!k || keys.length < k.accounts)
       return { why: `${label} instruction ${tag} is not allowed` };
-    const why = k.check(keys, ctx);
+    const why = k.check(keys, ctx, data);
     return why ? { instruction: `${label} ${k.name}`, why } : null;
   };
 };
 
-const NOT_FEE_PAYER = "the payer is not the fee payer";
+const TRANSFER_POSITION = "transfer_position_v0";
 
 // Accounts: 0 payer, 2 mint, 4 to_token_account, 6 to.
-const transferPosition: Known = {
+const transferPosition: Known<RecipientContext> = {
   accounts: 7,
   check: (keys, ctx) =>
     !keys[0].equals(ctx.feePayer)
@@ -202,7 +244,7 @@ const transferPosition: Known = {
       : !keys[6].equals(ctx.destination)
         ? "the new owner is not the destination"
         : !keys[4].equals(destinationAta(keys[2], ctx))
-          ? "the recipient is not the destination's token account for the mint"
+          ? NOT_DESTINATION_ATA
           : null,
 };
 
@@ -258,19 +300,86 @@ const closeEntityClaimCron: Known = {
 };
 
 const INITIALIZE_MINI_FANOUT = "initialize_mini_fanout_v0";
+const CLOSE_MINI_FANOUT = "close_mini_fanout_v0";
 
-// Accounts: 0 payer, 1 owner, 3 mini_fanout, 5 rent_refund. The shares in the
-// arguments are not read: who the new fanout pays later is not checked here.
-const initializeMiniFanout: Known = {
+/**
+ * The Borsh arguments of initialize_mini_fanout_v0 that the check reads. The
+ * data, after the discriminator: schedule (string), shares (a list of a
+ * wallet and an enum: 0 Share { amount: u32 }, 1 Fixed { amount: u64 }), seed
+ * (bytes), pre_task. The pre task is not read. Null when the data is short or
+ * has an unknown share kind.
+ */
+const decodeFanoutArgs = (
+  data: Buffer
+): { shares: SplitShare[]; seed: Buffer } | null => {
+  let at = 8;
+  const take = (length: number) => {
+    if (at + length > data.length) throw new RangeError("short data");
+    at += length;
+    return data.subarray(at - length, at);
+  };
+  const bytes = () => take(take(4).readUInt32LE(0));
+  try {
+    bytes();
+    const count = take(4).readUInt32LE(0);
+    const shares: SplitShare[] = [];
+    for (let i = 0; i < count; i++) {
+      const wallet = new PublicKey(take(32)).toBase58();
+      const kind = take(1)[0];
+      if (kind > 1) return null;
+      shares.push(
+        kind === 0
+          ? { wallet, kind: "share", amount: `${take(4).readUInt32LE(0)}` }
+          : { wallet, kind: "fixed", amount: `${take(8).readBigUInt64LE(0)}` }
+      );
+    }
+    return { shares, seed: bytes() };
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * The new fanout must pay who the closed fanout paid, with the destination in
+ * the place of the source. The endpoint seeds the new fanout with the hotspot,
+ * so the seed names the split it replaces.
+ */
+const sharesFault = (data: Buffer, ctx: FanoutContext): string | null => {
+  const args = decodeFanoutArgs(data);
+  if (!args) return "the arguments do not decode";
+  const hotspot =
+    args.seed.length === 32 ? new PublicKey(args.seed).toBase58() : null;
+  const old = ctx.splits.find((s) => s.asset === hotspot);
+  if (!old || !isOneOf(new PublicKey(old.fanout), ctx.closedFanouts))
+    return "the mini fanout it replaces is not one this response closes";
+  const source = ctx.source.toBase58();
+  const same =
+    args.shares.length === old.shares.length &&
+    old.shares.every((want, i) => {
+      const got = args.shares[i];
+      return (
+        got.wallet ===
+          (want.wallet === source ? ctx.destination.toBase58() : want.wallet) &&
+        got.kind === want.kind &&
+        got.amount === want.amount
+      );
+    });
+  return same
+    ? null
+    : "the shares are not the shares of the closed mini fanout, with the destination for the source";
+};
+
+// Accounts: 0 payer, 1 owner, 3 mini_fanout, 5 rent_refund.
+const initializeMiniFanout: Known<FanoutContext> = {
   accounts: 6,
-  check: (keys, ctx) =>
+  check: (keys, ctx, data) =>
     !keys[0].equals(ctx.feePayer)
       ? NOT_FEE_PAYER
       : !keys[1].equals(ctx.destination)
-        ? "the owner is not the destination"
-        : isOneOf(keys[5], [ctx.feePayer, ctx.destination])
-          ? null
-          : "the rent refund is not the fee payer or the destination",
+        ? NOT_DESTINATION_OWNER
+        : !isOneOf(keys[5], [ctx.feePayer, ctx.destination])
+          ? "the rent refund is not the fee payer or the destination"
+          : sharesFault(data, ctx),
 };
 
 // Accounts: 0 payer, 1 mini_fanout.
@@ -302,7 +411,7 @@ const RULES: [PublicKey, Rule][] = [
   [
     VSR_PROGRAM_ID,
     anchorProgram("voter-stake-registry", {
-      transfer_position_v0: transferPosition,
+      [TRANSFER_POSITION]: transferPosition,
     }),
   ],
   [
@@ -330,7 +439,7 @@ const RULES: [PublicKey, Rule][] = [
     anchorProgram("mini-fanout", {
       [INITIALIZE_MINI_FANOUT]: initializeMiniFanout,
       schedule_task_v0: scheduleTask,
-      close_mini_fanout_v0: boundOnChain,
+      [CLOSE_MINI_FANOUT]: boundOnChain,
     }),
   ],
   [
@@ -361,21 +470,60 @@ const instructionsOf = (
   }
 };
 
+/** The mini fanouts the response closes. Accounts: 1 mini_fanout. */
+const closedFanouts = (all: Instruction[]): PublicKey[] =>
+  all
+    .filter((ix) =>
+      isKnown(ix, MINI_FANOUT_PROGRAM_ID, CLOSE_MINI_FANOUT, { accounts: 2 })
+    )
+    .map((ix) => ix.keys[1]);
+
 /**
  * The mini fanouts the response creates for the destination with the fee
  * payer's SOL. The fee payer can fund one, a task can be scheduled on one,
  * and a hotspot can send its rewards to one.
  */
-const newFanouts = (all: Instruction[], ctx: RecipientContext): PublicKey[] =>
+const newFanouts = (all: Instruction[], ctx: FanoutContext): PublicKey[] =>
   all
     .filter(
       (ix) =>
-        ix.program.equals(MINI_FANOUT_PROGRAM_ID) &&
-        discriminatorOf(ix.data) === discriminator(INITIALIZE_MINI_FANOUT) &&
-        ix.keys.length >= initializeMiniFanout.accounts &&
-        initializeMiniFanout.check(ix.keys, { ...ctx, fanouts: [] }) === null
+        isKnown(
+          ix,
+          MINI_FANOUT_PROGRAM_ID,
+          INITIALIZE_MINI_FANOUT,
+          initializeMiniFanout
+        ) && initializeMiniFanout.check(ix.keys, ctx, ix.data) === null
     )
     .map((ix) => ix.keys[3]);
+
+/**
+ * The source token accounts whose rent can go to the fee payer: the fee payer
+ * pays in the response for the destination's token account of the same mint,
+ * in a create or in a position transfer. This is the refund the endpoint
+ * builds. A wrapped SOL account is never one: its close pays out the SOL it
+ * holds, and the endpoint moves that SOL to the destination without a close.
+ */
+const feePayerRefunds = (
+  all: Instruction[],
+  ctx: RecipientContext
+): PublicKey[] =>
+  all
+    .flatMap((ix) =>
+      ix.program.equals(ASSOCIATED_TOKEN_PROGRAM_ID) &&
+      associatedToken(ix, ctx) === null
+        ? [ix.keys[3]]
+        : isKnown(ix, VSR_PROGRAM_ID, TRANSFER_POSITION, transferPosition) &&
+            transferPosition.check(ix.keys, ctx, ix.data) === null
+          ? [ix.keys[2]]
+          : []
+    )
+    .filter((mint) => !mint.equals(NATIVE_MINT))
+    .map((mint) => getAssociatedTokenAddressSync(mint, ctx.source, true));
+
+const refused = (reason: string): RecipientVerdict => ({
+  kind: "refused",
+  reason,
+});
 
 /**
  * Checks every instruction of a migrate response. Takes the whole response:
@@ -389,30 +537,31 @@ export const checkRecipients = (
   for (const [t, tx] of txs.entries()) {
     const instructions = instructionsOf(tx, context.tables);
     if (!instructions)
-      return {
-        kind: "refused",
-        reason: `tx ${t + 1}: lookup tables do not resolve`,
-      };
+      return refused(`tx ${t + 1}: lookup tables do not resolve`);
     resolved.push(instructions);
   }
-  const ctx = { ...context, fanouts: newFanouts(resolved.flat(), context) };
+  const all = resolved.flat();
+  const closing = { ...context, closedFanouts: closedFanouts(all) };
+  const ctx: Context = {
+    ...closing,
+    fanouts: newFanouts(all, closing),
+    feePayerRefunds: feePayerRefunds(all, context),
+  };
   for (const [t, instructions] of resolved.entries()) {
     for (const [i, ix] of instructions.entries()) {
       const at = `tx ${t + 1} ix ${i + 1}`;
       const rule = RULES.find(([program]) => program.equals(ix.program))?.[1];
       if (!rule)
-        return {
-          kind: "refused",
-          reason: `${at}: program ${ix.program.toBase58()} is not allowed`,
-        };
+        return refused(
+          `${at}: program ${ix.program.toBase58()} is not allowed`
+        );
       const fault = rule(ix, ctx);
       if (fault)
-        return {
-          kind: "refused",
-          reason: `${at}${fault.instruction ? ` ${fault.instruction}` : ""}: ${
+        return refused(
+          `${at}${fault.instruction ? ` ${fault.instruction}` : ""}: ${
             fault.why
-          }`,
-        };
+          }`
+        );
     }
   }
   return { kind: "ok" };

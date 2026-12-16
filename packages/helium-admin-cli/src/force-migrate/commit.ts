@@ -286,13 +286,21 @@ const nothingToMove = (
 };
 
 type Decoded =
-  | { kind: "ok"; txs: VersionedTransaction[]; route: Route | null }
+  | {
+      kind: "ok";
+      txs: VersionedTransaction[];
+      route: Route | null;
+      warnings: string[];
+    }
   | { kind: "bad"; reason: string };
 
 /** Decodes a response and picks its route from the tip metadata. */
 const decode = (data: MigrateResponse): Decoded => {
+  const warnings = Array.isArray(data.warnings)
+    ? data.warnings.filter((w) => typeof w === "string")
+    : [];
   const list = data.transactionData?.transactions ?? [];
-  if (list.length === 0) return { kind: "ok", txs: [], route: null };
+  if (list.length === 0) return { kind: "ok", txs: [], route: null, warnings };
   const tips = list.filter((t) => t.metadata?.type === "jito_tip").length;
   if (tips > 1) return { kind: "bad", reason: "several tips" };
   if (tips === 1 && list.length === 1)
@@ -304,7 +312,7 @@ const decode = (data: MigrateResponse): Decoded => {
         Buffer.from(t.serializedTransaction, "base64")
       )
     );
-    return { kind: "ok", txs, route: tips === 1 ? "bundle" : "rpc" };
+    return { kind: "ok", txs, route: tips === 1 ? "bundle" : "rpc", warnings };
   } catch {
     return { kind: "bad", reason: "undecodable tx" };
   }
@@ -476,16 +484,13 @@ export const migrateWallet = async (
       const decoded = decode(data);
       if (decoded.kind === "bad") return fail(`response: ${decoded.reason}`);
       const hasMore = data.hasMore === true && data.nextParams !== undefined;
-      const warnings = Array.isArray(data.warnings)
-        ? data.warnings.filter((w) => typeof w === "string")
-        : [];
-      if (warnings.length > 0)
+      if (decoded.warnings.length > 0)
         deps.log.append({
           event: "warning",
           owner: ownerStr,
           destination: destStr,
           call,
-          warnings,
+          warnings: decoded.warnings,
         });
 
       if (decoded.txs.length > 0) {
@@ -514,6 +519,7 @@ export const migrateWallet = async (
           destination,
           feePayer: deps.feePayer,
           tables,
+          splits: current.overview.splits,
         });
         if (recipients.kind === "refused")
           return manual(`recipient: ${recipients.reason}`, destStr);

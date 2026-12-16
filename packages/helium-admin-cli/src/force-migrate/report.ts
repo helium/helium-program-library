@@ -1,4 +1,5 @@
 import { Classification, EdgeCaseSignal, WalletStatus } from "./classify";
+import { Lamports } from "./overview";
 import { PrivyResult } from "./privy";
 
 export type ReportRow = {
@@ -30,7 +31,23 @@ export const csvLine = (fields: (string | number)[]): string =>
 
 const usd = (n: number) => `$${n.toFixed(2)}`;
 
-const sol = (lamports: number) => `${(lamports / 1e9).toFixed(9)} SOL`;
+const sol = (lamports: Lamports) => `${(lamports / 1e9).toFixed(9)} SOL`;
+
+/** The total, the max and the median of the amounts, or null with none. */
+const lamportSpread = (
+  amounts: Lamports[]
+): { total: Lamports; max: Lamports; median: Lamports } | null => {
+  if (amounts.length === 0) return null;
+  const sorted = [...amounts].sort((a, b) => a - b);
+  const mid = sorted.length >> 1;
+  return {
+    total: sorted.reduce((a, b) => a + b, 0) as Lamports,
+    max: sorted[sorted.length - 1],
+    median: (sorted.length % 2
+      ? sorted[mid]
+      : (sorted[mid - 1] + sorted[mid]) / 2) as Lamports,
+  };
+};
 
 const describeSignal = (s: EdgeCaseSignal): string =>
   s.kind === "token"
@@ -47,6 +64,7 @@ export const EDGE_CASES_HEADER = csvLine([
   "other_usd",
   "hotspots",
   "positions",
+  "claim_payer_lamports",
   "signals",
 ]);
 
@@ -61,6 +79,7 @@ export const edgeCaseCsvLine = (
     row.classification.usd.other.toFixed(2),
     row.classification.hotspots,
     row.classification.positions,
+    row.classification.claimPayerStranded,
     row.classification.signals.map(describeSignal).join("; "),
   ]);
 
@@ -102,7 +121,7 @@ export class RunSummary {
   destinationsOther = 0;
   walletCrons = 0;
   /** claim_payer lamports per wallet that strands some. In no fee or SOL total. */
-  private readonly claimPayerStranded: number[] = [];
+  private readonly claimPayerStranded: Lamports[] = [];
   delegationBots = 0;
   /** Worst status per email; an email with a failed wallet is in errorEmails. */
   private readonly emails = new Map<string, WalletStatus>();
@@ -186,16 +205,7 @@ export class RunSummary {
       const more = map.size > n ? `\n\n${map.size - n} more not shown.` : "";
       return `${head}\n${rows.join("\n")}${more}\n`;
     };
-    const stranded = [...this.claimPayerStranded].sort((a, b) => a - b);
-    const mid = stranded.length >> 1;
-    const strandedSpread =
-      stranded.length === 0
-        ? ""
-        : ` Max ${sol(stranded[stranded.length - 1])}, median ${sol(
-            stranded.length % 2
-              ? stranded[mid]
-              : (stranded[mid - 1] + stranded[mid]) / 2
-          )}.`;
+    const stranded = lamportSpread(this.claimPayerStranded);
     return `# Force migration dry run
 
 Input: ${meta.input}
@@ -246,12 +256,16 @@ An email takes the worst status of its Magic wallets.
 |---|---:|
 | Hotspots paying the Magic wallet (reset on move) | ${this.destinationsSelf} |
 | Hotspots paying another wallet (kept) | ${this.destinationsOther} |
-| Wallets with a queued wallet-claim cron (torn down) | ${this.walletCrons} |
+| Wallets with a wallet-claim cron (torn down) | ${this.walletCrons} |
 | Delegation claim bots (follow the position) | ${this.delegationBots} |
 
 Stranded claim_payer SOL (not returned by teardown): ${sol(
-      stranded.reduce((a, b) => a + b, 0)
-    )} across ${stranded.length} wallets.${strandedSpread}
+      stranded?.total ?? (0 as Lamports)
+    )} across ${this.claimPayerStranded.length} wallets.${
+      stranded
+        ? ` Max ${sol(stranded.max)}, median ${sol(stranded.median)}.`
+        : ""
+    }
 
 ## Manual after move (leftovers)
 

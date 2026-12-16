@@ -1,3 +1,4 @@
+import { BN, BorshInstructionCoder, Idl } from "@anchor-lang/core";
 import {
   createApproveInstruction,
   createAssociatedTokenAccountIdempotentInstruction,
@@ -9,6 +10,7 @@ import {
   createTransferInstruction,
   AuthorityType,
   getAssociatedTokenAddressSync,
+  NATIVE_MINT,
 } from "@solana/spl-token";
 import {
   AddressLookupTableAccount,
@@ -25,6 +27,7 @@ import { expect } from "chai";
 import {
   checkRecipients,
   JITO_TIP_ACCOUNTS,
+  RecipientContext,
   RecipientVerdict,
 } from "../src/force-migrate/recipients";
 
@@ -57,6 +60,7 @@ const check = (
     destination,
     feePayer,
     tables,
+    splits: [],
   });
 
 const ok = (v: RecipientVerdict) => expect(v).to.deep.equal({ kind: "ok" });
@@ -243,10 +247,123 @@ const IDL = {
   },
 };
 
-/** An Anchor instruction. An account that is not given gets a new key. */
+/**
+ * The arguments of initialize_mini_fanout_v0 and their types, copied from the
+ * IDL of the program. Anchor encodes the test data with it.
+ */
+const MINI_FANOUT_ARGS = new BorshInstructionCoder({
+  address: IDL.initialize_mini_fanout_v0.program,
+  metadata: { name: "mini_fanout", version: "0.1.11", spec: "0.1.0" },
+  instructions: [
+    {
+      name: "initializeMiniFanoutV0",
+      discriminator: IDL.initialize_mini_fanout_v0.discriminator,
+      accounts: [],
+      args: [
+        {
+          name: "args",
+          type: { defined: { name: "initializeMiniFanoutArgsV0" } },
+        },
+      ],
+    },
+  ],
+  types: [
+    {
+      name: "initializeMiniFanoutArgsV0",
+      type: {
+        kind: "struct",
+        fields: [
+          { name: "schedule", type: "string" },
+          {
+            name: "shares",
+            type: { vec: { defined: { name: "miniFanoutShareArgV0" } } },
+          },
+          { name: "seed", type: "bytes" },
+          {
+            name: "preTask",
+            type: { option: { defined: { name: "transactionSourceV0" } } },
+          },
+        ],
+      },
+    },
+    {
+      name: "miniFanoutShareArgV0",
+      type: {
+        kind: "struct",
+        fields: [
+          { name: "wallet", type: "pubkey" },
+          { name: "share", type: { defined: { name: "share" } } },
+        ],
+      },
+    },
+    {
+      name: "share",
+      type: {
+        kind: "enum",
+        variants: [
+          { name: "share", fields: [{ name: "amount", type: "u32" }] },
+          { name: "fixed", fields: [{ name: "amount", type: "u64" }] },
+        ],
+      },
+    },
+    {
+      name: "transactionSourceV0",
+      type: {
+        kind: "enum",
+        variants: [
+          {
+            name: "compiledV0",
+            fields: [{ defined: { name: "compiledTransactionV0" } }],
+          },
+          {
+            name: "remoteV0",
+            fields: [
+              { name: "url", type: "string" },
+              { name: "signer", type: "pubkey" },
+            ],
+          },
+        ],
+      },
+    },
+    {
+      name: "compiledTransactionV0",
+      type: {
+        kind: "struct",
+        fields: [
+          { name: "numRwSigners", type: "u8" },
+          { name: "numRoSigners", type: "u8" },
+          { name: "numRw", type: "u8" },
+          { name: "accounts", type: { vec: "pubkey" } },
+          {
+            name: "instructions",
+            type: { vec: { defined: { name: "compiledInstructionV0" } } },
+          },
+          { name: "signerSeeds", type: { vec: { vec: "bytes" } } },
+        ],
+      },
+    },
+    {
+      name: "compiledInstructionV0",
+      type: {
+        kind: "struct",
+        fields: [
+          { name: "programIdIndex", type: "u8" },
+          { name: "accounts", type: "bytes" },
+          { name: "data", type: "bytes" },
+        ],
+      },
+    },
+  ],
+} as Idl);
+
+/**
+ * An Anchor instruction. An account that is not given gets a new key. Without
+ * data, the arguments are four zero bytes.
+ */
 const anchorIx = (
   name: keyof typeof IDL,
-  accounts: Record<string, PublicKey> = {}
+  accounts: Record<string, PublicKey> = {},
+  data?: Buffer
 ) => {
   const idl = IDL[name];
   for (const a of Object.keys(accounts))
@@ -258,7 +375,7 @@ const anchorIx = (
       isSigner: false,
       isWritable: true,
     })),
-    data: Buffer.from([...idl.discriminator, 0, 0, 0, 0]),
+    data: data ?? Buffer.from([...idl.discriminator, 0, 0, 0, 0]),
   });
 };
 
@@ -308,7 +425,7 @@ describe("checkRecipients", () => {
       refused(
         checkRecipients(
           [tx([sol(source, destination)]), tx([sol(source, stranger)])],
-          { source, destination, feePayer, tables: [] }
+          { source, destination, feePayer, tables: [], splits: [] }
         ),
         "tx 2 ix 1 system transfer: the source pays an account that is not the destination"
       );
@@ -384,7 +501,105 @@ describe("checkRecipients", () => {
           createCloseAccountInstruction(sourceAta, destination, source),
         ])
       );
-      ok(check([createCloseAccountInstruction(sourceAta, feePayer, source)]));
+    });
+
+    it("takes a close that refunds the fee payer for the token account it creates", () => {
+      ok(
+        check([
+          createAssociatedTokenAccountIdempotentInstruction(
+            feePayer,
+            destAta,
+            destination,
+            mint
+          ),
+          createTransferCheckedInstruction(
+            sourceAta,
+            mint,
+            destAta,
+            source,
+            7,
+            8
+          ),
+          createCloseAccountInstruction(sourceAta, feePayer, source),
+        ])
+      );
+    });
+
+    it("takes a close that refunds the fee payer for the position it moves", () => {
+      ok(
+        check([
+          anchorIx("transfer_position_v0", {
+            payer: feePayer,
+            mint,
+            from: source,
+            to: destination,
+            to_token_account: destAta,
+          }),
+          createCloseAccountInstruction(sourceAta, feePayer, source),
+        ])
+      );
+    });
+
+    it("refuses a close that refunds the fee payer for any other account", () => {
+      const why =
+        "token closeAccount: the rent goes to the fee payer for an account that must refund the destination";
+      refused(
+        check([createCloseAccountInstruction(sourceAta, feePayer, source)]),
+        `tx 1 ix 1 ${why}`
+      );
+      const create = createAssociatedTokenAccountIdempotentInstruction(
+        feePayer,
+        destAta,
+        destination,
+        mint
+      );
+      for (const account of [
+        getAssociatedTokenAddressSync(key(), source),
+        getAssociatedTokenAddressSync(mint, stranger),
+      ])
+        refused(
+          check([
+            create,
+            createCloseAccountInstruction(account, feePayer, source),
+          ]),
+          `tx 1 ix 2 ${why}`
+        );
+      // A create that is refused gives the fee payer no refund.
+      refused(
+        check([
+          createCloseAccountInstruction(sourceAta, feePayer, source),
+          createAssociatedTokenAccountIdempotentInstruction(
+            source,
+            destAta,
+            destination,
+            mint
+          ),
+        ]),
+        `tx 1 ix 1 ${why}`
+      );
+    });
+
+    it("refuses a wrapped SOL close that refunds the fee payer", () => {
+      const sourceWsol = getAssociatedTokenAddressSync(NATIVE_MINT, source);
+      const create = createAssociatedTokenAccountIdempotentInstruction(
+        feePayer,
+        getAssociatedTokenAddressSync(NATIVE_MINT, destination),
+        destination,
+        NATIVE_MINT
+      );
+      refused(
+        check([
+          create,
+          createCloseAccountInstruction(sourceWsol, feePayer, source),
+        ]),
+        "tx 1 ix 2 token closeAccount: the rent goes to the fee payer for an account that must refund the destination"
+      );
+      ok(
+        check([
+          create,
+          createCloseAccountInstruction(sourceWsol, destination, source),
+        ])
+      );
     });
 
     it("refuses tokens to any other token account", () => {
@@ -717,15 +932,68 @@ describe("checkRecipients", () => {
   });
 
   describe("mini fanout", () => {
+    const asset = key();
+    const oldFanout = key();
+    const partner = key();
     const fanout = key();
+    const U64_MAX = "18446744073709551615";
+    // The closed mini fanout, as the run reads it on chain.
+    const splits: RecipientContext["splits"] = [
+      {
+        asset: asset.toBase58(),
+        fanout: oldFanout.toBase58(),
+        shares: [
+          { wallet: source.toBase58(), kind: "share", amount: "60" },
+          { wallet: partner.toBase58(), kind: "fixed", amount: U64_MAX },
+        ],
+      },
+    ];
+    const share = (wallet: PublicKey, amount: number) => ({
+      wallet,
+      share: { share: { amount } },
+    });
+    const fixed = (wallet: PublicKey, amount: string) => ({
+      wallet,
+      share: { fixed: { amount: new BN(amount) } },
+    });
+    const newShares = [share(destination, 60), fixed(partner, U64_MAX)];
+    const args = (shares: unknown[] = newShares, seed = asset.toBuffer()) =>
+      MINI_FANOUT_ARGS.encode("initializeMiniFanoutV0", {
+        args: {
+          schedule: "0 30 0 * * *",
+          shares,
+          seed,
+          preTask: { remoteV0: { url: "https://oracle/asset", signer: key() } },
+        },
+      });
     const init = {
       payer: feePayer,
       owner: destination,
       mini_fanout: fanout,
       rent_refund: feePayer,
     };
+    const initIx = (data = args(), accounts = init) =>
+      anchorIx("initialize_mini_fanout_v0", accounts, data);
+    const close = anchorIx("close_mini_fanout_v0", {
+      owner: source,
+      mini_fanout: oldFanout,
+    });
     const schedule = { payer: feePayer, mini_fanout: fanout };
     const point = { owner: source, destination: fanout };
+    const checkSplit = (
+      instructions: TransactionInstruction[],
+      read = splits
+    ) =>
+      checkRecipients([tx(instructions)], {
+        source,
+        destination,
+        feePayer,
+        tables: [],
+        splits: read,
+      });
+    const at = "mini-fanout initialize_mini_fanout_v0";
+    const otherShares = `${at}: the shares are not the shares of the closed mini fanout, with the destination for the source`;
+    const notClosed = `${at}: the mini fanout it replaces is not one this response closes`;
 
     it("takes the close of the source's mini fanout", () => {
       ok(check([anchorIx("close_mini_fanout_v0", { owner: source })]));
@@ -737,59 +1005,135 @@ describe("checkRecipients", () => {
           [
             tx([anchorIx("update_compression_destination_v0", point)]),
             tx([
-              anchorIx("initialize_mini_fanout_v0", init),
+              initIx(),
               sol(feePayer, fanout),
               anchorIx("schedule_task_v0", schedule),
             ]),
+            tx([close]),
           ],
-          { source, destination, feePayer, tables: [] }
+          { source, destination, feePayer, tables: [], splits }
         )
       );
       ok(
-        check([
-          anchorIx("initialize_mini_fanout_v0", {
-            ...init,
-            rent_refund: destination,
-          }),
+        checkSplit([
+          close,
+          initIx(args(), { ...init, rent_refund: destination }),
         ])
       );
     });
 
+    it("takes the shares of the closed mini fanout, with the destination for the source", () => {
+      ok(checkSplit([close, initIx()]));
+      // The source has no share: the shares stay as they are.
+      const kept = [share(partner, 40), fixed(stranger, "7")];
+      ok(
+        checkSplit(
+          [close, initIx(args(kept))],
+          [
+            {
+              ...splits[0],
+              shares: [
+                { wallet: partner.toBase58(), kind: "share", amount: "40" },
+                { wallet: stranger.toBase58(), kind: "fixed", amount: "7" },
+              ],
+            },
+          ]
+        )
+      );
+    });
+
+    it("refuses a share for a wallet that the closed mini fanout does not pay", () => {
+      for (const shares of [
+        [...newShares, share(stranger, 1)],
+        [share(destination, 60), fixed(stranger, U64_MAX)],
+        [share(stranger, 60), fixed(partner, U64_MAX)],
+      ])
+        refused(
+          checkSplit([close, initIx(args(shares))]),
+          `tx 1 ix 2 ${otherShares}`
+        );
+    });
+
+    it("refuses a share that stays with the source", () => {
+      refused(
+        checkSplit([
+          close,
+          initIx(args([share(source, 60), fixed(partner, U64_MAX)])),
+        ]),
+        `tx 1 ix 2 ${otherShares}`
+      );
+    });
+
+    it("refuses a share that is not the same in amount, kind or place", () => {
+      for (const shares of [
+        [share(destination, 61), fixed(partner, U64_MAX)],
+        [share(destination, 60), fixed(partner, "5")],
+        [fixed(destination, "60"), fixed(partner, U64_MAX)],
+        [fixed(partner, U64_MAX), share(destination, 60)],
+        [share(destination, 60)],
+        [],
+      ])
+        refused(
+          checkSplit([close, initIx(args(shares))]),
+          `tx 1 ix 2 ${otherShares}`
+        );
+    });
+
+    it("refuses a new mini fanout when the response does not close the one it replaces", () => {
+      refused(checkSplit([initIx()]), `tx 1 ix 1 ${notClosed}`);
+      refused(
+        checkSplit([
+          anchorIx("close_mini_fanout_v0", { owner: source }),
+          initIx(),
+        ]),
+        `tx 1 ix 2 ${notClosed}`
+      );
+      // The seed names the hotspot. No split of the source has this one.
+      for (const seed of [key().toBuffer(), Buffer.alloc(0), Buffer.alloc(33)])
+        refused(
+          checkSplit([close, initIx(args(newShares, seed))]),
+          `tx 1 ix 2 ${notClosed}`
+        );
+      refused(checkSplit([close, initIx()], []), `tx 1 ix 2 ${notClosed}`);
+    });
+
+    it("refuses a new mini fanout whose arguments do not decode", () => {
+      const why = `${at}: the arguments do not decode`;
+      refused(
+        checkSplit([close, anchorIx("initialize_mini_fanout_v0", init)]),
+        `tx 1 ix 2 ${why}`
+      );
+      // Cut in the second share.
+      const cut = args().subarray(0, 8 + 4 + 12 + 4 + 37 + 20);
+      refused(checkSplit([close, initIx(cut)]), `tx 1 ix 2 ${why}`);
+    });
+
     it("refuses a new mini fanout of any other owner", () => {
       refused(
-        check([
-          anchorIx("initialize_mini_fanout_v0", { ...init, owner: stranger }),
-        ]),
-        "tx 1 ix 1 mini-fanout initialize_mini_fanout_v0: the owner is not the destination"
+        checkSplit([close, initIx(args(), { ...init, owner: stranger })]),
+        `tx 1 ix 2 ${at}: the owner is not the destination`
       );
     });
 
     it("refuses a new mini fanout that the source pays for", () => {
       refused(
-        check([
-          anchorIx("initialize_mini_fanout_v0", { ...init, payer: source }),
-        ]),
-        "tx 1 ix 1 mini-fanout initialize_mini_fanout_v0: the payer is not the fee payer"
+        checkSplit([close, initIx(args(), { ...init, payer: source })]),
+        `tx 1 ix 2 ${at}: the payer is not the fee payer`
       );
     });
 
     it("refuses a new mini fanout that refunds its rent to any other account", () => {
       for (const to of [stranger, source])
         refused(
-          check([
-            anchorIx("initialize_mini_fanout_v0", { ...init, rent_refund: to }),
-          ]),
-          "tx 1 ix 1 mini-fanout initialize_mini_fanout_v0: the rent refund is not the fee payer or the destination"
+          checkSplit([close, initIx(args(), { ...init, rent_refund: to })]),
+          `tx 1 ix 2 ${at}: the rent refund is not the fee payer or the destination`
         );
     });
 
     it("refuses SOL from the source to a new mini fanout", () => {
       refused(
-        check([
-          anchorIx("initialize_mini_fanout_v0", init),
-          sol(source, fanout),
-        ]),
-        "tx 1 ix 2 system transfer: the source pays an account that is not the destination"
+        checkSplit([close, initIx(), sol(source, fanout)]),
+        "tx 1 ix 3 system transfer: the source pays an account that is not the destination"
       );
     });
 
@@ -808,23 +1152,29 @@ describe("checkRecipients", () => {
       );
     });
 
-    it("refuses a rewards destination on a mini fanout of any other owner", () => {
-      refused(
-        check([
-          anchorIx("update_compression_destination_v0", point),
-          anchorIx("initialize_mini_fanout_v0", { ...init, owner: stranger }),
-        ]),
-        "tx 1 ix 1 lazy-distributor update_compression_destination_v0: the rewards destination is not the default or a new mini fanout"
-      );
+    it("refuses a rewards destination on a mini fanout that is refused", () => {
+      for (const refusedInit of [
+        initIx(args(), { ...init, owner: stranger }),
+        initIx(args([...newShares, share(stranger, 1)])),
+      ])
+        refused(
+          checkSplit([
+            anchorIx("update_compression_destination_v0", point),
+            close,
+            refusedInit,
+          ]),
+          "tx 1 ix 1 lazy-distributor update_compression_destination_v0: the rewards destination is not the default or a new mini fanout"
+        );
     });
 
     it("refuses a task that the source pays for", () => {
       refused(
-        check([
-          anchorIx("initialize_mini_fanout_v0", init),
+        checkSplit([
+          close,
+          initIx(),
           anchorIx("schedule_task_v0", { ...schedule, payer: source }),
         ]),
-        "tx 1 ix 2 mini-fanout schedule_task_v0: the payer is not the fee payer"
+        "tx 1 ix 3 mini-fanout schedule_task_v0: the payer is not the fee payer"
       );
     });
 
@@ -867,7 +1217,7 @@ describe("checkRecipients", () => {
     it("refuses a message whose table is not given", () => {
       const v = checkRecipients(
         [tx([sol(source, destination)], [table([destination])])],
-        { source, destination, feePayer, tables: [] }
+        { source, destination, feePayer, tables: [], splits: [] }
       );
       refused(v, "tx 1: lookup tables do not resolve");
     });
@@ -876,7 +1226,13 @@ describe("checkRecipients", () => {
       const at = key();
       const v = checkRecipients(
         [tx([sol(source, destination)], [table([stranger, destination], at)])],
-        { source, destination, feePayer, tables: [table([stranger], at)] }
+        {
+          source,
+          destination,
+          feePayer,
+          tables: [table([stranger], at)],
+          splits: [],
+        }
       );
       refused(v, "tx 1: lookup tables do not resolve");
     });

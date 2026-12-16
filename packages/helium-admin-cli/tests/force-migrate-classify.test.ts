@@ -16,7 +16,12 @@ import {
   WalletOverview,
 } from "../src/force-migrate/overview";
 import { Price, PriceCache } from "../src/force-migrate/prices";
-import { csvField, RunSummary } from "../src/force-migrate/report";
+import {
+  csvField,
+  EDGE_CASES_HEADER,
+  edgeCaseCsvLine,
+  RunSummary,
+} from "../src/force-migrate/report";
 import { mintsToMove } from "../src/force-migrate/fees";
 
 const key = () => Keypair.generate().publicKey.toBase58();
@@ -289,7 +294,7 @@ describe("classifyWallet, rewards and automations", () => {
     expect(c.status).to.equal("happy-path");
   });
 
-  it("calls a wallet with only a queued cron the happy path", () => {
+  it("calls a wallet with only a wallet-claim cron the happy path", () => {
     const live = classifyWallet(
       wallet({
         automation: { cron: cron(false), claimPayerLamports: 0 as Lamports },
@@ -306,8 +311,9 @@ describe("classifyWallet, rewards and automations", () => {
       prices,
       opts
     );
-    expect(stopped.status).to.equal("already-migrated");
-    expect(stopped.walletCron).to.equal(false);
+    // The endpoint tears a cron down by its claims, queued or not.
+    expect(stopped.status).to.equal("happy-path");
+    expect(stopped.walletCron).to.equal(true);
   });
 
   it("leaves a queued cron that claims only by hotspot alone", () => {
@@ -333,7 +339,8 @@ describe("classifyWallet, rewards and automations", () => {
       ).claimPayerStranded;
     expect(stranded(cron(false))).to.equal(40_000);
     expect(stranded(cron(false, 0))).to.equal(0);
-    expect(stranded(cron(true))).to.equal(0);
+    expect(stranded(cron(true))).to.equal(40_000);
+    expect(stranded(cron(true, 0))).to.equal(0);
     expect(stranded(null)).to.equal(0);
   });
 });
@@ -398,17 +405,36 @@ describe("report", () => {
   });
 });
 
+describe("edge-cases.csv", () => {
+  it("gives the stranded claim_payer lamports of each wallet", () => {
+    const columns = EDGE_CASES_HEADER.trim().split(",");
+    expect(columns).to.include("claim_payer_lamports");
+    const line = edgeCaseCsvLine({
+      line: 2,
+      email: "a@x",
+      magicWallet: key(),
+      classification: {
+        ...classifyWallet(wallet(), prices, opts),
+        claimPayerStranded: 40_000 as Lamports,
+      },
+    });
+    const fields = line.trim().split(",");
+    expect(fields).to.have.length(columns.length);
+    expect(fields[columns.indexOf("claim_payer_lamports")]).to.equal("40000");
+  });
+});
+
 describe("RunSummary, stranded claim_payer SOL", () => {
   const render = (lamports: number[]) => {
     const summary = new RunSummary();
-    lamports.forEach((claimPayerStranded, i) =>
+    lamports.forEach((stranded, i) =>
       summary.add({
         line: i + 2,
         email: `${i}@x`,
         magicWallet: key(),
         classification: {
           ...classifyWallet(wallet(), prices, opts),
-          claimPayerStranded,
+          claimPayerStranded: stranded as Lamports,
         },
       })
     );
