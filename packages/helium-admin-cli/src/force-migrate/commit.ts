@@ -715,6 +715,19 @@ export const migrateWallet = async (
           const listed = [...manualHotspots].map(
             ([entityKey, reason]) => `${entityKey}: ${reason}`
           );
+          const rest =
+            manualHotspots.size > 0 &&
+            leftovers(
+              after.overview,
+              after.classification,
+              !solMovable(after),
+              [...manualHotspots].map(([entityKey, reason]) => ({
+                entityKey,
+                reason,
+              }))
+            );
+          if (rest)
+            deps.manual({ line: row.line, owner: ownerStr, reason: rest });
           return fail(
             listed.length > 0
               ? `work left after the last call; manual: ${listed.join(", ")}`

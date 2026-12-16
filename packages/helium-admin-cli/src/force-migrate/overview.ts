@@ -1,8 +1,6 @@
 import {
   init as initCron,
-  cronJobKey,
   cronJobNameMappingKey,
-  cronJobTransactionKey,
   PROGRAM_ID as CRON_PROGRAM_ID,
 } from "@helium/cron-sdk";
 import {
@@ -503,55 +501,73 @@ export const claimKind = (url: string): ClaimKind =>
       ? "entity"
       : "other";
 
+/** CronJobTransactionV0: 8-byte discriminator, then id (u32), then cron_job. */
+const CRON_JOB_TRANSACTION_CRON_JOB_OFFSET = 8 + 4;
+
 /** The wallet's entity-claim cron and the claim_payer PDA that funds it. */
 const fetchAutomation = async (
   { connection, cronProgram }: OverviewContext,
   owner: PublicKey
 ): Promise<AutomationHolding> => {
   const authority = entityCronAuthorityKey(owner)[0];
-  const cronJob = cronJobKey(authority, 0)[0];
+  const nameMapping = cronJobNameMappingKey(
+    authority,
+    ENTITY_CLAIM_CRON_NAME
+  )[0];
   const claimPayer = customSignerKey(TASK_QUEUE_ID, [
     Buffer.from("claim_payer"),
     owner.toBuffer(),
   ])[0];
-  const [job, [cronInfo, claimPayerInfo]] = await Promise.all([
-    cronProgram.account.cronJobV0.fetchNullable(cronJob),
-    getMultipleAccountsInfo(connection, [cronJob, claimPayer]),
+  const [mapping, [mappingInfo, claimPayerInfo]] = await Promise.all([
+    cronProgram.account.cronJobNameMappingV0.fetchNullable(nameMapping),
+    getMultipleAccountsInfo(connection, [nameMapping, claimPayer]),
   ]);
   const claimPayerLamports = lamports(claimPayerInfo?.lamports ?? 0);
-  if (!job || !cronInfo) return { cron: null, claimPayerLamports };
-  const txKeys = Array.from(
-    { length: job.nextTransactionId },
-    (_, i) => cronJobTransactionKey(cronJob, i)[0]
+  if (!mapping || !mappingInfo) return { cron: null, claimPayerLamports };
+  const cronJob = mapping.cronJob;
+  const taskReturnKeys = ["task_return_account_1", "task_return_account_2"].map(
+    (seed) =>
+      PublicKey.findProgramAddressSync(
+        [Buffer.from(seed), cronJob.toBuffer()],
+        CRON_PROGRAM_ID
+      )[0]
   );
-  const extraKeys = [
-    cronJobNameMappingKey(authority, ENTITY_CLAIM_CRON_NAME)[0],
-    ...["task_return_account_1", "task_return_account_2"].map(
-      (seed) =>
-        PublicKey.findProgramAddressSync(
-          [Buffer.from(seed), cronJob.toBuffer()],
-          CRON_PROGRAM_ID
-        )[0]
-    ),
-  ];
-  const [txs, txInfos, extraInfos] = await Promise.all([
-    cronProgram.account.cronJobTransactionV0.fetchMultiple(txKeys),
-    getMultipleAccountsInfo(connection, txKeys),
-    getMultipleAccountsInfo(connection, extraKeys),
+  type CronJobTransaction = Awaited<
+    ReturnType<typeof cronProgram.account.cronJobTransactionV0.fetch>
+  >;
+  // One read of every transaction of the cron. The transaction count is not
+  // read from the cron job: an attacker sets it.
+  const [job, [cronInfo, ...taskReturnInfos], txAccounts] = await Promise.all([
+    cronProgram.account.cronJobV0.fetchNullable(cronJob),
+    getMultipleAccountsInfo(connection, [cronJob, ...taskReturnKeys]),
+    connection.getProgramAccounts(cronProgram.programId, {
+      filters: [
+        { memcmp: cronProgram.coder.accounts.memcmp("cronJobTransactionV0") },
+        {
+          memcmp: {
+            offset: CRON_JOB_TRANSACTION_CRON_JOB_OFFSET,
+            bytes: cronJob.toBase58(),
+          },
+        },
+      ],
+    }),
   ]);
+  if (!job || !cronInfo) return { cron: null, claimPayerLamports };
   const claims: Record<ClaimKind, number> = { wallet: 0, entity: 0, other: 0 };
-  let refund = cronInfo.lamports;
-  txs.forEach((tx, i) => {
-    if (!tx) return;
+  // The name mapping always refunds.
+  let refund = cronInfo.lamports + mappingInfo.lamports;
+  txAccounts.forEach(({ account }) => {
+    const tx = cronProgram.coder.accounts.decode<CronJobTransaction>(
+      "cronJobTransactionV0",
+      account.data
+    );
     const url = (tx.transaction as any).remoteV0?.url;
     claims[url ? claimKind(url) : "other"]++;
-    refund += txInfos[i]?.lamports ?? 0;
+    refund += account.lamports;
   });
-  extraInfos.forEach((info, i) => {
-    // The name mapping always refunds; a task return account only while the
-    // cron program owns it.
-    if (info && (i === 0 || info.owner.equals(CRON_PROGRAM_ID)))
-      refund += info.lamports;
+  taskReturnInfos.forEach((info) => {
+    // A task return account refunds only while the cron program owns it.
+    if (info && info.owner.equals(CRON_PROGRAM_ID)) refund += info.lamports;
   });
   return {
     cron: {

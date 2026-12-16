@@ -240,9 +240,8 @@ export class ExpressClient {
     };
     const w = await this.http.post(`${EXPRESS}/v2/wallet`, {}, headers);
     const address = (w.data as { public_address?: string })?.public_address;
-    // This call acts as one owner. A refusal here is about that owner, not
-    // about our credentials, so it fails the wallet and the run goes on.
-    // Refusals for many wallets in a row are about our credentials.
+    // This call acts as one owner. One refusal fails only that wallet. Five
+    // refusals in a row stop the run: the shared Magic key is likely bad.
     const refused = w.status === 401 || w.status === 403;
     this.walletRefusals = refused ? this.walletRefusals + 1 : 0;
     if (refused && this.walletRefusals >= WALLET_REFUSALS_TO_STOP)

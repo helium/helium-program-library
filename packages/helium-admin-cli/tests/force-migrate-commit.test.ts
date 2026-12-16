@@ -1075,6 +1075,48 @@ describe("runCommit", () => {
       });
     });
 
+    it("ends a wallet whose hotspots left are all for a manual migration at the first settle read", async () => {
+      const world = new World();
+      const row = withHotspots(world, ["ek1"]);
+      world.replies(row.magicWallet, () =>
+        response([endpointTx(row.magicWallet)], {
+          manualHotspots: [{ entityKey: "ek1", reason: tooLarge }],
+        })
+      );
+      const assess = world.deps().assess;
+      let settleReads = 0;
+      const { counts } = await run(world, [row], {
+        settleReads: 3,
+        assess: async (owner: PublicKey) => {
+          if (world.bodies.length > 0) settleReads++;
+          return assess(owner);
+        },
+      });
+      expect(counts.manual).to.equal(1);
+      expect(settleReads).to.equal(1);
+    });
+
+    it("names the hotspots left for a manual migration when round 2 leaves work", async () => {
+      const world = new World();
+      world.landOnSend = false;
+      const row = world.add({ ...funded(), assets: [hotspot()] });
+      world.entityKeys = ["ek1"];
+      const reply = () =>
+        response([], {
+          manualHotspots: [{ entityKey: "ek1", reason: tooLarge }],
+        });
+      world.replies(row.magicWallet, reply, reply);
+      const { counts } = await run(world, [row]);
+      expect(counts.failed).to.equal(1);
+      expect(world.bodies).to.have.length(2);
+      expect(world.walletEvents()[0].reason).to.include(
+        `manual: ek1: ${tooLarge}`
+      );
+      expect(world.manual.map((m) => m.reason)).to.deep.equal([
+        `leftovers: 1 endpoint-manual; ek1: ${tooLarge}`,
+      ]);
+    });
+
     it("counts a listed hotspot from each call of the chain", async () => {
       const world = new World();
       world.landOnSend = false;

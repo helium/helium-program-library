@@ -500,8 +500,9 @@ const scheduleTask: Known = {
 // the owner's token account. Its task_rent_refund and the pre-task refund in
 // the remaining accounts cannot be read offline: tuktuk binds each to the
 // rent_refund its task stores, and the amount is the rent of a queued task,
-// not value of the source. close_welcome_pack_v0 pays the rent to the
-// rent_refund the pack stores and returns the hotspot to the owner.
+// not value of the source. setFault also checks each close over the whole
+// response. close_welcome_pack_v0 pays the rent to the rent_refund the pack
+// stores and returns the hotspot to the owner.
 const boundOnChain: Known = { accounts: 0, check: () => null };
 
 const RULES: [PublicKey, Rule][] = [

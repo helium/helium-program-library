@@ -348,6 +348,31 @@ describe("classifyWallet, rewards and automations", () => {
   });
 });
 
+describe("RunSummary, orphaned claim_payer SOL", () => {
+  it("reads the claim_payer SOL of a wallet with no cron and totals it", () => {
+    const classification = classifyWallet(
+      wallet({
+        automation: { cron: null, claimPayerLamports: lamports(40_000) },
+      }),
+      prices,
+      opts
+    );
+    expect(classification.claimPayerOrphaned).to.equal(40_000);
+    const summary = new RunSummary();
+    summary.add({ line: 2, email: "a@x", magicWallet: key(), classification });
+    expect(
+      summary.render({
+        input: "in.csv",
+        minUsd: 1,
+        edgeUsd: 1,
+        minLiquidity: 1000,
+      })
+    ).to.include(
+      "Orphaned claim_payer SOL (no cron, stranded before the move): 0.000040000 SOL across 1 wallets."
+    );
+  });
+});
+
 describe("PriceCache", () => {
   it("asks for each mint once and drops thin prices", async () => {
     const asked: string[][] = [];

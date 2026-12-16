@@ -1058,6 +1058,49 @@ describe("checkRecipients", () => {
       );
     });
 
+    describe("refuses a removal followed by", () => {
+      const removal = anchorIx("remove_entity_from_cron_v0", {
+        rent_refund: source,
+      });
+
+      it("an instruction of another program", () => {
+        // A memo with the shape of a source to destination transfer.
+        const memo = new TransactionInstruction({
+          programId: MEMO,
+          keys: [source, destination].map((pubkey) => ({
+            pubkey,
+            isSigner: false,
+            isWritable: true,
+          })),
+          data: Buffer.from([2, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0]),
+        });
+        refused(
+          check([removal, memo]),
+          "tx 1 ix 1 hpl-crons remove_entity_from_cron_v0: the cron rent is not forwarded to the destination"
+        );
+      });
+
+      it("a system instruction that is not a transfer", () => {
+        refused(
+          check([
+            removal,
+            SystemProgram.assign({
+              accountPubkey: source,
+              programId: destination,
+            }),
+          ]),
+          "tx 1 ix 2: system instruction 1 is not allowed"
+        );
+      });
+
+      it("a transfer to an account that is not the destination", () => {
+        refused(
+          check([removal, sol(source, stranger)]),
+          "tx 1 ix 2 system transfer: the source pays an account that is not the destination"
+        );
+      });
+    });
+
     it("refuses a close that refunds any other account", () => {
       for (const to of [stranger, source, feePayer])
         refused(
@@ -1200,6 +1243,130 @@ describe("checkRecipients", () => {
       refused(
         check([anchorIx("close_mini_fanout_v0", { owner: source })]),
         "tx 1 ix 1 mini-fanout close_mini_fanout_v0: the closed mini fanout is not one of the source's splits"
+      );
+    });
+
+    const checkTxs = (
+      txs: TransactionInstruction[][],
+      read = splits
+    ): RecipientVerdict =>
+      checkRecipients(
+        txs.map((instructions) => tx(instructions)),
+        {
+          source,
+          destination,
+          feePayer,
+          tables: [],
+          splits: read,
+          destinationMints: [],
+        }
+      );
+
+    it("refuses a close of a mini fanout that is not a split when the source has other splits", () => {
+      refused(
+        checkSplit([anchorIx("close_mini_fanout_v0", { owner: source })]),
+        "tx 1 ix 1 mini-fanout close_mini_fanout_v0: the closed mini fanout is not one of the source's splits"
+      );
+    });
+
+    it("refuses a replacement whose rewards destination is not the new mini fanout", () => {
+      refused(
+        checkSplit([
+          close,
+          initIx(),
+          anchorIx("update_compression_destination_v0", {
+            ...point,
+            destination: PublicKey.default,
+          }),
+        ]),
+        "tx 1 ix 1 mini-fanout close_mini_fanout_v0: the closed split is not replaced"
+      );
+    });
+
+    it("refuses a replacement whose rewards destination is set for another hotspot", () => {
+      // Two splits whose new mini fanouts share a key. The one rewards
+      // destination set is for the first hotspot only.
+      const assetB = key();
+      const oldFanoutB = key();
+      const oracleUrlB = preTaskUrl(assetB.toBase58());
+      const twoSplits: RecipientContext["splits"] = [
+        ...splits,
+        {
+          ...splits[0],
+          asset: assetB.toBase58(),
+          fanout: oldFanoutB.toBase58(),
+          preTaskUrl: oracleUrlB,
+        },
+      ];
+      refused(
+        checkTxs(
+          [
+            [
+              close,
+              anchorIx("close_mini_fanout_v0", {
+                owner: source,
+                mini_fanout: oldFanoutB,
+              }),
+            ],
+            [initIx()],
+            [
+              initIx(
+                args(newShares, assetB.toBuffer(), {
+                  preTask: { remoteV0: { url: oracleUrlB, signer: ORACLE } },
+                })
+              ),
+            ],
+            [anchorIx("update_compression_destination_v0", point)],
+          ],
+          twoSplits
+        ),
+        "tx 1 ix 2 mini-fanout close_mini_fanout_v0: the closed split is not replaced"
+      );
+    });
+
+    it("refuses a cron removal followed by a transfer from an account that is not the source", () => {
+      // The new mini fanout has the destination's key, so the fee payer can
+      // pay the destination.
+      refused(
+        checkTxs([
+          [
+            close,
+            initIx(args(), { ...init, mini_fanout: destination }),
+            anchorIx("update_compression_destination_v0", {
+              ...point,
+              destination,
+            }),
+          ],
+          [
+            anchorIx("remove_entity_from_cron_v0", { rent_refund: source }),
+            sol(feePayer, destination),
+          ],
+        ]),
+        "tx 2 ix 1 hpl-crons remove_entity_from_cron_v0: the cron rent is not forwarded to the destination"
+      );
+    });
+
+    it("takes a new mini fanout with the seven accounts its check reads, not six", () => {
+      const withKeys = (n: number) => {
+        const ix = initIx();
+        return new TransactionInstruction({
+          programId: ix.programId,
+          keys: ix.keys.slice(0, n),
+          data: ix.data,
+        });
+      };
+      const group = (n: number) =>
+        checkSplit([
+          close,
+          withKeys(n),
+          anchorIx("update_compression_destination_v0", point),
+        ]);
+      ok(group(7));
+      refused(
+        group(6),
+        `tx 1 ix 2: mini-fanout instruction ${Buffer.from(
+          IDL.initialize_mini_fanout_v0.discriminator
+        ).toString("hex")} is not allowed`
       );
     });
 
