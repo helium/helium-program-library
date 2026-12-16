@@ -18,7 +18,11 @@ import {
 } from "@solana/spl-token";
 import { AnchorProvider } from "@anchor-lang/core";
 import { init as initWelcomePack } from "@helium/welcome-pack-sdk";
-import { cronJobKey } from "@helium/cron-sdk";
+import {
+  cronJobKey,
+  cronJobNameMappingKey,
+  PROGRAM_ID as CRON_PROGRAM_ID,
+} from "@helium/cron-sdk";
 import {
   entityCronAuthorityKey,
   PROGRAM_ID as HPL_CRONS_PROGRAM_ID,
@@ -53,6 +57,7 @@ import {
   setTokenAccount,
 } from "./helpers/wallet";
 import { TOKEN_MINTS } from "../../src/lib/constants/tokens";
+import { ENTITY_CLAIM_CRON_NAME } from "../../src/lib/utils/automation-helpers";
 import { createORPCClient, createSafeClient } from "@orpc/client";
 import { RPCLink } from "@orpc/client/fetch";
 import type { appRouter } from "@/server/api";
@@ -614,9 +619,8 @@ describe("migration", () => {
 
     // Snapshot PositionV0 state — the transfer must not alter it
     const { vsrProgram } = await getPrograms(ctx);
-    const positionBefore = await vsrProgram.account.positionV0.fetch(
-      positionPubkey
-    );
+    const positionBefore =
+      await vsrProgram.account.positionV0.fetch(positionPubkey);
 
     // No hotspots/tokens requested — positions are discovered server-side
     const result = await client.migration.migrate({
@@ -656,9 +660,8 @@ describe("migration", () => {
     expect(sourceClosed).to.equal(true);
 
     // PositionV0 account state is unchanged
-    const positionAfter = await vsrProgram.account.positionV0.fetch(
-      positionPubkey
-    );
+    const positionAfter =
+      await vsrProgram.account.positionV0.fetch(positionPubkey);
     expect(positionAfter.registrar.toBase58()).to.equal(
       positionBefore.registrar.toBase58()
     );
@@ -715,9 +718,8 @@ describe("migration", () => {
     );
 
     // Capture a real VSR-owned account for the dust-attack test below
-    const positionAcc = await vsrProgram.account.positionV0.fetch(
-      positionPubkey
-    );
+    const positionAcc =
+      await vsrProgram.account.positionV0.fetch(positionPubkey);
     vsrRegistrar = positionAcc.registrar;
 
     const result = await client.migration.migrate({
@@ -840,12 +842,23 @@ describe("migration", () => {
       source
     );
 
-    const cronJob = cronJobKey(
-      entityCronAuthorityKey(source.publicKey)[0],
-      0
-    )[0];
+    const cronAuthority = entityCronAuthorityKey(source.publicKey)[0];
+    const cronJob = cronJobKey(cronAuthority, 0)[0];
     const cronJobLamports = await connection.getBalance(cronJob);
     expect(cronJobLamports).to.be.greaterThan(0);
+    const nameMappingLamports = await connection.getBalance(
+      cronJobNameMappingKey(cronAuthority, ENTITY_CLAIM_CRON_NAME)[0]
+    );
+    // CronJobTransactionV0 holds the cron job after the discriminator and id.
+    const cronTxLamports = (
+      await connection.getProgramAccounts(CRON_PROGRAM_ID, {
+        filters: [{ memcmp: { offset: 8 + 4, bytes: cronJob.toBase58() } }],
+      })
+    ).reduce((sum, { account }) => sum + account.lamports, 0);
+    const destinationBefore = await connection.getBalance(
+      cronDestination.publicKey
+    );
+    const sourceBefore = await connection.getBalance(source.publicKey);
 
     const result = await client.migration.migrate({
       sourceWallet,
@@ -872,11 +885,15 @@ describe("migration", () => {
     );
 
     // The cron is closed, and its rent and crank funding are at the
-    // destination wallet.
+    // destination wallet. The source only forwards the cron transaction rent.
     expect(await connection.getAccountInfo(cronJob)).to.equal(null);
     expect(
-      await connection.getBalance(cronDestination.publicKey)
-    ).to.be.at.least(cronJobLamports);
+      (await connection.getBalance(cronDestination.publicKey)) -
+        destinationBefore
+    ).to.equal(cronJobLamports + nameMappingLamports + cronTxLamports);
+    expect(await connection.getBalance(source.publicKey)).to.equal(
+      sourceBefore
+    );
   });
 
   it("migrates hotspot in welcome pack (closes pack and transfers)", async () => {
@@ -1006,7 +1023,9 @@ describe("migration", () => {
       );
       expect(transferTx).to.not.equal(undefined);
       const programs = programOrder(transferTx!.serializedTransaction);
-      const resetIndex = programs.indexOf(LAZY_DISTRIBUTOR_PROGRAM_ID.toBase58());
+      const resetIndex = programs.indexOf(
+        LAZY_DISTRIBUTOR_PROGRAM_ID.toBase58()
+      );
       expect(resetIndex).to.be.greaterThan(-1);
       expect(resetIndex).to.be.lessThan(
         programs.indexOf(BUBBLEGUM_PROGRAM_ID.toBase58())

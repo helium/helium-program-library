@@ -5,6 +5,7 @@ import { requireSourceSigner } from "./helpers/require-source-signer";
 import { rewardsDestinationReset } from "./helpers/rewards-destination-reset";
 import { bubblegumLeafInstructions } from "./helpers/bubblegum-leaf-instructions";
 import { planDelegateFirstGroup } from "./helpers/plan-delegate-first-group";
+import { fitsOneTransaction } from "./helpers/fits-one-transaction";
 import { walletClaimCronTeardown } from "./helpers/wallet-claim-cron-teardown";
 import {
   fanoutCloseCreatesTokenAccount,
@@ -60,12 +61,7 @@ import {
   init as initHsd,
 } from "@helium/helium-sub-daos-sdk";
 import { init as initProxy, proxyAssignmentKey } from "@helium/nft-proxy-sdk";
-import {
-  cronJobKey,
-  cronJobNameMappingKey,
-  cronJobTransactionKey,
-  init as initCron,
-} from "@helium/cron-sdk";
+import { cronJobNameMappingKey, init as initCron } from "@helium/cron-sdk";
 import {
   entityCronAuthorityKey,
   init as initHplCrons,
@@ -125,6 +121,9 @@ const MIGRATION_SIGNING: TransactionSigning = {
 const MEMO_PROGRAM_ID = new PublicKey(
   "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr"
 );
+
+// CronJobTransactionV0: 8-byte discriminator, then id (u32), then cron_job.
+const CRON_JOB_TRANSACTION_CRON_JOB_OFFSET = 8 + 4;
 
 const RATE_LIMIT_WINDOW_MS = 60 * 60 * 1000;
 
@@ -637,10 +636,12 @@ export const migrate = publicProcedure.migration.migrate.handler(
           leafDelegate: effectiveLeafDelegate,
           newLeafOwner: destPubkey,
         });
+      // The group's instructions, or null when the hotspot is left for
+      // manual migration.
       const delegateFirstGroup = async (
         destinationUpdate: TransactionInstruction
-      ) =>
-        planDelegateFirstGroup({
+      ): Promise<TransactionInstruction[] | null> => {
+        const plan = planDelegateFirstGroup({
           leaf: leafIxs,
           leafDelegate: effectiveLeafDelegate,
           source: sourcePubkey,
@@ -650,6 +651,35 @@ export const migrate = publicProcedure.migration.migrate.handler(
           addressLookupTables: await sizeCheckLookupTables(),
           signing: MIGRATION_SIGNING,
         });
+        switch (plan.kind) {
+          case "manual":
+            leaveForManualMigration(hotspotPubkey, plan.reason);
+            return null;
+          case "emit":
+            return plan.instructions;
+        }
+      };
+      // The group, or null when it does not fit one transaction and the
+      // hotspot is left for manual migration.
+      const transferGroup = async (
+        instructions: TransactionInstruction[]
+      ): Promise<TransactionInstruction[] | null> => {
+        if (
+          fitsOneTransaction({
+            instructions,
+            feePayer,
+            addressLookupTables: await sizeCheckLookupTables(),
+            signing: MIGRATION_SIGNING,
+          })
+        ) {
+          return instructions;
+        }
+        leaveForManualMigration(
+          hotspotPubkey,
+          "the reset and transfer do not fit one transaction."
+        );
+        return null;
+      };
 
       if (miniFanoutAccount && miniFanoutKey) {
         const fanoutMint: PublicKey = miniFanoutAccount.mint;
@@ -678,9 +708,9 @@ export const migrate = publicProcedure.migration.migrate.handler(
               solTransfer: solWork ? "requested" : "none",
             })
           ) {
-            warnings.push(
-              `Source wallet needs ${fanoutCloseRentLamports + rentLamports} lamports to close the fanout for hotspot ${hotspotPubkey}. Skipped this hotspot. Add SOL to the source wallet and migrate it again.`
-            );
+            const reason = `Source wallet needs ${fanoutCloseRentLamports + rentLamports} lamports to close the fanout for hotspot ${hotspotPubkey}. Skipped this hotspot. Add SOL to the source wallet and migrate it again.`;
+            warnings.push(reason);
+            manualHotspots.push({ entityKey: hotspotPubkey, reason });
             continue;
           }
           newCloseRentLamports = rentLamports;
@@ -806,21 +836,13 @@ export const migrate = publicProcedure.migration.migrate.handler(
             assetEndpoint,
           })
         ).instruction();
-        if (effectiveLeafDelegate.equals(sourcePubkey)) {
-          groups.push([setRecipientIx, transferIx()]);
-        } else {
-          // The lazy distributor verifies the leaf with its owner as the
-          // delegate, so the source first takes the delegate role.
-          const plan = await delegateFirstGroup(setRecipientIx);
-          switch (plan.kind) {
-            case "manual":
-              leaveForManualMigration(hotspotPubkey, plan.reason);
-              continue;
-            case "emit":
-              groups.push(plan.instructions);
-              break;
-          }
-        }
+        // The lazy distributor verifies the leaf with its owner as the
+        // delegate, so a source that is not the delegate first takes the role.
+        const destinationGroup = effectiveLeafDelegate.equals(sourcePubkey)
+          ? await transferGroup([setRecipientIx, transferIx()])
+          : await delegateFirstGroup(setRecipientIx);
+        if (!destinationGroup) continue;
+        groups.push(destinationGroup);
 
         if (newCloseRentLamports !== null) {
           fanoutCloseMints.add(fanoutMint.toBase58());
@@ -855,19 +877,16 @@ export const migrate = publicProcedure.migration.migrate.handler(
             leafDelegate: effectiveLeafDelegate,
           })
         ) {
-          case "reset":
-            ixs.push(await resetIx(), transferIx());
+          case "reset": {
+            const group = await transferGroup([await resetIx(), transferIx()]);
+            if (!group) continue;
+            ixs.push(...group);
             break;
+          }
           case "delegate-then-reset": {
-            const plan = await delegateFirstGroup(await resetIx());
-            switch (plan.kind) {
-              case "manual":
-                leaveForManualMigration(hotspotPubkey, plan.reason);
-                continue;
-              case "emit":
-                ixs.push(...plan.instructions);
-                break;
-            }
+            const group = await delegateFirstGroup(await resetIx());
+            if (!group) continue;
+            ixs.push(...group);
             break;
           }
           case "keep":
@@ -947,41 +966,72 @@ export const migrate = publicProcedure.migration.migrate.handler(
     const cronTeardownGroups: TransactionInstruction[][] = [];
     const cronProgram = await initCron(provider);
     const cronAuthority = entityCronAuthorityKey(sourcePubkey)[0];
-    const cronJob = cronJobKey(cronAuthority, 0)[0];
-    const cronJobAcc =
-      await cronProgram.account.cronJobV0.fetchNullable(cronJob);
-    if (cronJobAcc) {
-      const cronTxKeys = Array.from(
-        { length: cronJobAcc.nextTransactionId },
-        (_, id) => cronJobTransactionKey(cronJob, id)[0]
+    const cronJobNameMapping = cronJobNameMappingKey(
+      cronAuthority,
+      ENTITY_CLAIM_CRON_NAME
+    )[0];
+    const cronJobNameMappingAcc =
+      await cronProgram.account.cronJobNameMappingV0.fetchNullable(
+        cronJobNameMapping
       );
-      const [cronTxs, cronTxInfos] = await Promise.all([
-        cronProgram.account.cronJobTransactionV0.fetchMultiple(cronTxKeys),
-        connection.getMultipleAccountsInfo(cronTxKeys),
-      ]);
+    if (cronJobNameMappingAcc) {
+      const cronJob = cronJobNameMappingAcc.cronJob;
+      type CronJobTransaction = Awaited<
+        ReturnType<typeof cronProgram.account.cronJobTransactionV0.fetch>
+      >;
+      // One read of every transaction of the cron, sorted by id. The
+      // transaction count is not read from the cron job: an attacker sets it.
+      const cronTxs = (
+        await connection.getProgramAccounts(cronProgram.programId, {
+          filters: [
+            {
+              memcmp: {
+                offset: CRON_JOB_TRANSACTION_CRON_JOB_OFFSET,
+                bytes: cronJob.toBase58(),
+              },
+            },
+          ],
+        })
+      )
+        .map(({ pubkey, account }) => ({
+          pubkey,
+          lamports: account.lamports,
+          tx: cronProgram.coder.accounts.decode<CronJobTransaction>(
+            "cronJobTransactionV0",
+            account.data
+          ),
+        }))
+        .sort((a, b) => a.tx.id - b.tx.id);
+      const cronTxById = new Map(
+        cronTxs.map((cronTx) => [cronTx.tx.id, cronTx])
+      );
       const teardown = walletClaimCronTeardown(
-        cronTxs.flatMap((tx, id) =>
-          tx ? [{ id, url: tx.transaction.remoteV0?.url ?? null }] : []
-        )
+        cronTxs.map(({ tx }) => ({
+          id: tx.id,
+          url: tx.transaction.remoteV0?.url ?? null,
+        }))
       );
       if (teardown) {
         const hplCronsProgram = await initHplCrons(provider);
-        const removeIxs = async (id: number) => [
-          await hplCronsProgram.methods
-            .removeEntityFromCronV0({ index: id })
-            .accounts({
-              cronJob,
-              rentRefund: sourcePubkey,
-              userAuthority: sourcePubkey,
-              cronJobTransaction: cronTxKeys[id],
-            })
-            .instruction(),
-          SystemProgram.transfer({
-            fromPubkey: sourcePubkey,
-            toPubkey: destPubkey,
-            lamports: cronTxInfos[id]?.lamports ?? 0,
-          }),
-        ];
+        const removeIxs = async (id: number) => {
+          const cronTx = cronTxById.get(id)!;
+          return [
+            await hplCronsProgram.methods
+              .removeEntityFromCronV0({ index: id })
+              .accounts({
+                cronJob,
+                rentRefund: sourcePubkey,
+                userAuthority: sourcePubkey,
+                cronJobTransaction: cronTx.pubkey,
+              })
+              .instruction(),
+            SystemProgram.transfer({
+              fromPubkey: sourcePubkey,
+              toPubkey: destPubkey,
+              lamports: cronTx.lamports,
+            }),
+          ];
+        };
         for (const id of teardown.removeFirst) {
           cronTeardownGroups.push(await removeIxs(id));
         }
@@ -994,10 +1044,7 @@ export const migrate = publicProcedure.migration.migrate.handler(
               cronJob,
               rentRefund: destPubkey,
               userAuthority: sourcePubkey,
-              cronJobNameMapping: cronJobNameMappingKey(
-                cronAuthority,
-                ENTITY_CLAIM_CRON_NAME
-              )[0],
+              cronJobNameMapping,
             })
             .instruction(),
         ]);
