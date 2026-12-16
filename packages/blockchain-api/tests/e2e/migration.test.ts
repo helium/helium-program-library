@@ -3,6 +3,7 @@ import {
   Keypair,
   LAMPORTS_PER_SOL,
   PublicKey,
+  VersionedTransaction,
 } from "@solana/web3.js";
 import {
   createAssociatedTokenAccountIdempotent,
@@ -15,6 +16,13 @@ import {
 } from "@solana/spl-token";
 import { AnchorProvider } from "@anchor-lang/core";
 import { init as initWelcomePack } from "@helium/welcome-pack-sdk";
+import { cronJobKey } from "@helium/cron-sdk";
+import {
+  entityCronAuthorityKey,
+  PROGRAM_ID as HPL_CRONS_PROGRAM_ID,
+} from "@helium/hpl-crons-sdk";
+import { PROGRAM_ID as LAZY_DISTRIBUTOR_PROGRAM_ID } from "@helium/lazy-distributor-sdk";
+import { PROGRAM_ID as BUBBLEGUM_PROGRAM_ID } from "@metaplex-foundation/mpl-bubblegum";
 import { positionKey } from "@helium/voter-stake-registry-sdk";
 import { delegatedPositionKey } from "@helium/helium-sub-daos-sdk";
 import { MOBILE_MINT } from "@helium/spl-utils";
@@ -72,6 +80,17 @@ describe("migration", () => {
   // Captured by the delegated/proxied-position test for the dust-attack test:
   // an existing account owned by the VSR program (the HNT registrar).
   let vsrRegistrar: PublicKey | undefined;
+
+  // The program of each top-level instruction, in order. A program id is
+  // always a static key, so no lookup table is read.
+  const programOrder = (serializedTransaction: string): string[] => {
+    const { message } = VersionedTransaction.deserialize(
+      Buffer.from(serializedTransaction, "base64")
+    );
+    return message.compiledInstructions.map((ix) =>
+      message.staticAccountKeys[ix.programIdIndex].toBase58()
+    );
+  };
 
   before(async () => {
     applyMinimalServerEnv();
@@ -705,6 +724,63 @@ describe("migration", () => {
     expect(Number(destBalance)).to.equal(1_000_000);
   });
 
+  it("closes the source wallet's claim cron and refunds the destination", async () => {
+    // Fresh wallets: the suite's destination also receives the Jito tips.
+    const source = Keypair.generate();
+    const cronDestination = Keypair.generate();
+    await ensureFunds(source.publicKey, 1 * LAMPORTS_PER_SOL);
+    const sourceWallet = source.publicKey.toBase58();
+
+    const setup = await client.hotspots.createWalletClaimAutomation({
+      walletAddress: sourceWallet,
+      schedule: "0 0 0 * * *",
+      duration: 5,
+    });
+    await signAndSubmitTransactionData(
+      connection,
+      setup.transactionData,
+      source
+    );
+
+    const cronJob = cronJobKey(
+      entityCronAuthorityKey(source.publicKey)[0],
+      0
+    )[0];
+    const cronJobLamports = await connection.getBalance(cronJob);
+    expect(cronJobLamports).to.be.greaterThan(0);
+
+    const result = await client.migration.migrate({
+      sourceWallet,
+      destinationWallet: cronDestination.publicKey.toBase58(),
+      hotspots: [],
+      tokens: [],
+    });
+
+    // The wallet holds nothing else, so the teardown is the only work.
+    const teardownTxs = result.transactionData.transactions.filter(
+      (t: any) => t.metadata?.type !== "jito_tip"
+    );
+    expect(teardownTxs.length).to.equal(1);
+    expect(teardownTxs[0].metadata?.signers).to.deep.equal(["source"]);
+    expect(programOrder(teardownTxs[0].serializedTransaction)).to.include(
+      HPL_CRONS_PROGRAM_ID.toBase58()
+    );
+    expect(result.hasMore).to.equal(false);
+
+    await signAndSubmitTransactionData(
+      connection,
+      result.transactionData,
+      source
+    );
+
+    // The cron is closed, and its rent and crank funding are at the
+    // destination wallet.
+    expect(await connection.getAccountInfo(cronJob)).to.equal(null);
+    expect(
+      await connection.getBalance(cronDestination.publicKey)
+    ).to.be.at.least(cronJobLamports);
+  });
+
   it("migrates hotspot in welcome pack (closes pack and transfers)", async () => {
     const walletAddress = payer.publicKey.toBase58();
 
@@ -809,6 +885,62 @@ describe("migration", () => {
     expect(txData.metadata?.signers).to.deep.equal(["source"]);
 
     // Don't submit — the next test creates a split then does the actual transfer
+  });
+
+  it("resets a rewards destination on the source wallet before the hotspot moves", async () => {
+    await ensureNoContract(ctx, TEST_HOTSPOT_ENTITY_KEY);
+    const walletAddress = payer.publicKey.toBase58();
+
+    // Writes the recipient account only: the Merkle tree keeps its state.
+    const setDestination = async (rewardsDestination: string) =>
+      signAndSubmitTransactionData(
+        connection,
+        (
+          await client.hotspots.updateRewardsDestination({
+            walletAddress,
+            hotspotPubkey: TEST_HOTSPOT_ENTITY_KEY,
+            destination: rewardsDestination,
+            lazyDistributors: [HNT_LAZY_DISTRIBUTOR_ADDRESS],
+          })
+        ).transactionData,
+        payer
+      );
+    await setDestination(walletAddress);
+    try {
+      const result = await client.migration.migrate({
+        sourceWallet: walletAddress,
+        destinationWallet: destination.publicKey.toBase58(),
+        hotspots: [TEST_HOTSPOT_ENTITY_KEY],
+        tokens: [],
+      });
+
+      // The reset is in the transfer's transaction and runs before it.
+      const transferTx = result.transactionData.transactions.find((t: any) =>
+        programOrder(t.serializedTransaction).includes(
+          BUBBLEGUM_PROGRAM_ID.toBase58()
+        )
+      );
+      expect(transferTx).to.not.equal(undefined);
+      const programs = programOrder(transferTx!.serializedTransaction);
+      const resetIndex = programs.indexOf(LAZY_DISTRIBUTOR_PROGRAM_ID.toBase58());
+      expect(resetIndex).to.be.greaterThan(-1);
+      expect(resetIndex).to.be.lessThan(
+        programs.indexOf(BUBBLEGUM_PROGRAM_ID.toBase58())
+      );
+
+      // Don't submit: the next test needs the hotspot on the source wallet. A
+      // simulation runs the reset and the transfer without a state change.
+      const simulation = await connection.simulateTransaction(
+        VersionedTransaction.deserialize(
+          Buffer.from(transferTx!.serializedTransaction, "base64")
+        ),
+        { sigVerify: false }
+      );
+      expect(simulation.value.err).to.equal(null);
+    } finally {
+      // Put the default destination back for the next test.
+      await setDestination(PublicKey.default.toBase58());
+    }
   });
 
   // IMPORTANT: This test must run LAST as it modifies Merkle tree state
