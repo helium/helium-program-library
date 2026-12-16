@@ -1,3 +1,5 @@
+import { createServer } from "http";
+import type { AddressInfo } from "net";
 import {
   Connection,
   Keypair,
@@ -22,10 +24,19 @@ import {
   PROGRAM_ID as HPL_CRONS_PROGRAM_ID,
 } from "@helium/hpl-crons-sdk";
 import { PROGRAM_ID as LAZY_DISTRIBUTOR_PROGRAM_ID } from "@helium/lazy-distributor-sdk";
-import { PROGRAM_ID as BUBBLEGUM_PROGRAM_ID } from "@metaplex-foundation/mpl-bubblegum";
+import {
+  createDelegateInstruction,
+  delegateInstructionDiscriminator,
+  PROGRAM_ID as BUBBLEGUM_PROGRAM_ID,
+  transferInstructionDiscriminator,
+} from "@metaplex-foundation/mpl-bubblegum";
+import {
+  SPL_ACCOUNT_COMPRESSION_PROGRAM_ID,
+  SPL_NOOP_PROGRAM_ID,
+} from "@solana/spl-account-compression";
 import { positionKey } from "@helium/voter-stake-registry-sdk";
 import { delegatedPositionKey } from "@helium/helium-sub-daos-sdk";
-import { MOBILE_MINT } from "@helium/spl-utils";
+import { MOBILE_MINT, proofArgsAndAccounts } from "@helium/spl-utils";
 import { expect } from "chai";
 import { after, before, describe, it } from "mocha";
 import { applyMinimalServerEnv } from "./helpers/env";
@@ -49,6 +60,7 @@ import type { RouterClient } from "@orpc/server";
 import { ORPCError } from "@orpc/server";
 import {
   TEST_HOTSPOT_ENTITY_KEY,
+  TEST_HOTSPOT_ASSET_ID,
   TEST_HOTSPOT_2_ENTITY_KEY,
   TEST_HOTSPOT_2_ASSET_ID,
   HNT_LAZY_DISTRIBUTOR_ADDRESS,
@@ -61,11 +73,66 @@ import {
   getPrograms,
   getSeasonBoundedProxyExpirationTime,
 } from "./helpers/governance";
-import { signAndSubmitTransactionData } from "./helpers/tx";
+import {
+  sendAndConfirmInstructions,
+  signAndSubmitTransactionData,
+} from "./helpers/tx";
 import type { TestCtx } from "./helpers/context";
 import fs from "fs";
 import os from "os";
 import path from "path";
+
+/**
+ * A pass-through DAS endpoint that can name another leaf delegate for an asset.
+ * The API server reads the leaf delegate from DAS only, and DAS reports
+ * mainnet, so a leaf that a test changes on surfpool gets its delegate here.
+ */
+const startDasProxy = async (upstream: string) => {
+  const leafDelegates = new Map<string, string>();
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => (body += chunk));
+    req.on("end", async () => {
+      try {
+        const answer = await fetch(upstream, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body,
+        });
+        const request = JSON.parse(body);
+        const delegate =
+          request.method === "getAsset"
+            ? leafDelegates.get(request.params.id)
+            : undefined;
+        res.writeHead(answer.status, { "content-type": "application/json" });
+        if (!delegate) {
+          res.end(await answer.text());
+          return;
+        }
+        const { result, ...rest } = await answer.json();
+        res.end(
+          JSON.stringify({
+            ...rest,
+            result: {
+              ...result,
+              ownership: { ...result.ownership, delegated: true, delegate },
+            },
+          })
+        );
+      } catch (err) {
+        res.writeHead(502, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: String(err) }));
+      }
+    });
+  });
+
+  await new Promise<void>((resolve) =>
+    server.listen(0, "127.0.0.1", () => resolve())
+  );
+  const { port } = server.address() as AddressInfo;
+
+  return { leafDelegates, server, upstream, url: `http://127.0.0.1:${port}` };
+};
 
 describe("migration", () => {
   let payer: Keypair;
@@ -77,6 +144,7 @@ describe("migration", () => {
     typeof createSafeClient<RouterClient<typeof appRouter>>
   >;
   let ctx: TestCtx;
+  let das: Awaited<ReturnType<typeof startDasProxy>>;
   // Captured by the delegated/proxied-position test for the dust-attack test:
   // an existing account owned by the VSR program (the HNT registrar).
   let vsrRegistrar: PublicKey | undefined;
@@ -114,6 +182,15 @@ describe("migration", () => {
     fs.writeFileSync(keyPath, JSON.stringify(Array.from(feePayer.secretKey)));
     process.env.FEE_PAYER_WALLET_PATH = keyPath;
 
+    // The server reads DAS through the proxy. Set before ensureServer too.
+    if (!process.env.ASSET_ENDPOINT) {
+      throw new Error(
+        "ASSET_ENDPOINT is not set. You need to set it to a DAS capable mainnet endpoint."
+      );
+    }
+    das = await startDasProxy(process.env.ASSET_ENDPOINT);
+    process.env.ASSET_ENDPOINT = das.url;
+
     await ensureSurfpool();
     await ensureServer();
     connection = new Connection(getSurfpoolRpcUrl(), "confirmed");
@@ -139,8 +216,29 @@ describe("migration", () => {
 
   after(async () => {
     await stopServer();
+    if (das) {
+      // The later test files read the real endpoint.
+      process.env.ASSET_ENDPOINT = das.upstream;
+      das.server.closeAllConnections?.();
+      das.server.close();
+    }
     await stopSurfpool();
   });
+
+  // Writes the recipient account only: the Merkle tree keeps its state.
+  const setRewardsDestination = async (rewardsDestination: string) =>
+    signAndSubmitTransactionData(
+      connection,
+      (
+        await client.hotspots.updateRewardsDestination({
+          walletAddress: payer.publicKey.toBase58(),
+          hotspotPubkey: TEST_HOTSPOT_ENTITY_KEY,
+          destination: rewardsDestination,
+          lazyDistributors: [HNT_LAZY_DISTRIBUTOR_ADDRESS],
+        })
+      ).transactionData,
+      payer
+    );
 
   it("allows a wallet not on any allowlist to migrate", async () => {
     const randomWallet = Keypair.generate();
@@ -891,21 +989,7 @@ describe("migration", () => {
     await ensureNoContract(ctx, TEST_HOTSPOT_ENTITY_KEY);
     const walletAddress = payer.publicKey.toBase58();
 
-    // Writes the recipient account only: the Merkle tree keeps its state.
-    const setDestination = async (rewardsDestination: string) =>
-      signAndSubmitTransactionData(
-        connection,
-        (
-          await client.hotspots.updateRewardsDestination({
-            walletAddress,
-            hotspotPubkey: TEST_HOTSPOT_ENTITY_KEY,
-            destination: rewardsDestination,
-            lazyDistributors: [HNT_LAZY_DISTRIBUTOR_ADDRESS],
-          })
-        ).transactionData,
-        payer
-      );
-    await setDestination(walletAddress);
+    await setRewardsDestination(walletAddress);
     try {
       const result = await client.migration.migrate({
         sourceWallet: walletAddress,
@@ -939,7 +1023,111 @@ describe("migration", () => {
       expect(simulation.value.err).to.equal(null);
     } finally {
       // Put the default destination back for the next test.
-      await setDestination(PublicKey.default.toBase58());
+      await setRewardsDestination(PublicKey.default.toBase58());
+    }
+  });
+
+  it("makes the source wallet the leaf delegate before the reset when another wallet is the delegate", async () => {
+    await ensureNoContract(ctx, TEST_HOTSPOT_ENTITY_KEY);
+    const walletAddress = payer.publicKey.toBase58();
+    const foreignDelegate = Keypair.generate().publicKey;
+
+    const { args, accounts, remainingAccounts } = await proofArgsAndAccounts({
+      connection,
+      assetId: new PublicKey(TEST_HOTSPOT_ASSET_ID),
+      assetEndpoint: das.upstream,
+    });
+    // Each change is in the tree's change log, so the DAS root and proof stay
+    // valid for the next one.
+    const setLeafDelegate = (
+      previousLeafDelegate: PublicKey,
+      newLeafDelegate: PublicKey
+    ) =>
+      sendAndConfirmInstructions(connection, payer, [
+        createDelegateInstruction(
+          {
+            treeAuthority: PublicKey.findProgramAddressSync(
+              [accounts.merkleTree.toBuffer()],
+              BUBBLEGUM_PROGRAM_ID
+            )[0],
+            leafOwner: payer.publicKey,
+            previousLeafDelegate,
+            newLeafDelegate,
+            merkleTree: accounts.merkleTree,
+            logWrapper: SPL_NOOP_PROGRAM_ID,
+            compressionProgram: SPL_ACCOUNT_COMPRESSION_PROGRAM_ID,
+            anchorRemainingAccounts: remainingAccounts,
+          },
+          { ...args, nonce: args.index }
+        ),
+      ]);
+
+    // The lazy distributor takes this write while the source is the delegate.
+    await setRewardsDestination(walletAddress);
+    try {
+      await setLeafDelegate(payer.publicKey, foreignDelegate);
+      try {
+        das.leafDelegates.set(
+          TEST_HOTSPOT_ASSET_ID,
+          foreignDelegate.toBase58()
+        );
+
+        const result = await client.migration.migrate({
+          sourceWallet: walletAddress,
+          destinationWallet: destination.publicKey.toBase58(),
+          hotspots: [TEST_HOTSPOT_ENTITY_KEY],
+          tokens: [],
+        });
+
+        const transferTx = result.transactionData.transactions.find((t: any) =>
+          programOrder(t.serializedTransaction).includes(
+            BUBBLEGUM_PROGRAM_ID.toBase58()
+          )
+        );
+        expect(transferTx).to.not.equal(undefined);
+        const tx = VersionedTransaction.deserialize(
+          Buffer.from(transferTx!.serializedTransaction, "base64")
+        );
+
+        // The delegate change, the reset and the transfer are in one
+        // transaction, in that order.
+        const hotspotIxs = tx.message.compiledInstructions
+          .map((ix) => ({
+            program: tx.message.staticAccountKeys[ix.programIdIndex],
+            discriminator: Array.from(ix.data.subarray(0, 8)),
+          }))
+          .filter(
+            ({ program }) =>
+              program.equals(BUBBLEGUM_PROGRAM_ID) ||
+              program.equals(LAZY_DISTRIBUTOR_PROGRAM_ID)
+          );
+        expect(
+          hotspotIxs.map(({ program }) => program.toBase58())
+        ).to.deep.equal([
+          BUBBLEGUM_PROGRAM_ID.toBase58(),
+          LAZY_DISTRIBUTOR_PROGRAM_ID.toBase58(),
+          BUBBLEGUM_PROGRAM_ID.toBase58(),
+        ]);
+        expect(hotspotIxs[0].discriminator).to.deep.equal(
+          delegateInstructionDiscriminator
+        );
+        expect(hotspotIxs[2].discriminator).to.deep.equal(
+          transferInstructionDiscriminator
+        );
+
+        // Don't submit: the next test needs the hotspot on the source wallet.
+        // A simulation runs the three instructions on the changed leaf.
+        const simulation = await connection.simulateTransaction(tx, {
+          sigVerify: false,
+        });
+        expect(simulation.value.err).to.equal(null);
+      } finally {
+        das.leafDelegates.clear();
+        await setLeafDelegate(foreignDelegate, payer.publicKey);
+      }
+    } finally {
+      // Put the default destination back for the next test.
+      await setRewardsDestination(PublicKey.default.toBase58());
     }
   });
 

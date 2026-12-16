@@ -12,7 +12,7 @@ describe("rewardsDestinationReset", () => {
         destination: source,
         source,
         leafDelegate: source,
-      }),
+      })
     ).to.eq("reset");
   });
 
@@ -22,7 +22,7 @@ describe("rewardsDestinationReset", () => {
         destination: PublicKey.default,
         source,
         leafDelegate: source,
-      }),
+      })
     ).to.eq("keep");
   });
 
@@ -32,7 +32,7 @@ describe("rewardsDestinationReset", () => {
         destination: Keypair.generate().publicKey,
         source,
         leafDelegate: source,
-      }),
+      })
     ).to.eq("keep");
   });
 
@@ -42,17 +42,27 @@ describe("rewardsDestinationReset", () => {
         destination: null,
         source,
         leafDelegate: source,
-      }),
+      })
     ).to.eq("keep");
   });
 
-  it("blocks the reset when the leaf delegate is not the source wallet", () => {
+  it("makes the source wallet the leaf delegate before the reset when another wallet is the delegate", () => {
     expect(
       rewardsDestinationReset({
         destination: source,
         source,
         leafDelegate: Keypair.generate().publicKey,
-      }),
-    ).to.eq("delegate-blocked");
+      })
+    ).to.eq("delegate-then-reset");
+  });
+
+  it("keeps the leaf delegate of a hotspot that needs no reset", () => {
+    expect(
+      rewardsDestinationReset({
+        destination: PublicKey.default,
+        source,
+        leafDelegate: Keypair.generate().publicKey,
+      })
+    ).to.eq("keep");
   });
 });
