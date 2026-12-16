@@ -985,6 +985,9 @@ export const migrate = publicProcedure.migration.migrate.handler(
         await connection.getProgramAccounts(cronProgram.programId, {
           filters: [
             {
+              memcmp: cronProgram.coder.accounts.memcmp("cronJobTransactionV0"),
+            },
+            {
               memcmp: {
                 offset: CRON_JOB_TRANSACTION_CRON_JOB_OFFSET,
                 bytes: cronJob.toBase58(),
