@@ -1010,11 +1010,11 @@ describe("checkRecipients", () => {
   });
 
   describe("hpl-crons", () => {
-    it("takes a cron teardown that refunds the destination", () => {
+    it("takes a cron teardown that refunds the source, then the destination", () => {
       ok(
         check([
           anchorIx("remove_entity_from_cron_v0", {
-            rent_refund: destination,
+            rent_refund: source,
             user_authority: source,
           }),
           anchorIx("close_entity_claim_cron_v0", {
@@ -1027,10 +1027,10 @@ describe("checkRecipients", () => {
     });
 
     it("refuses a removal that refunds any other account", () => {
-      for (const to of [stranger, source, feePayer])
+      for (const to of [stranger, destination, feePayer])
         refused(
           check([anchorIx("remove_entity_from_cron_v0", { rent_refund: to })]),
-          "tx 1 ix 1 hpl-crons remove_entity_from_cron_v0: the rent refund is not the destination"
+          "tx 1 ix 1 hpl-crons remove_entity_from_cron_v0: the rent refund is not the source"
         );
     });
 

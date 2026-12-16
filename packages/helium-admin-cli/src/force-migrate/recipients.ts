@@ -345,11 +345,13 @@ const updateCompressionDestination: Known = {
 const NOT_DESTINATION_REFUND = "the rent refund is not the destination";
 
 // The program does not bind rent_refund in the two cron instructions: this
-// check is the only guard. Accounts: 0 rent_refund.
+// check is the only guard. The cron program makes rent_refund sign on a
+// removal, so the refund goes to the source, and the endpoint sends it on to
+// the destination with a system transfer. Accounts: 0 rent_refund.
 const removeEntityFromCron: Known = {
   accounts: 1,
   check: (keys, ctx) =>
-    keys[0].equals(ctx.destination) ? null : NOT_DESTINATION_REFUND,
+    keys[0].equals(ctx.source) ? null : "the rent refund is not the source",
 };
 
 // Accounts: 0 payer, 1 rent_refund.

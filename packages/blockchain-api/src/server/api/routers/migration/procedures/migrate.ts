@@ -940,7 +940,10 @@ export const migrate = publicProcedure.migration.migrate.handler(
 
     // 3f. Wallet-claim cron teardown. A claim by wallet pays nothing after the
     // move, so the source closes its cron. The rent and the crank funding of
-    // the closed accounts go to the destination wallet.
+    // the closed accounts go to the destination wallet. The cron program makes
+    // rent_refund sign when it removes a cron transaction, and the destination
+    // never signs: that rent goes to the source, which sends the same lamports
+    // on to the destination in the same transaction.
     const cronTeardownGroups: TransactionInstruction[][] = [];
     const cronProgram = await initCron(provider);
     const cronAuthority = entityCronAuthorityKey(sourcePubkey)[0];
@@ -952,10 +955,10 @@ export const migrate = publicProcedure.migration.migrate.handler(
         { length: cronJobAcc.nextTransactionId },
         (_, id) => cronJobTransactionKey(cronJob, id)[0]
       );
-      const cronTxs =
-        await cronProgram.account.cronJobTransactionV0.fetchMultiple(
-          cronTxKeys
-        );
+      const [cronTxs, cronTxInfos] = await Promise.all([
+        cronProgram.account.cronJobTransactionV0.fetchMultiple(cronTxKeys),
+        connection.getMultipleAccountsInfo(cronTxKeys),
+      ]);
       const teardown = walletClaimCronTeardown(
         cronTxs.flatMap((tx, id) =>
           tx ? [{ id, url: tx.transaction.remoteV0?.url ?? null }] : []
@@ -963,21 +966,27 @@ export const migrate = publicProcedure.migration.migrate.handler(
       );
       if (teardown) {
         const hplCronsProgram = await initHplCrons(provider);
-        const removeIx = (id: number) =>
-          hplCronsProgram.methods
+        const removeIxs = async (id: number) => [
+          await hplCronsProgram.methods
             .removeEntityFromCronV0({ index: id })
             .accounts({
               cronJob,
-              rentRefund: destPubkey,
+              rentRefund: sourcePubkey,
               userAuthority: sourcePubkey,
               cronJobTransaction: cronTxKeys[id],
             })
-            .instruction();
+            .instruction(),
+          SystemProgram.transfer({
+            fromPubkey: sourcePubkey,
+            toPubkey: destPubkey,
+            lamports: cronTxInfos[id]?.lamports ?? 0,
+          }),
+        ];
         for (const id of teardown.removeFirst) {
-          cronTeardownGroups.push([await removeIx(id)]);
+          cronTeardownGroups.push(await removeIxs(id));
         }
         cronTeardownGroups.push([
-          await removeIx(teardown.removeWithClose),
+          ...(await removeIxs(teardown.removeWithClose)),
           await hplCronsProgram.methods
             .closeEntityClaimCronV0()
             .accounts({
