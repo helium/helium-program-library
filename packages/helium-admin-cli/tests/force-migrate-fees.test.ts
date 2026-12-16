@@ -107,6 +107,7 @@ const classification = (
   destinationsSelf: 0,
   destinationsOther: 0,
   walletCron: false,
+  claimPayerStranded: 0,
   delegationBots: 0,
   signals: [],
   unpricedMints: [],
@@ -179,11 +180,12 @@ describe("walletCost", () => {
     expect(t.computeUnits).to.equal(resetTx + 2 * plain.computeUnits);
   });
 
-  it("tears a cron down in its own call and moves its rent with the SOL", () => {
+  it("tears a cron down in the migrate call, after the transfers", () => {
     const owner = key();
     const t = walletCost(
       owner,
       wallet({
+        lamports: 1_000_000 as Lamports,
         automation: { cron: cron(), claimPayerLamports: 40_000 as Lamports },
       }),
       moveAll,
@@ -195,12 +197,40 @@ describe("walletCost", () => {
     expect(t.cronWalletClaims).to.equal(9);
     expect(t.cronRefunds).to.equal(3_000_000);
     expect(t.claimPayerStranded).to.equal(40_000);
-    // 9 removals at 8 per tx plus the close: 3 txs, one call. Then the SOL
-    // move the refund makes possible: one more call, no second pass.
-    expect(t.calls).to.equal(2);
-    expect(t.txs).to.equal(4);
+    // The SOL move, then 9 removals at 8 per tx with the close in the last
+    // one: 3 txs in one call.
+    expect(t.calls).to.equal(1);
+    expect(t.txs).to.equal(3);
+    expect(t.tippedCalls).to.equal(1);
     expect(t.secondPasses).to.equal(0);
     expect(t.strandedOnSource).to.equal(0);
+  });
+
+  it("moves no SOL for a cron's rent: it goes to the destination", () => {
+    const t = walletCost(
+      key(),
+      wallet({
+        automation: { cron: cron(), claimPayerLamports: 0 as Lamports },
+      }),
+      moveAll,
+      new Set(),
+      inputs
+    );
+    // No SOL in the wallet: the two teardown transactions are the whole call.
+    expect(t.calls).to.equal(1);
+    expect(t.txs).to.equal(2);
+    const tx = (instructions: number) =>
+      Math.ceil(
+        (COMPUTE_UNITS.computeBudget + instructions) *
+          ASSUMPTIONS.computeScaleUp
+      );
+    expect(t.computeUnits).to.equal(
+      tx(8 * COMPUTE_UNITS.removeEntityFromCron) +
+        tx(
+          COMPUTE_UNITS.removeEntityFromCron +
+            COMPUTE_UNITS.closeEntityClaimCron
+        )
+    );
   });
 
   it("leaves a cron that claims only by hotspot running", () => {
@@ -554,5 +584,28 @@ describe("FeeRun wording", () => {
     });
     expect(md).to.contain("`--calibrate` measures");
     expect(md).not.to.contain("Iteration 5");
+  });
+
+  it("says the endpoint tears a cron down and pays its rent to the World wallet", () => {
+    const run = new FeeRun(inputs);
+    run.add(
+      "a@x",
+      key(),
+      wallet({
+        automation: { cron: cron(), claimPayerLamports: 0 as Lamports },
+      }),
+      classification()
+    );
+    const md = run.render({
+      priority: { base: 1, stress: 2 },
+      solUsd: 100,
+      limited: false,
+    });
+    expect(md).to.contain(
+      "| Teardown rent to World wallets (user SOL) | 0.003"
+    );
+    expect(md).to.match(/torn\s+down in the migrate call/);
+    expect(md).not.to.match(/before the\s+migrate call/);
+    expect(md).not.to.contain("back to Magic wallets (user SOL, moved)");
   });
 });

@@ -30,6 +30,8 @@ export const csvLine = (fields: (string | number)[]): string =>
 
 const usd = (n: number) => `$${n.toFixed(2)}`;
 
+const sol = (lamports: number) => `${(lamports / 1e9).toFixed(9)} SOL`;
+
 const describeSignal = (s: EdgeCaseSignal): string =>
   s.kind === "token"
     ? `${s.program === "token-2022" ? "token-2022" : "token"} ${s.mint} ${usd(
@@ -99,6 +101,8 @@ export class RunSummary {
   destinationsSelf = 0;
   destinationsOther = 0;
   walletCrons = 0;
+  /** claim_payer lamports per wallet that strands some. In no fee or SOL total. */
+  private readonly claimPayerStranded: number[] = [];
   delegationBots = 0;
   /** Worst status per email; an email with a failed wallet is in errorEmails. */
   private readonly emails = new Map<string, WalletStatus>();
@@ -132,6 +136,8 @@ export class RunSummary {
     this.destinationsSelf += c.destinationsSelf;
     this.destinationsOther += c.destinationsOther;
     if (c.walletCron) this.walletCrons++;
+    if (c.claimPayerStranded > 0)
+      this.claimPayerStranded.push(c.claimPayerStranded);
     this.delegationBots += c.delegationBots;
     for (const s of c.status === "edge-case" ? c.signals : []) {
       if (s.kind === "token") tally(this.edgeTokens, s.mint, s.usd);
@@ -180,6 +186,16 @@ export class RunSummary {
       const more = map.size > n ? `\n\n${map.size - n} more not shown.` : "";
       return `${head}\n${rows.join("\n")}${more}\n`;
     };
+    const stranded = [...this.claimPayerStranded].sort((a, b) => a - b);
+    const mid = stranded.length >> 1;
+    const strandedSpread =
+      stranded.length === 0
+        ? ""
+        : ` Max ${sol(stranded[stranded.length - 1])}, median ${sol(
+            stranded.length % 2
+              ? stranded[mid]
+              : (stranded[mid - 1] + stranded[mid]) / 2
+          )}.`;
     return `# Force migration dry run
 
 Input: ${meta.input}
@@ -232,6 +248,10 @@ An email takes the worst status of its Magic wallets.
 | Hotspots paying another wallet (kept) | ${this.destinationsOther} |
 | Wallets with a queued wallet-claim cron (torn down) | ${this.walletCrons} |
 | Delegation claim bots (follow the position) | ${this.delegationBots} |
+
+Stranded claim_payer SOL (not returned by teardown): ${sol(
+      stranded.reduce((a, b) => a + b, 0)
+    )} across ${stranded.length} wallets.${strandedSpread}
 
 ## Manual after move (leftovers)
 

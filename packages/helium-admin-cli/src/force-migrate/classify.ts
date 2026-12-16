@@ -87,6 +87,12 @@ export type Classification = {
    * nothing after the move, so the migration tears the cron down.
    */
   walletCron: boolean;
+  /**
+   * Lamports in the claim_payer PDA of a wallet with walletCron. No
+   * instruction withdraws them, so the teardown leaves them there. 0 with no
+   * such cron.
+   */
+  claimPayerStranded: number;
   delegationBots: number;
   signals: EdgeCaseSignal[];
   /** Mints off the happy path that the wallet holds but that have no price. */
@@ -244,6 +250,7 @@ export const classifyWallet = (
       (d) => d.kind === "other"
     ).length,
     walletCron,
+    claimPayerStranded: walletCron ? overview.automation.claimPayerLamports : 0,
     delegationBots: overview.delegationBots.length,
     signals,
     unpricedMints: [...unpricedMints],

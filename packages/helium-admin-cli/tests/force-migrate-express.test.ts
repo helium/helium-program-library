@@ -220,7 +220,25 @@ describe("ExpressClient", () => {
     expect(s.kind).to.equal("no-user");
   });
 
-  it("reports 401 and 403 as auth failures that stop the run", async () => {
+  it("reports 401 and 403 on our own credentials as auth failures that stop the run", async () => {
+    const steps = [
+      ["oauth2.googleapis.com/token", "oauth"],
+      ["accounts:lookup", "lookup"],
+      ["signInWithCustomToken", "id-token"],
+    ];
+    for (const [route, step] of steps)
+      for (const status of [401, 403]) {
+        const routes = happyRoutes(source.publicKey.toBase58());
+        routes[route] = () => ({ status, data: { error: "secret" } });
+        const s = await new ExpressClient(creds, new FakeHttp(routes)).session(
+          "a@x",
+          source.publicKey
+        );
+        expect(s).to.deep.equal({ kind: "auth", step, status });
+      }
+  });
+
+  it("reports 401 and 403 at the owner's wallet step as an error of that wallet", async () => {
     for (const status of [401, 403]) {
       const routes = happyRoutes(source.publicKey.toBase58());
       routes["/v2/wallet"] = () => ({ status, data: { error: "secret" } });
@@ -228,7 +246,7 @@ describe("ExpressClient", () => {
         "a@x",
         source.publicKey
       );
-      expect(s).to.deep.equal({ kind: "auth", step: "wallet", status });
+      expect(s).to.deep.equal({ kind: "error", step: "wallet", status });
     }
   });
 

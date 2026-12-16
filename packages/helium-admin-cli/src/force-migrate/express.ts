@@ -233,7 +233,10 @@ export class ExpressClient {
     };
     const w = await this.http.post(`${EXPRESS}/v2/wallet`, {}, headers);
     const address = (w.data as { public_address?: string })?.public_address;
-    if (w.status !== 200 || !address) return failure("wallet", w.status);
+    // This call acts as one owner. A refusal here is about that owner, not
+    // about our credentials, so it fails the wallet and the run goes on.
+    if (w.status !== 200 || !address)
+      return { kind: "error", step: "wallet", status: w.status };
     if (address !== expected.toBase58()) return { kind: "wallet-mismatch" };
     return { kind: "ok", session: { address: expected, headers } };
   }

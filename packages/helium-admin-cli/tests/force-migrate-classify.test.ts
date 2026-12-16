@@ -321,6 +321,21 @@ describe("classifyWallet, rewards and automations", () => {
     expect(c.walletCron).to.equal(false);
     expect(c.status).to.equal("already-migrated");
   });
+
+  it("reads the claim_payer SOL a teardown strands, only for a wallet-claim cron", () => {
+    const stranded = (c: ReturnType<typeof cron> | null) =>
+      classifyWallet(
+        wallet({
+          automation: { cron: c, claimPayerLamports: 40_000 as Lamports },
+        }),
+        prices,
+        opts
+      ).claimPayerStranded;
+    expect(stranded(cron(false))).to.equal(40_000);
+    expect(stranded(cron(false, 0))).to.equal(0);
+    expect(stranded(cron(true))).to.equal(0);
+    expect(stranded(null)).to.equal(0);
+  });
 });
 
 describe("PriceCache", () => {
@@ -380,6 +395,51 @@ describe("report", () => {
     expect(md).to.match(
       /## Emails[\s\S]*\| Happy path \| 0 \|\n\| Edge case \| 1 \|\n\| With a failed read \| 1 \|/
     );
+  });
+});
+
+describe("RunSummary, stranded claim_payer SOL", () => {
+  const render = (lamports: number[]) => {
+    const summary = new RunSummary();
+    lamports.forEach((claimPayerStranded, i) =>
+      summary.add({
+        line: i + 2,
+        email: `${i}@x`,
+        magicWallet: key(),
+        classification: {
+          ...classifyWallet(wallet(), prices, opts),
+          claimPayerStranded,
+        },
+      })
+    );
+    summary.add({ line: 99, email: "e@x", magicWallet: key(), error: "boom" });
+    return summary.render({
+      input: "in.csv",
+      minUsd: 1,
+      edgeUsd: 1,
+      minLiquidity: 1000,
+    });
+  };
+
+  it("gives the total, the wallet count, the max and the median", () => {
+    expect(
+      render([0, 3_000_000_000, 1_000_000_000, 0, 500_000_000])
+    ).to.include(
+      "Stranded claim_payer SOL (not returned by teardown): 4.500000000 SOL across 3 wallets. Max 3.000000000 SOL, median 1.000000000 SOL."
+    );
+  });
+
+  it("takes the mean of the two middle wallets for an even count", () => {
+    expect(render([40_000, 20_000])).to.include(
+      "0.000060000 SOL across 2 wallets. Max 0.000040000 SOL, median 0.000030000 SOL."
+    );
+  });
+
+  it("says zero when no wallet strands SOL", () => {
+    expect(render([0])).to.include(
+      "Stranded claim_payer SOL (not returned by teardown): 0.000000000 SOL across 0 wallets."
+    );
+    expect(render([0])).not.to.include("Max");
   });
 });
 

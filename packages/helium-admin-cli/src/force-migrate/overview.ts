@@ -123,8 +123,8 @@ export type SplitHolding = {
 
 /**
  * A hotspot whose HNT recipient sends rewards to a wallet, not a split. The
- * migrate endpoint does not reset it on a plain transfer, so rewards keep
- * going there after the move.
+ * migrate endpoint resets one on the Magic wallet in the transfer. One on
+ * another wallet stays.
  */
 export type RewardDestination = {
   asset: string;
@@ -147,8 +147,9 @@ export type EntityCronHolding = {
   /** Live cron transactions by what they claim. */
   claims: Record<ClaimKind, number>;
   /**
-   * Lamports a teardown refunds to the Magic wallet: the cron job, its live
-   * transactions, the name mapping and the cron-owned task return accounts.
+   * Lamports a teardown refunds: the cron job, its live transactions, the
+   * name mapping and the cron-owned task return accounts. The endpoint sends
+   * them to the World wallet.
    */
   refundLamports: Lamports;
 };

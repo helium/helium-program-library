@@ -21,6 +21,25 @@ export const MAX_CALIBRATE = 50;
 
 export const DEFAULT_API_URL = "https://blockchain-api.web.helium.io/api/v1";
 
+/** A blockchain-api base URL on the origin of DEFAULT_API_URL. */
+export type CommitApiUrl = string & { readonly __brand: "CommitApiUrl" };
+
+/**
+ * The base URL the commit run can use, or null. The run signs what this host
+ * builds, so it takes the origin of DEFAULT_API_URL and no other. The result
+ * is built from the parsed URL: no user info, query or trailing slash.
+ */
+export const commitApiUrl = (raw: string): CommitApiUrl | null => {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (url.origin !== new URL(DEFAULT_API_URL).origin) return null;
+  return `${url.origin}${url.pathname}`.replace(/\/+$/, "") as CommitApiUrl;
+};
+
 /** What a wallet holds that drives the migrate shape, most complex first. */
 export type Shape =
   | "split"
@@ -416,7 +435,7 @@ export const renderCalibration = (run: CalibrationRun): string => {
     "",
     "The deployed endpoint can differ from this branch. It reads splits from its database, not the chain.",
     "Each wallet goes to a fresh throwaway destination, so the model assumes the destination has no ATAs.",
-    "The model view leaves out what the endpoint does not build: destination resets, cron teardowns, source top-ups and the second pass.",
+    "The model view leaves out what the endpoint does not build: source top-ups and the second pass.",
     "Nothing was submitted. The signed transactions were not stored.",
     "",
     "## Shape",

@@ -40,6 +40,14 @@ export type RunEvent =
       hasMore: boolean;
     }
   | {
+      /** What the migrate endpoint said it did not do in a call. */
+      event: "warning";
+      owner: string;
+      destination: string;
+      call: number;
+      warnings: string[];
+    }
+  | {
       event: "wallet";
       owner: string;
       outcome: WalletOutcome;

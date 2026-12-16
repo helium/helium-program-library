@@ -1,5 +1,9 @@
 import { DC_MINT } from "@helium/spl-utils";
-import { PublicKey, VersionedTransaction } from "@solana/web3.js";
+import {
+  AddressLookupTableAccount,
+  PublicKey,
+  VersionedTransaction,
+} from "@solana/web3.js";
 import {
   EndpointError,
   errorOf,
@@ -24,6 +28,7 @@ import { mintsToMove, movableTokens } from "./fees";
 import { MagicWalletRow } from "./input";
 import { WalletOverview } from "./overview";
 import { Prices } from "./prices";
+import { checkRecipients, lookupTableKeys } from "./recipients";
 import { RunEvent, WalletOutcome } from "./runlog";
 import {
   Chain,
@@ -76,6 +81,8 @@ export type CommitDeps = {
   /** Throws RateLimited. */
   entityKeys(owner: string): Promise<string[] | EndpointError>;
   migrate(body: unknown): Promise<HttpResponse>;
+  /** A lookup table as it is on chain, or null when there is none. */
+  lookupTable(key: PublicKey): Promise<AddressLookupTableAccount | null>;
   chain: Chain;
   sendOptions: SendOptions;
   pacer: { take(): Promise<void> };
@@ -263,6 +270,21 @@ export const leftovers = (
 
 type Result = { outcome: WalletOutcome; reason?: string; destination?: string };
 
+/** Nothing to move. A wallet that holds only dust says why. */
+const nothingToMove = (
+  a: Assessment,
+  minUsd: number,
+  destination?: string
+): Result => {
+  const { total } = a.classification.usd;
+  return {
+    outcome: "already-migrated",
+    destination,
+    reason:
+      total > 0 && total < minUsd ? `below minUsd ($${minUsd})` : undefined,
+  };
+};
+
 type Decoded =
   | { kind: "ok"; txs: VersionedTransaction[]; route: Route | null }
   | { kind: "bad"; reason: string };
@@ -334,7 +356,7 @@ export const migrateWallet = async (
   }
   if (!pending(first, deps.minUsd)) {
     const rest = leftovers(first.overview, first.classification);
-    return rest ? manual(rest) : { outcome: "already-migrated" };
+    return rest ? manual(rest) : nothingToMove(first, deps.minUsd);
   }
 
   // Express first: a row that Express sends to the manual list creates no
@@ -385,11 +407,12 @@ export const migrateWallet = async (
     );
     return rest
       ? manual(rest, destStr)
-      : { outcome: "already-migrated", destination: destStr };
+      : nothingToMove(first, deps.minUsd, destStr);
   }
 
   // Round 2 picks up value that reached the source after round 1 built its
-  // calls, such as rent refunded by a teardown. It starts from a fresh read.
+  // calls, such as rent refunded by a fanout close. It starts from a fresh
+  // read.
   let current = first;
   let call = 0;
   for (let round = 1; ; round++) {
@@ -453,12 +476,47 @@ export const migrateWallet = async (
       const decoded = decode(data);
       if (decoded.kind === "bad") return fail(`response: ${decoded.reason}`);
       const hasMore = data.hasMore === true && data.nextParams !== undefined;
+      const warnings = Array.isArray(data.warnings)
+        ? data.warnings.filter((w) => typeof w === "string")
+        : [];
+      if (warnings.length > 0)
+        deps.log.append({
+          event: "warning",
+          owner: ownerStr,
+          destination: destStr,
+          call,
+          warnings,
+        });
 
       if (decoded.txs.length > 0) {
         for (const tx of decoded.txs) {
           const vet = vetTx(tx, deps.feePayer, owner);
           if (vet) return manual(`vet ${vet}`, destStr);
         }
+        // Every instruction must pay an account of this migration.
+        const tables: AddressLookupTableAccount[] = [];
+        for (const key of lookupTableKeys(decoded.txs)) {
+          let table: AddressLookupTableAccount | null;
+          try {
+            table = await deps.lookupTable(key);
+          } catch (e) {
+            return fail(`lookup table: ${short(e)}`);
+          }
+          if (!table)
+            return manual(
+              `recipient: lookup table ${key.toBase58()} not found`,
+              destStr
+            );
+          tables.push(table);
+        }
+        const recipients = checkRecipients(decoded.txs, {
+          source: owner,
+          destination,
+          feePayer: deps.feePayer,
+          tables,
+        });
+        if (recipients.kind === "refused")
+          return manual(`recipient: ${recipients.reason}`, destStr);
         if (
           !(await feePayerFunded(
             deps.chain,

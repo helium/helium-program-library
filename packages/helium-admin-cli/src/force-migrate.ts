@@ -33,6 +33,8 @@ import {
   axiosHttp,
   CalibrationRow,
   calibrateWallet,
+  CommitApiUrl,
+  commitApiUrl,
   DEFAULT_API_URL,
   fetchEntityKeys,
   MAX_CALIBRATE,
@@ -249,7 +251,8 @@ export async function run(args: any = process.argv) {
     },
     apiUrl: {
       type: "string",
-      describe: "blockchain-api base URL for --calibrate",
+      describe:
+        "blockchain-api base URL for --calibrate and --commit. --commit takes only the origin of the default",
       default: DEFAULT_API_URL,
     },
     commit: {
@@ -290,6 +293,7 @@ export async function run(args: any = process.argv) {
 
   let credentials: CommitCredentials | null = null;
   let feePayer: PublicKey | null = null;
+  let apiUrl: CommitApiUrl | null = null;
   if (argv.commit) {
     // The credentials are the gate: the package is public, so a key check
     // would stop no one.
@@ -306,6 +310,14 @@ export async function run(args: any = process.argv) {
     } catch {
       console.error(
         "--commit needs --feePayer, the migrate endpoint's fee payer."
+      );
+      process.exit(1);
+    }
+    // The run signs what this host builds: no other origin.
+    apiUrl = commitApiUrl(argv.apiUrl);
+    if (!apiUrl) {
+      console.error(
+        `--commit takes only an --apiUrl on ${new URL(DEFAULT_API_URL).origin}.`
       );
       process.exit(1);
     }
@@ -379,7 +391,7 @@ export async function run(args: any = process.argv) {
     argv.minLiquidity
   );
 
-  if (credentials && feePayer) {
+  if (credentials && feePayer && apiUrl) {
     await commit({
       credentials,
       feePayer,
@@ -388,7 +400,7 @@ export async function run(args: any = process.argv) {
       rows,
       concurrency,
       outDir,
-      apiUrl: argv.apiUrl.replace(/\/+$/, ""),
+      apiUrl,
       jitoUrl: argv.jitoUrl,
       minUsd: argv.minUsd,
       edgeUsd: argv.edgeUsd,
@@ -639,7 +651,7 @@ type CommitArgs = {
   rows: MagicWalletRow[];
   concurrency: number;
   outDir: string;
-  apiUrl: string;
+  apiUrl: CommitApiUrl;
   jitoUrl: string;
   minUsd: number;
   edgeUsd: number;
@@ -699,6 +711,8 @@ const commit = async (a: CommitArgs): Promise<void> => {
     },
     entityKeys: (owner) => fetchEntityKeys(axiosHttp, a.apiUrl, owner),
     migrate: (body) => axiosHttp.post(`${a.apiUrl}/migration/migrate`, body),
+    lookupTable: (key) =>
+      a.ctx.connection.getAddressLookupTable(key).then((r) => r.value),
     chain,
     sendOptions: DEFAULT_SEND_OPTIONS,
     pacer: new Pacer(a.callsPerHour, Date.now, sleep),

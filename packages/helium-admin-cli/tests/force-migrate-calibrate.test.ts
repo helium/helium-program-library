@@ -11,8 +11,10 @@ import { expect } from "chai";
 import {
   CalibrationRow,
   calibrateWallet,
+  commitApiUrl,
   comparable,
   decodeTx,
+  DEFAULT_API_URL,
   drift,
   Http,
   HttpResponse,
@@ -24,7 +26,9 @@ import {
 } from "../src/force-migrate/calibrate";
 import { SOL_MINT } from "../src/force-migrate/classify";
 import {
+  ASSUMPTIONS,
   ATA_SPACE,
+  COMPUTE_UNITS,
   endpointView,
   FeeInputs,
   linearRent,
@@ -137,7 +141,7 @@ describe("decodeTx", () => {
 });
 
 describe("endpointView", () => {
-  it("leaves out the cron teardown, the destination reset and the second pass", () => {
+  it("counts the destination reset and the cron teardown", () => {
     const owner = key();
     const h = hotspot();
     const overview = wallet({
@@ -148,7 +152,6 @@ describe("endpointView", () => {
       automation: { cron, claimPayerLamports: 5 as Lamports },
       welcomePacks: [],
     });
-    const full = walletPlan(owner, overview, new Set([HNT]), new Set(), inputs);
     const bare = walletPlan(
       owner,
       wallet({
@@ -161,13 +164,23 @@ describe("endpointView", () => {
       inputs
     );
     const view = endpointView(owner, overview, new Set([HNT]), inputs);
-    expect(full.tally.cronsTornDown).to.equal(1);
-    expect(view.calls).to.deep.equal([2]);
-    expect(view.txs).to.equal(2);
-    expect(view.computeUnits).to.equal(
-      bare.tally.computeUnits - bare.secondPassComputeUnits
+    // The token and SOL tx, the hotspot tx, then the teardown tx.
+    expect(view.calls).to.deep.equal([3]);
+    expect(view.txs).to.equal(3);
+    const scaled = (cu: number) => Math.ceil(cu * ASSUMPTIONS.computeScaleUp);
+    expect(view.computeUnits - bare.tally.computeUnits).to.equal(
+      scaled(
+        COMPUTE_UNITS.computeBudget +
+          COMPUTE_UNITS.bubblegumTransfer +
+          COMPUTE_UNITS.updateCompressionDestination
+      ) -
+        scaled(COMPUTE_UNITS.computeBudget + COMPUTE_UNITS.bubblegumTransfer) +
+        scaled(
+          COMPUTE_UNITS.computeBudget +
+            3 * COMPUTE_UNITS.removeEntityFromCron +
+            COMPUTE_UNITS.closeEntityClaimCron
+        )
     );
-    expect(view.computeUnits).to.be.lessThan(full.tally.computeUnits);
   });
 
   it("fills a call with position transactions one by one", () => {
@@ -411,5 +424,40 @@ describe("drift report", () => {
     expect(md).to.include("| Transactions in the first call | 1/1 |");
     expect(md).to.include("| Compute units (CU limit) | +10.0% | +10.0% |");
     expect(md).to.include("+100.0% (median 1000)");
+  });
+});
+
+describe("commitApiUrl", () => {
+  const base = "https://blockchain-api.web.helium.io/api/v1";
+
+  it("takes the default URL", () => {
+    expect(commitApiUrl(DEFAULT_API_URL)).to.equal(base);
+  });
+
+  it("takes the same origin written another way", () => {
+    for (const raw of [
+      `${base}///`,
+      "HTTPS://Blockchain-API.Web.Helium.io/api/v1",
+      "https://blockchain-api.web.helium.io:443/api/v1",
+    ])
+      expect(commitApiUrl(raw), raw).to.equal(base);
+    expect(
+      commitApiUrl("https://blockchain-api.web.helium.io/api/v2")
+    ).to.equal("https://blockchain-api.web.helium.io/api/v2");
+  });
+
+  it("refuses every other origin", () => {
+    for (const raw of [
+      "http://blockchain-api.web.helium.io/api/v1",
+      "https://blockchain-api.web.helium.io:8443/api/v1",
+      "https://blockchain-api.web.helium.io.evil.com/api/v1",
+      "https://blockchain-api.web.helium.io@evil.com/api/v1",
+      "https://evil.com/blockchain-api.web.helium.io/api/v1",
+      "https://evil.com/?https://blockchain-api.web.helium.io/api/v1",
+      "http://localhost:3000/api/v1",
+      "blockchain-api.web.helium.io/api/v1",
+      "",
+    ])
+      expect(commitApiUrl(raw), raw).to.equal(null);
   });
 });
