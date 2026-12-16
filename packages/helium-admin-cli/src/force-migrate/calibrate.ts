@@ -197,6 +197,8 @@ export type MigrateResponse = {
   };
   estimatedSolFee: { amount: string };
   warnings?: string[];
+  /** Hotspots left for a manual migration. Parsed by the commit run. */
+  manualHotspots?: unknown;
   hasMore?: boolean;
   nextParams?: { hotspots?: unknown[]; tokens?: unknown[] } & Record<
     string,

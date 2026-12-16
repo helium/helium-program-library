@@ -5,6 +5,7 @@ import { Prices } from "./prices";
 import {
   HELIUM_MOBILE_SUBSCRIBER_COLLECTION,
   Lamports,
+  lamports,
   TokenHolding,
   TokenProgram,
   WalletOverview,
@@ -252,7 +253,7 @@ export const classifyWallet = (
     walletCron,
     claimPayerStranded: walletCron
       ? overview.automation.claimPayerLamports
-      : (0 as Lamports),
+      : lamports(0),
     delegationBots: overview.delegationBots.length,
     signals,
     unpricedMints: [...unpricedMints],

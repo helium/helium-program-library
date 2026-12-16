@@ -1,5 +1,11 @@
 import { DC_MINT, HNT_MINT } from "@helium/spl-utils";
 import {
+  createAssociatedTokenAccountIdempotentInstruction,
+  createCloseAccountInstruction,
+  createTransferCheckedInstruction,
+  getAssociatedTokenAddressSync,
+} from "@solana/spl-token";
+import {
   AddressLookupTableAccount,
   Keypair,
   LAMPORTS_PER_SOL,
@@ -11,7 +17,11 @@ import {
 } from "@solana/web3.js";
 import bs58 from "bs58";
 import { expect } from "chai";
-import { HttpResponse, migrateRequest } from "../src/force-migrate/calibrate";
+import {
+  HttpResponse,
+  migrateRequest,
+  RateLimited,
+} from "../src/force-migrate/calibrate";
 import { classifyWallet, SOL_MINT } from "../src/force-migrate/classify";
 import {
   CommitDeps,
@@ -79,6 +89,7 @@ const hotspot = (over: Partial<DasAssetHolding> = {}): DasAssetHolding => ({
   collection: null,
   collectionName: null,
   hotspot: true,
+  leafDelegate: null,
   ...over,
 });
 
@@ -118,6 +129,7 @@ const response = (
     tip?: boolean;
     next?: Record<string, unknown>;
     warnings?: unknown;
+    manualHotspots?: unknown;
   } = {}
 ): HttpResponse => ({
   status: 200,
@@ -131,6 +143,7 @@ const response = (
     },
     estimatedSolFee: { amount: "10000" },
     warnings: opts.warnings,
+    manualHotspots: opts.manualHotspots,
     hasMore: opts.next !== undefined,
     nextParams: opts.next,
   },
@@ -161,6 +174,8 @@ class World {
   dest = destination;
   tables: AddressLookupTableAccount[] = [];
   prices: Map<string, Price> = prices;
+  entityKeys: string[] = [];
+  destinationMints: string[] = [];
 
   add(state: WalletOverview, email = "a@x.io"): MagicWalletRow {
     const kp = Keypair.generate();
@@ -244,7 +259,8 @@ class World {
           return null;
         },
       },
-      entityKeys: async () => [],
+      entityKeys: async () => this.entityKeys,
+      destinationMints: async () => this.destinationMints,
       lookupTable: async (key) =>
         this.tables.find((t) => t.key.equals(key)) ?? null,
       migrate: async (body: any) => {
@@ -573,8 +589,9 @@ describe("runCommit", () => {
               amount: "100",
             },
           ],
-          scheduleLen: 0,
+          schedule: "",
           preTaskUrl: null,
+          preTaskSigner: null,
         },
       ];
       world.replies(row.magicWallet, () => response([swap(row.magicWallet)]));
@@ -894,6 +911,294 @@ describe("runCommit", () => {
     ]);
   });
 
+  describe("destination token accounts", () => {
+    // The token group the endpoint builds when the destination has no token
+    // account: the fee payer pays for the new one and gets the rent back.
+    const tokenTx = (source: PublicKey) => {
+      const sourceAta = getAssociatedTokenAddressSync(HNT_MINT, source, true);
+      const destAta = getAssociatedTokenAddressSync(
+        HNT_MINT,
+        destination,
+        true
+      );
+      const tx = new VersionedTransaction(
+        new TransactionMessage({
+          payerKey: feePayer.publicKey,
+          recentBlockhash: blockhash,
+          instructions: [
+            createAssociatedTokenAccountIdempotentInstruction(
+              feePayer.publicKey,
+              destAta,
+              destination,
+              HNT_MINT
+            ),
+            createTransferCheckedInstruction(
+              sourceAta,
+              HNT_MINT,
+              destAta,
+              source,
+              7,
+              8
+            ),
+            createCloseAccountInstruction(
+              sourceAta,
+              feePayer.publicKey,
+              source
+            ),
+          ],
+        }).compileToV0Message()
+      );
+      tx.sign([feePayer]);
+      return Buffer.from(tx.serialize()).toString("base64");
+    };
+
+    it("takes a fee payer refund for a token account the destination did not have", async () => {
+      const world = new World();
+      const row = world.add(funded());
+      world.replies(row.magicWallet, () =>
+        response([tokenTx(row.magicWallet)])
+      );
+      const { counts } = await run(world, [row]);
+      expect(counts.migrated).to.equal(1);
+    });
+
+    it("puts a fee payer refund on the manual list when the destination had the token account", async () => {
+      const world = new World();
+      world.destinationMints = [HNT];
+      const row = world.add(funded());
+      world.replies(row.magicWallet, () =>
+        response([tokenTx(row.magicWallet)])
+      );
+      const { counts } = await run(world, [row]);
+      expect(counts.manual).to.equal(1);
+      expect(world.manual[0].reason).to.equal(
+        "recipient: tx 1 ix 3 token closeAccount: the rent goes to the fee payer for an account that must refund the destination"
+      );
+      expect(world.signed).to.equal(0);
+      expect(world.sent).to.deep.equal([]);
+    });
+
+    it("reads the token accounts of the destination of the wallet", async () => {
+      const world = new World();
+      const row = world.add(funded());
+      world.replies(row.magicWallet, () =>
+        response([endpointTx(row.magicWallet)])
+      );
+      const read: string[] = [];
+      await run(world, [row], {
+        destinationMints: async (d: PublicKey) => {
+          read.push(d.toBase58());
+          return [];
+        },
+      });
+      expect(read).to.deep.equal([world.dest.toBase58()]);
+    });
+
+    it("fails the wallet unsigned when the read fails", async () => {
+      const world = new World();
+      const row = world.add(funded());
+      world.replies(row.magicWallet, () =>
+        response([endpointTx(row.magicWallet)])
+      );
+      const { counts } = await run(world, [row], {
+        destinationMints: async () => {
+          throw new Error("rpc down");
+        },
+      });
+      expect(counts.failed).to.equal(1);
+      expect(world.walletEvents()[0].reason).to.equal(
+        "destination token accounts: rpc down"
+      );
+      expect(world.signed).to.equal(0);
+    });
+  });
+
+  describe("hotspots left on the source", () => {
+    const tooLarge = "The delegate change does not fit one transaction.";
+    const skipped = (key: string) =>
+      `Source wallet needs 5000 lamports to close the fanout for hotspot ${key}. Skipped this hotspot. Add SOL to the source wallet and migrate it again.`;
+
+    /** A wallet with value and hotspots. A landed call leaves `left` behind. */
+    const withHotspots = (
+      world: World,
+      keys: string[],
+      left: Partial<WalletOverview> = {}
+    ) => {
+      const assets = keys.map(() => hotspot());
+      const row = world.add({ ...funded(), assets });
+      world.entityKeys = keys;
+      world.afterLand = (w) => {
+        w.state = { ...empty(), assets, ...left };
+      };
+      return row;
+    };
+
+    it("puts a wallet on the manual list for a hotspot the endpoint left for a manual migration", async () => {
+      const world = new World();
+      const row = withHotspots(world, ["ek1"]);
+      world.replies(row.magicWallet, () =>
+        response([endpointTx(row.magicWallet)], {
+          manualHotspots: [{ entityKey: "ek1", reason: tooLarge }],
+        })
+      );
+      const { counts } = await run(world, [row]);
+      expect(counts.manual).to.equal(1);
+      expect(world.bodies).to.have.length(1);
+      expect(world.manual).to.deep.equal([
+        {
+          line: row.line,
+          owner: row.magicWallet.toBase58(),
+          reason: `leftovers: 1 endpoint-manual; ek1: ${tooLarge}`,
+        },
+      ]);
+      expect(world.walletEvents()[0]).to.include({
+        outcome: "manual",
+        destination: world.dest.toBase58(),
+      });
+    });
+
+    it("counts a listed hotspot from each call of the chain", async () => {
+      const world = new World();
+      world.landOnSend = false;
+      const row = withHotspots(world, ["ek1", "ek2"]);
+      const src = row.magicWallet;
+      const assets = world.wallets.get(src.toBase58())!.state.assets;
+      world.replies(
+        src,
+        () =>
+          response([], {
+            manualHotspots: [{ entityKey: "ek1", reason: tooLarge }],
+            next: { hotspots: ["ek2"] },
+          }),
+        () => {
+          world.wallets.get(src.toBase58())!.state = { ...empty(), assets };
+          return response([], {
+            manualHotspots: [{ entityKey: "ek2", reason: tooLarge }],
+          });
+        }
+      );
+      const { counts } = await run(world, [row]);
+      expect(counts.manual).to.equal(1);
+      expect(world.manual[0].reason).to.equal(
+        `leftovers: 2 endpoint-manual; ek1: ${tooLarge}; ek2: ${tooLarge}`
+      );
+    });
+
+    it("fails a wallet for a hotspot the endpoint skipped, with its warning and no new call", async () => {
+      const world = new World();
+      const row = withHotspots(world, ["ek1", "ek2"]);
+      world.replies(row.magicWallet, () =>
+        response([endpointTx(row.magicWallet)], {
+          manualHotspots: [{ entityKey: "ek1", reason: tooLarge }],
+          warnings: ["Hotspot other: a note.", skipped("ek2")],
+        })
+      );
+      const { counts } = await run(world, [row]);
+      expect(counts.failed).to.equal(1);
+      expect(world.bodies).to.have.length(1);
+      expect(world.manual).to.deep.equal([]);
+      expect(world.walletEvents()[0]).to.include({
+        outcome: "failed",
+        reason: `hotspot left on source: ${skipped("ek2")}`,
+      });
+    });
+
+    it("fails a wallet for a hotspot left without a warning", async () => {
+      const world = new World();
+      const row = withHotspots(world, ["ek1"]);
+      world.replies(row.magicWallet, () =>
+        response([endpointTx(row.magicWallet)])
+      );
+      const { counts } = await run(world, [row]);
+      expect(counts.failed).to.equal(1);
+      expect(world.bodies).to.have.length(1);
+      expect(world.walletEvents()[0].reason).to.equal("hotspot left on source");
+    });
+
+    it("fails a wallet that holds a hotspot the endpoint does not list", async () => {
+      const world = new World();
+      const row = withHotspots(world, ["ek1"]);
+      world.replies(row.magicWallet, () => {
+        world.entityKeys = [];
+        return response([endpointTx(row.magicWallet)], {
+          manualHotspots: [{ entityKey: "ek1", reason: tooLarge }],
+        });
+      });
+      const { counts } = await run(world, [row]);
+      expect(counts.failed).to.equal(1);
+      expect(world.walletEvents()[0].reason).to.equal("hotspot left on source");
+    });
+
+    it("runs round 2 for other work without the hotspots left for a manual migration", async () => {
+      const world = new World();
+      let lands = 0;
+      const row = withHotspots(world, ["ek1", "ek2"]);
+      const assets = world.wallets.get(row.magicWallet.toBase58())!.state
+        .assets;
+      world.afterLand = (w) => {
+        w.state =
+          ++lands === 1
+            ? { ...empty(), assets, lamports: 2039280 as Lamports }
+            : { ...empty(), assets: [assets[0]] };
+        if (lands === 1) world.entityKeys = ["ek1"];
+      };
+      world.replies(
+        row.magicWallet,
+        () =>
+          response([endpointTx(row.magicWallet)], {
+            manualHotspots: [{ entityKey: "ek1", reason: tooLarge }],
+          }),
+        () => response([endpointTx(row.magicWallet)])
+      );
+      const { counts } = await run(world, [row], { minUsd: 0 });
+      expect(world.bodies).to.have.length(2);
+      expect(world.bodies[0].hotspots).to.deep.equal(["ek1", "ek2"]);
+      expect(world.bodies[1].hotspots).to.deep.equal([]);
+      expect(counts.manual).to.equal(1);
+      expect(world.manual[0].reason).to.equal(
+        `leftovers: 1 endpoint-manual; ek1: ${tooLarge}`
+      );
+    });
+
+    it("fails a response whose manualHotspots is not a list of hotspots with a reason", async () => {
+      for (const manualHotspots of [
+        "ek1",
+        [{ entityKey: "ek1" }],
+        [{ entityKey: 7, reason: tooLarge }],
+        [null],
+      ]) {
+        const world = new World();
+        const row = withHotspots(world, ["ek1"]);
+        world.replies(row.magicWallet, () =>
+          response([endpointTx(row.magicWallet)], { manualHotspots })
+        );
+        const { counts } = await run(world, [row]);
+        expect(counts.failed).to.equal(1);
+        expect(world.walletEvents()[0].reason).to.equal(
+          "response: manualHotspots"
+        );
+        expect(world.signed).to.equal(0);
+      }
+    });
+
+    it("stops the run when the read of the hotspots left is rate limited", async () => {
+      const world = new World();
+      const row = withHotspots(world, ["ek1"]);
+      world.replies(row.magicWallet, () =>
+        response([endpointTx(row.magicWallet)])
+      );
+      let reads = 0;
+      const { counts, stop } = await run(world, [row], {
+        entityKeys: async () => {
+          if (++reads > 1) throw new RateLimited();
+          return ["ek1"];
+        },
+      });
+      expect(stop.reason).to.equal("rate-limited");
+      expect(counts.skipped).to.equal(1);
+    });
+  });
+
   it("skips every wallet once stopped", async () => {
     const world = new World();
     const row = world.add(funded());
@@ -1207,6 +1512,19 @@ describe("SOL below the destination's rent", () => {
 });
 
 describe("leftovers", () => {
+  it("lists each hotspot the endpoint left for a manual migration, with its reason", () => {
+    const overview = { ...empty(), tokens: [hnt(10, { frozen: true })] };
+    const c = classifyWallet(overview, prices, { minUsd: 1 });
+    expect(
+      leftovers(overview, c, false, [
+        { entityKey: "ek1", reason: "Too large." },
+        { entityKey: "ek2", reason: "Too large." },
+      ])
+    ).to.equal(
+      "leftovers: 1 happy-not-movable, 2 endpoint-manual; ek1: Too large.; ek2: Too large."
+    );
+  });
+
   it("counts a happy-path account that will not move, but not DC", () => {
     const overview = {
       ...empty(),

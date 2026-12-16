@@ -710,6 +710,8 @@ const commit = async (a: CommitArgs): Promise<void> => {
       signTx: (session, tx) => express.signTx(session, tx),
     },
     entityKeys: (owner) => fetchEntityKeys(axiosHttp, a.apiUrl, owner),
+    destinationMints: (destination) =>
+      worldWalletMints(a.ctx.connection, destination.toBase58()),
     migrate: (body) => axiosHttp.post(`${a.apiUrl}/migration/migrate`, body),
     lookupTable: (key) =>
       a.ctx.connection.getAddressLookupTable(key).then((r) => r.value),

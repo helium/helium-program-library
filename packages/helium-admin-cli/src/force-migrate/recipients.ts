@@ -1,5 +1,8 @@
 import { PROGRAM_ID as HPL_CRONS_PROGRAM_ID } from "@helium/hpl-crons-sdk";
-import { PROGRAM_ID as LAZY_DISTRIBUTOR_PROGRAM_ID } from "@helium/lazy-distributor-sdk";
+import {
+  PROGRAM_ID as LAZY_DISTRIBUTOR_PROGRAM_ID,
+  recipientKey,
+} from "@helium/lazy-distributor-sdk";
 import { PROGRAM_ID as MINI_FANOUT_PROGRAM_ID } from "@helium/mini-fanout-sdk";
 import { PROGRAM_ID as VSR_PROGRAM_ID } from "@helium/voter-stake-registry-sdk";
 import { PROGRAM_ID as WELCOME_PACK_PROGRAM_ID } from "@helium/welcome-pack-sdk";
@@ -17,7 +20,12 @@ import {
   SystemProgram,
   VersionedTransaction,
 } from "@solana/web3.js";
-import { SplitHolding, SplitShare } from "./overview";
+import {
+  HNT_LAZY_DISTRIBUTOR,
+  preTaskUrl,
+  SplitHolding,
+  SplitShare,
+} from "./overview";
 
 /**
  * The recipient check of a migrate response. The run signs for the source
@@ -37,7 +45,15 @@ export type RecipientContext = {
   /** Every lookup table the messages name. */
   tables: AddressLookupTableAccount[];
   /** The mini fanouts of the source's hotspots, as read on chain. */
-  splits: Pick<SplitHolding, "asset" | "fanout" | "shares">[];
+  splits: Pick<
+    SplitHolding,
+    "asset" | "fanout" | "shares" | "schedule" | "preTaskUrl" | "preTaskSigner"
+  >[];
+  /**
+   * The mints whose token account of the destination was there before the
+   * response. The destination paid that rent: the fee payer has no refund.
+   */
+  destinationMints: string[];
 };
 
 export type RecipientVerdict =
@@ -65,6 +81,11 @@ const MEMO_PROGRAM_ID = new PublicKey(
 const BUBBLEGUM_PROGRAM_ID = new PublicKey(
   "BGUMAp9Gq7iTEuizy4pqaxsTyUCBK68MDfK752saRPUY"
 );
+/**
+ * The signer of the oracle's pre task: the default of the endpoint's
+ * ORACLE_SIGNER. The endpoint carries a pre task over only with this signer.
+ */
+const ORACLE_SIGNER = "orc1TYY5L4B4ZWDEMayTqu99ikPM9bQo9fqzoaCPP5Q";
 
 /** The lookup tables the messages name, each one time. */
 export const lookupTableKeys = (txs: VersionedTransaction[]): PublicKey[] => {
@@ -87,16 +108,24 @@ type FanoutContext = RecipientContext & { closedFanouts: PublicKey[] };
 /** The context, and what the whole response gives: see checkRecipients. */
 type Context = FanoutContext & {
   /** The mini fanouts the response creates. See newFanouts. */
-  fanouts: PublicKey[];
+  fanouts: NewFanout[];
   /** See feePayerRefunds. */
   feePayerRefunds: PublicKey[];
+  /** See delegatedLeaves. */
+  delegatedLeaves: string[];
 };
+
+/** A mini fanout the response creates, and the recipient of its hotspot. */
+type NewFanout = { key: PublicKey; recipient: PublicKey };
 
 /** A rule states the context it reads, so a first pass can use it early. */
 type Rule<C = Context> = (ix: Instruction, ctx: C) => Fault | null;
 
 const isOneOf = (key: PublicKey, list: PublicKey[]) =>
   list.some((k) => k.equals(key));
+
+const newFanout = (key: PublicKey, ctx: Context) =>
+  ctx.fanouts.find((f) => f.key.equals(key));
 
 const SYSTEM_TRANSFER = 2;
 
@@ -118,7 +147,7 @@ const system: Rule = ({ keys, data }, ctx) => {
           why: "the source pays an account that is not the destination",
         };
   if (from.equals(ctx.feePayer))
-    return isOneOf(to, JITO_TIP_ACCOUNTS) || isOneOf(to, ctx.fanouts)
+    return isOneOf(to, JITO_TIP_ACCOUNTS) || newFanout(to, ctx)
       ? null
       : {
           instruction,
@@ -248,34 +277,69 @@ const transferPosition: Known<RecipientContext> = {
           : null,
 };
 
-// Accounts: 3 new_leaf_owner.
+const BUBBLEGUM_DELEGATE = "delegate";
+
+// The arguments of a Bubblegum transfer and delegate, after the
+// discriminator: root, data hash, creator hash (32 bytes each), nonce (u64),
+// index (u32).
+const LEAF_NONCE_AT = 8 + 3 * 32;
+const LEAF_ARGS_END = LEAF_NONCE_AT + 8 + 4;
+const SHORT_LEAF_ARGS = "the leaf arguments are short";
+
+/**
+ * The leaf a Bubblegum transfer or delegate names: its tree and its nonce.
+ * Null when the arguments are short. Accounts: 4 merkle_tree.
+ */
+const leafOf = (keys: PublicKey[], data: Buffer): string | null =>
+  data.length < LEAF_ARGS_END
+    ? null
+    : `${keys[4].toBase58()}:${data.readBigUInt64LE(LEAF_NONCE_AT)}`;
+
+// Accounts: 2 leaf_delegate, 3 new_leaf_owner, 4 merkle_tree. A transfer can
+// name the leaf delegate of another key. After a delegate change of the leaf
+// in the response, the leaf delegate is the source.
 const bubblegumTransfer: Known = {
-  accounts: 4,
-  check: (keys, ctx) =>
-    keys[3].equals(ctx.destination)
-      ? null
-      : "the new leaf owner is not the destination",
+  accounts: 5,
+  check: (keys, ctx, data) => {
+    const leaf = leafOf(keys, data);
+    return !keys[3].equals(ctx.destination)
+      ? "the new leaf owner is not the destination"
+      : leaf === null
+        ? SHORT_LEAF_ARGS
+        : ctx.delegatedLeaves.includes(leaf) && !keys[2].equals(ctx.source)
+          ? "the leaf delegate is not the source after the delegate change"
+          : null;
+  },
 };
 
-// Accounts: 1 leaf_owner, 3 new_leaf_delegate. The endpoint clears another
-// key's delegation before it resets the rewards destination.
-const bubblegumDelegate: Known = {
-  accounts: 4,
-  check: (keys, ctx) =>
+// Accounts: 1 leaf_owner, 2 previous_leaf_delegate, 3 new_leaf_delegate,
+// 4 merkle_tree. The endpoint clears another key's delegation before it sets
+// the rewards destination. The previous leaf delegate can be any key.
+const bubblegumDelegate: Known<RecipientContext> = {
+  accounts: 5,
+  check: (keys, ctx, data) =>
     !keys[1].equals(ctx.source)
       ? "the leaf owner is not the source"
       : !keys[3].equals(ctx.source)
         ? "the new leaf delegate is not the source"
-        : null,
+        : leafOf(keys, data) === null
+          ? SHORT_LEAF_ARGS
+          : null,
 };
 
-// Accounts: 2 destination. The default key sends rewards to the hotspot owner.
+// Accounts: 0 recipient, 2 destination. The default key sends rewards to the
+// hotspot owner. A new mini fanout takes the rewards of its own hotspot only.
 const updateCompressionDestination: Known = {
   accounts: 3,
-  check: (keys, ctx) =>
-    keys[2].equals(PublicKey.default) || isOneOf(keys[2], ctx.fanouts)
-      ? null
-      : "the rewards destination is not the default or a new mini fanout",
+  check: (keys, ctx) => {
+    if (keys[2].equals(PublicKey.default)) return null;
+    const fanout = newFanout(keys[2], ctx);
+    return !fanout
+      ? "the rewards destination is not the default or a new mini fanout"
+      : fanout.recipient.equals(keys[0])
+        ? null
+        : "the recipient is not the one of the new mini fanout's hotspot";
+  },
 };
 
 const NOT_DESTINATION_REFUND = "the rent refund is not the destination";
@@ -303,15 +367,21 @@ const INITIALIZE_MINI_FANOUT = "initialize_mini_fanout_v0";
 const CLOSE_MINI_FANOUT = "close_mini_fanout_v0";
 
 /**
- * The Borsh arguments of initialize_mini_fanout_v0 that the check reads. The
- * data, after the discriminator: schedule (string), shares (a list of a
- * wallet and an enum: 0 Share { amount: u32 }, 1 Fixed { amount: u64 }), seed
- * (bytes), pre_task. The pre task is not read. Null when the data is short or
- * has an unknown share kind.
+ * The Borsh arguments of initialize_mini_fanout_v0. The data, after the
+ * discriminator: schedule (string), shares (a list of a wallet and an enum:
+ * 0 Share { amount: u32 }, 1 Fixed { amount: u64 }), seed (bytes), pre_task
+ * (an option of an enum: 0 CompiledV0, 1 RemoteV0 { url, signer }). Null when
+ * the data is short, has an unknown share kind, has a pre task that is not
+ * remote, or has bytes after the arguments.
  */
 const decodeFanoutArgs = (
   data: Buffer
-): { shares: SplitShare[]; seed: Buffer } | null => {
+): {
+  schedule: string;
+  shares: SplitShare[];
+  seed: Buffer;
+  preTask: { url: string; signer: string } | null;
+} | null => {
   let at = 8;
   const take = (length: number) => {
     if (at + length > data.length) throw new RangeError("short data");
@@ -320,7 +390,7 @@ const decodeFanoutArgs = (
   };
   const bytes = () => take(take(4).readUInt32LE(0));
   try {
-    bytes();
+    const schedule = bytes().toString();
     const count = take(4).readUInt32LE(0);
     const shares: SplitShare[] = [];
     for (let i = 0; i < count; i++) {
@@ -333,7 +403,17 @@ const decodeFanoutArgs = (
           : { wallet, kind: "fixed", amount: `${take(8).readBigUInt64LE(0)}` }
       );
     }
-    return { shares, seed: bytes() };
+    const seed = bytes();
+    const some = take(1)[0];
+    if (some > 1 || (some === 1 && take(1)[0] !== 1)) return null;
+    const preTask =
+      some === 1
+        ? {
+            url: bytes().toString(),
+            signer: new PublicKey(take(32)).toBase58(),
+          }
+        : null;
+    return at === data.length ? { schedule, shares, seed, preTask } : null;
   } catch {
     return null;
   }
@@ -341,10 +421,11 @@ const decodeFanoutArgs = (
 
 /**
  * The new fanout must pay who the closed fanout paid, with the destination in
- * the place of the source. The endpoint seeds the new fanout with the hotspot,
- * so the seed names the split it replaces.
+ * the place of the source, on the same schedule. The endpoint seeds the new
+ * fanout with the hotspot, so the seed names the split it replaces. It
+ * carries the pre task over only when it is the oracle's for the hotspot.
  */
-const sharesFault = (data: Buffer, ctx: FanoutContext): string | null => {
+const argsFault = (data: Buffer, ctx: FanoutContext): string | null => {
   const args = decodeFanoutArgs(data);
   if (!args) return "the arguments do not decode";
   const hotspot =
@@ -364,9 +445,20 @@ const sharesFault = (data: Buffer, ctx: FanoutContext): string | null => {
         got.amount === want.amount
       );
     });
-  return same
+  if (!same)
+    return "the shares are not the shares of the closed mini fanout, with the destination for the source";
+  if (args.schedule !== old.schedule)
+    return "the schedule is not the schedule of the closed mini fanout";
+  const carried =
+    old.preTaskUrl === preTaskUrl(old.asset) &&
+    old.preTaskSigner === ORACLE_SIGNER;
+  const samePreTask = carried
+    ? args.preTask?.url === old.preTaskUrl &&
+      args.preTask.signer === ORACLE_SIGNER
+    : args.preTask === null;
+  return samePreTask
     ? null
-    : "the shares are not the shares of the closed mini fanout, with the destination for the source";
+    : "the pre task is not the one the endpoint carries over";
 };
 
 // Accounts: 0 payer, 1 owner, 3 mini_fanout, 5 rent_refund.
@@ -379,7 +471,7 @@ const initializeMiniFanout: Known<FanoutContext> = {
         ? NOT_DESTINATION_OWNER
         : !isOneOf(keys[5], [ctx.feePayer, ctx.destination])
           ? "the rent refund is not the fee payer or the destination"
-          : sharesFault(data, ctx),
+          : argsFault(data, ctx),
 };
 
 // Accounts: 0 payer, 1 mini_fanout.
@@ -388,7 +480,7 @@ const scheduleTask: Known = {
   check: (keys, ctx) =>
     !keys[0].equals(ctx.feePayer)
       ? NOT_FEE_PAYER
-      : isOneOf(keys[1], ctx.fanouts)
+      : newFanout(keys[1], ctx)
         ? null
         : "the mini fanout is not one this response creates",
 };
@@ -418,7 +510,7 @@ const RULES: [PublicKey, Rule][] = [
     BUBBLEGUM_PROGRAM_ID,
     anchorProgram("bubblegum", {
       transfer: bubblegumTransfer,
-      delegate: bubblegumDelegate,
+      [BUBBLEGUM_DELEGATE]: bubblegumDelegate,
     }),
   ],
   [
@@ -481,27 +573,62 @@ const closedFanouts = (all: Instruction[]): PublicKey[] =>
 /**
  * The mini fanouts the response creates for the destination with the fee
  * payer's SOL. The fee payer can fund one, a task can be scheduled on one,
- * and a hotspot can send its rewards to one.
+ * and the hotspot that seeds one can send its rewards to it.
  */
-const newFanouts = (all: Instruction[], ctx: FanoutContext): PublicKey[] =>
-  all
-    .filter(
-      (ix) =>
-        isKnown(
-          ix,
-          MINI_FANOUT_PROGRAM_ID,
-          INITIALIZE_MINI_FANOUT,
-          initializeMiniFanout
-        ) && initializeMiniFanout.check(ix.keys, ctx, ix.data) === null
+const newFanouts = (all: Instruction[], ctx: FanoutContext): NewFanout[] =>
+  all.flatMap((ix) => {
+    if (
+      !isKnown(
+        ix,
+        MINI_FANOUT_PROGRAM_ID,
+        INITIALIZE_MINI_FANOUT,
+        initializeMiniFanout
+      ) ||
+      initializeMiniFanout.check(ix.keys, ctx, ix.data) !== null
     )
-    .map((ix) => ix.keys[3]);
+      return [];
+    const args = decodeFanoutArgs(ix.data);
+    return args
+      ? [
+          {
+            key: ix.keys[3],
+            recipient: recipientKey(
+              HNT_LAZY_DISTRIBUTOR,
+              new PublicKey(args.seed)
+            )[0],
+          },
+        ]
+      : [];
+  });
+
+/**
+ * The leaves whose delegate the response sets back to the source. A transfer
+ * of one of them must name the source as the leaf delegate.
+ */
+const delegatedLeaves = (all: Instruction[], ctx: RecipientContext): string[] =>
+  all.flatMap((ix) => {
+    if (
+      !isKnown(
+        ix,
+        BUBBLEGUM_PROGRAM_ID,
+        BUBBLEGUM_DELEGATE,
+        bubblegumDelegate
+      ) ||
+      bubblegumDelegate.check(ix.keys, ctx, ix.data) !== null
+    )
+      return [];
+    const leaf = leafOf(ix.keys, ix.data);
+    return leaf ? [leaf] : [];
+  });
 
 /**
  * The source token accounts whose rent can go to the fee payer: the fee payer
  * pays in the response for the destination's token account of the same mint,
  * in a create or in a position transfer. This is the refund the endpoint
- * builds. A wrapped SOL account is never one: its close pays out the SOL it
- * holds, and the endpoint moves that SOL to the destination without a close.
+ * builds. A create of a token account that was there before pays no rent, so
+ * it gives no refund. A wrapped SOL account is never one: its close pays out
+ * the SOL it holds, and the endpoint moves that SOL to the destination
+ * without a close.
  */
 const feePayerRefunds = (
   all: Instruction[],
@@ -511,7 +638,9 @@ const feePayerRefunds = (
     .flatMap((ix) =>
       ix.program.equals(ASSOCIATED_TOKEN_PROGRAM_ID) &&
       associatedToken(ix, ctx) === null
-        ? [ix.keys[3]]
+        ? ctx.destinationMints.includes(ix.keys[3].toBase58())
+          ? []
+          : [ix.keys[3]]
         : isKnown(ix, VSR_PROGRAM_ID, TRANSFER_POSITION, transferPosition) &&
             transferPosition.check(ix.keys, ctx, ix.data) === null
           ? [ix.keys[2]]
@@ -546,6 +675,7 @@ export const checkRecipients = (
     ...closing,
     fanouts: newFanouts(all, closing),
     feePayerRefunds: feePayerRefunds(all, context),
+    delegatedLeaves: delegatedLeaves(all, context),
   };
   for (const [t, instructions] of resolved.entries()) {
     for (const [i, ix] of instructions.entries()) {

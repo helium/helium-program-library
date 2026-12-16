@@ -1,6 +1,12 @@
 import { HAPPY_PATH_MINTS, Classification, SOL_MINT } from "./classify";
 import { HNT_MINT } from "@helium/spl-utils";
-import { preTaskUrl, TokenHolding, WalletOverview } from "./overview";
+import {
+  Lamports,
+  lamports,
+  preTaskUrl,
+  TokenHolding,
+  WalletOverview,
+} from "./overview";
 import { PrivyResult } from "./privy";
 
 /**
@@ -30,6 +36,12 @@ export const ASSUMPTIONS = {
    * are one group, so they share a transaction; two proofs fill it.
    */
   welcomePackHotspotsPerTx: 1,
+  /**
+   * Hotspots per transaction when the endpoint first makes the source the
+   * leaf delegate. The delegate change, the destination reset and the
+   * transfer are one group, and each carries a proof. An estimate.
+   */
+  delegatedHotspotsPerTx: 1,
   /** A split hotspot: close, create and transfer groups, one bundle. */
   txsPerSplitHotspot: 3,
   /** Lamports the endpoint sends to every new fanout (FANOUT_FUNDING_AMOUNT). */
@@ -59,6 +71,8 @@ export const COMPUTE_UNITS = {
   transferPosition: 67_083,
   /** Bubblegum transfer with a proof. Not in the table: an estimate. */
   bubblegumTransfer: 50_000,
+  /** Bubblegum delegate with a proof. Not in the table: an estimate. */
+  bubblegumDelegate: 50_000,
   closeWelcomePack: 123_949,
   closeMiniFanout: 47_983,
   initializeMiniFanout: 58_576,
@@ -188,7 +202,7 @@ export type CostTally = {
   /** Rent of crons left running; a later close sends it to the Magic wallet. */
   cronRentLeft: number;
   /** claim_payer SOL of torn-down crons: no instruction withdraws it. */
-  claimPayerStranded: number;
+  claimPayerStranded: Lamports;
   /** claim_payer SOL with no cron: a cron closed before, the SOL stayed. */
   claimPayerOrphaned: number;
   /** Delegation claim bots. They follow the position; left running. */
@@ -229,16 +243,20 @@ export const emptyTally = (): CostTally => ({
   cronWalletClaims: 0,
   cronEntityClaims: 0,
   cronRefunds: 0,
-  claimPayerStranded: 0,
+  claimPayerStranded: lamports(0),
   claimPayerOrphaned: 0,
   delegationBots: 0,
   delegationBotRentOnSource: 0,
 });
 
 export const addTally = (into: CostTally, from: CostTally): void => {
-  for (const key of Object.keys(into) as (keyof CostTally)[]) {
-    into[key] += from[key];
+  const { claimPayerStranded, ...counts } = from;
+  for (const key of Object.keys(counts) as (keyof typeof counts)[]) {
+    into[key] += counts[key];
   }
+  into.claimPayerStranded = lamports(
+    into.claimPayerStranded + claimPayerStranded
+  );
 };
 
 /**
@@ -377,7 +395,7 @@ export const walletPlan = (
     t.cronsLeft++;
     t.cronRentLeft += cron.refundLamports;
   } else {
-    t.claimPayerStranded += claimPayerLamports;
+    t.claimPayerStranded = lamports(t.claimPayerStranded + claimPayerLamports);
   }
   if (cron && cron.claims.wallet > 0) {
     t.cronsTornDown++;
@@ -431,11 +449,20 @@ export const walletPlan = (
   const destinations = new Map(
     overview.rewardDestinations.map((d) => [d.asset, d])
   );
+  // A hotspot in a welcome pack is not in the assets: the pack close makes
+  // the source its leaf delegate.
+  const leafDelegates = new Map(
+    overview.assets.map((a) => [a.id, a.leafDelegate])
+  );
   const splitRuns: number[] = [];
   let plainHotspots = 0;
   let packHotspots = 0;
+  let delegatedHotspots = 0;
   for (const asset of hotspotAssets) {
     const pack = packs.get(asset);
+    // The endpoint makes the source the leaf delegate before it sets the
+    // rewards destination of a hotspot that another key is the delegate of.
+    const delegated = (leafDelegates.get(asset) ?? owner) !== owner;
     if (pack) {
       t.welcomePackHotspots++;
       const refund = pack.rentRefund === DEFAULT_KEY ? owner : pack.rentRefund;
@@ -458,6 +485,11 @@ export const walletPlan = (
         packHotspots++;
         t.computeUnits += txCompute(
           COMPUTE_UNITS.closeWelcomePack + transferCu
+        );
+      } else if (reset && delegated) {
+        delegatedHotspots++;
+        t.computeUnits += txCompute(
+          COMPUTE_UNITS.bubblegumDelegate + transferCu
         );
       } else {
         plainHotspots++;
@@ -482,7 +514,7 @@ export const walletPlan = (
       rent(
         miniFanoutSpace({
           numShares: split.numShares,
-          scheduleLen: split.scheduleLen,
+          scheduleLen: Buffer.byteLength(split.schedule),
           preTaskUrlLen,
         })
       ) + ataRent;
@@ -504,7 +536,8 @@ export const walletPlan = (
           COMPUTE_UNITS.memo
       ) +
       txCompute(
-        COMPUTE_UNITS.updateCompressionDestination +
+        (delegated ? COMPUTE_UNITS.bubblegumDelegate : 0) +
+          COMPUTE_UNITS.updateCompressionDestination +
           COMPUTE_UNITS.bubblegumTransfer
       );
   }
@@ -530,7 +563,8 @@ export const walletPlan = (
       tokenTxs +
         positionTxs +
         Math.ceil(plainHotspots / ASSUMPTIONS.hotspotsPerTx) +
-        Math.ceil(packHotspots / ASSUMPTIONS.welcomePackHotspotsPerTx)
+        Math.ceil(packHotspots / ASSUMPTIONS.welcomePackHotspotsPerTx) +
+        Math.ceil(delegatedHotspots / ASSUMPTIONS.delegatedHotspotsPerTx)
     ).fill(1),
     ...splitRuns,
     ...Array<number>(teardownTxs).fill(1),

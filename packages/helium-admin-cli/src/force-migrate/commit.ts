@@ -80,6 +80,8 @@ export type CommitDeps = {
   express: Express;
   /** Throws RateLimited. */
   entityKeys(owner: string): Promise<string[] | EndpointError>;
+  /** The mints the destination has an associated token account for. */
+  destinationMints(destination: PublicKey): Promise<string[]>;
   migrate(body: unknown): Promise<HttpResponse>;
   /** A lookup table as it is on chain, or null when there is none. */
   lookupTable(key: PublicKey): Promise<AddressLookupTableAccount | null>;
@@ -230,11 +232,15 @@ const pending = (a: Assessment, minUsd: number, solMovable = true) =>
   a.unpriced.length > 0 ||
   pendingWork(a.overview, a.classification, minUsd, solMovable);
 
+/** A hotspot the endpoint left out of its calls, for a manual migration. */
+export type ManualHotspot = { entityKey: string; reason: string };
+
 /** Edge-case signals and holdings the migrate endpoint leaves behind. */
 export const leftovers = (
   overview: WalletOverview,
   c: Classification,
-  solBelowRent = false
+  solBelowRent = false,
+  endpointManual: ManualHotspot[] = []
 ): string | null => {
   const movable = movableTokens(overview, mintsToMove(c));
   const moved = new Set(movable.map((t) => t.mint));
@@ -264,8 +270,13 @@ export const leftovers = (
             : "spl-not-movable";
     if (kind) add(kind);
   }
+  if (endpointManual.length > 0)
+    counts.set("endpoint-manual", endpointManual.length);
   if (counts.size === 0) return null;
-  return `leftovers: ${[...counts].map(([k, n]) => `${n} ${k}`).join(", ")}`;
+  return [
+    `leftovers: ${[...counts].map(([k, n]) => `${n} ${k}`).join(", ")}`,
+    ...endpointManual.map((h) => `${h.entityKey}: ${h.reason}`),
+  ].join("; ");
 };
 
 type Result = { outcome: WalletOutcome; reason?: string; destination?: string };
@@ -291,16 +302,33 @@ type Decoded =
       txs: VersionedTransaction[];
       route: Route | null;
       warnings: string[];
+      manualHotspots: ManualHotspot[];
     }
   | { kind: "bad"; reason: string };
+
+/** The manualHotspots of a response. None when absent, null when malformed. */
+const parseManualHotspots = (raw: unknown): ManualHotspot[] | null => {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) return null;
+  const hotspots: ManualHotspot[] = [];
+  for (const h of raw) {
+    if (typeof h?.entityKey !== "string" || typeof h.reason !== "string")
+      return null;
+    hotspots.push({ entityKey: h.entityKey, reason: h.reason });
+  }
+  return hotspots;
+};
 
 /** Decodes a response and picks its route from the tip metadata. */
 const decode = (data: MigrateResponse): Decoded => {
   const warnings = Array.isArray(data.warnings)
     ? data.warnings.filter((w) => typeof w === "string")
     : [];
+  const manualHotspots = parseManualHotspots(data.manualHotspots);
+  if (!manualHotspots) return { kind: "bad", reason: "manualHotspots" };
   const list = data.transactionData?.transactions ?? [];
-  if (list.length === 0) return { kind: "ok", txs: [], route: null, warnings };
+  if (list.length === 0)
+    return { kind: "ok", txs: [], route: null, warnings, manualHotspots };
   const tips = list.filter((t) => t.metadata?.type === "jito_tip").length;
   if (tips > 1) return { kind: "bad", reason: "several tips" };
   if (tips === 1 && list.length === 1)
@@ -312,7 +340,13 @@ const decode = (data: MigrateResponse): Decoded => {
         Buffer.from(t.serializedTransaction, "base64")
       )
     );
-    return { kind: "ok", txs, route: tips === 1 ? "bundle" : "rpc", warnings };
+    return {
+      kind: "ok",
+      txs,
+      route: tips === 1 ? "bundle" : "rpc",
+      warnings,
+      manualHotspots,
+    };
   } catch {
     return { kind: "bad", reason: "undecodable tx" };
   }
@@ -418,6 +452,27 @@ export const migrateWallet = async (
       : nothingToMove(first, deps.minUsd, destStr);
   }
 
+  const holdsHotspots = ({ overview }: Assessment) =>
+    overview.welcomePacks.length > 0 || overview.assets.some((a) => a.hotspot);
+  /** The entity keys of the source's hotspots, or how the wallet ends. */
+  const hotspotKeys = async (): Promise<string[] | Result> => {
+    let fetched: string[] | EndpointError;
+    try {
+      fetched = await deps.entityKeys(ownerStr);
+    } catch (e) {
+      if (e instanceof RateLimited) {
+        stop.stop("rate-limited", deps.log);
+        return skip("rate-limited");
+      }
+      return fail(`hotspots: ${short(e)}`);
+    }
+    return Array.isArray(fetched) ? fetched : fail(`hotspots ${fetched.code}`);
+  };
+  // What the endpoint said over all calls for the wallet: the hotspots it
+  // left for a manual migration, by entity key, and its warnings.
+  const manualHotspots = new Map<string, string>();
+  const warnings = new Set<string>();
+
   // Round 2 picks up value that reached the source after round 1 built its
   // calls, such as rent refunded by a fanout close. It starts from a fresh
   // read.
@@ -434,23 +489,12 @@ export const migrateWallet = async (
 
       if (body === null) {
         const { overview, classification } = current;
-        const hasHotspots =
-          overview.welcomePacks.length > 0 ||
-          overview.assets.some((a) => a.hotspot);
         let keys: string[] = [];
-        if (hasHotspots) {
-          let fetched: string[] | EndpointError;
-          try {
-            fetched = await deps.entityKeys(ownerStr);
-          } catch (e) {
-            if (e instanceof RateLimited) {
-              stop.stop("rate-limited", deps.log);
-              return skip("rate-limited");
-            }
-            return fail(`hotspots: ${short(e)}`);
-          }
-          if (!Array.isArray(fetched)) return fail(`hotspots ${fetched.code}`);
-          keys = fetched;
+        if (holdsHotspots(current)) {
+          const fetched = await hotspotKeys();
+          if (!Array.isArray(fetched)) return fetched;
+          // The endpoint leaves these out again: do not ask for them twice.
+          keys = fetched.filter((k) => !manualHotspots.has(k));
         }
         const moveMints = mintsToMove(classification);
         body = migrateRequest(
@@ -484,6 +528,9 @@ export const migrateWallet = async (
       const decoded = decode(data);
       if (decoded.kind === "bad") return fail(`response: ${decoded.reason}`);
       const hasMore = data.hasMore === true && data.nextParams !== undefined;
+      for (const h of decoded.manualHotspots)
+        manualHotspots.set(h.entityKey, h.reason);
+      for (const w of decoded.warnings) warnings.add(w);
       if (decoded.warnings.length > 0)
         deps.log.append({
           event: "warning",
@@ -514,12 +561,19 @@ export const migrateWallet = async (
             );
           tables.push(table);
         }
+        let destinationMints: string[];
+        try {
+          destinationMints = await deps.destinationMints(destination);
+        } catch (e) {
+          return fail(`destination token accounts: ${short(e)}`);
+        }
         const recipients = checkRecipients(decoded.txs, {
           source: owner,
           destination,
           feePayer: deps.feePayer,
           tables,
           splits: current.overview.splits,
+          destinationMints,
         });
         if (recipients.kind === "refused")
           return manual(`recipient: ${recipients.reason}`, destStr);
@@ -615,6 +669,47 @@ export const migrateWallet = async (
         };
       }
       if (read >= deps.settleReads) {
+        if (holdsHotspots(after)) {
+          const left = await hotspotKeys();
+          if (!Array.isArray(left)) return left;
+          const unlisted = left.filter((k) => !manualHotspots.has(k));
+          // A hotspot the endpoint did not list is not done. A new call in
+          // this run would not move it: a later run takes it.
+          if (unlisted.length > 0 || left.length === 0) {
+            const said = [...warnings].filter((w) =>
+              unlisted.some((k) => w.includes(k))
+            );
+            return fail(
+              said.length > 0
+                ? `hotspot left on source: ${said.join(" ")}`
+                : "hotspot left on source"
+            );
+          }
+          // Only hotspots for a manual migration are left: with no other
+          // work, the wallet is as far as the endpoint takes it.
+          const { overview, classification } = after;
+          const rest = leftovers(
+            overview,
+            classification,
+            !solMovable(after),
+            [...manualHotspots]
+              .filter(([entityKey]) => left.includes(entityKey))
+              .map(([entityKey, reason]) => ({ entityKey, reason }))
+          );
+          const others = pending(
+            {
+              ...after,
+              classification: {
+                ...classification,
+                hotspots: 0,
+                welcomePacks: 0,
+              },
+            },
+            deps.minUsd,
+            solMovable(after)
+          );
+          if (rest && !others) return manual(rest, destStr);
+        }
         if (round >= 2) return fail("work left after the last call");
         current = after;
         break;

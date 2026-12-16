@@ -61,6 +61,16 @@ const MULTIPLE_ACCOUNTS_LIMIT = 100;
 
 export type Lamports = number & { readonly __unit: "lamports" };
 
+/**
+ * The one way to make Lamports. A mean of two amounts can be a part of a
+ * lamport, so the amount need not be whole.
+ */
+export const lamports = (n: number): Lamports => {
+  if (!Number.isFinite(n) || n < 0)
+    throw new RangeError(`${n} is not an amount of lamports`);
+  return n as Lamports;
+};
+
 export type TokenProgram = "spl-token" | "token-2022";
 
 export type TokenHolding = {
@@ -86,6 +96,8 @@ export type DasAssetHolding = {
   collection: string | null;
   collectionName: string | null;
   hotspot: boolean;
+  /** The leaf delegate of a compressed NFT. Null when it is the owner. */
+  leafDelegate: string | null;
 };
 
 export type PositionHolding = {
@@ -125,9 +137,11 @@ export type SplitHolding = {
   numShares: number;
   /** Who the fanout pays, in the order on chain. */
   shares: SplitShare[];
-  scheduleLen: number;
+  schedule: string;
   /** The pre task URL, when the fanout has a remote pre task. */
   preTaskUrl: string | null;
+  /** The signer of the remote pre task. */
+  preTaskSigner: string | null;
 };
 
 /**
@@ -252,7 +266,7 @@ const fetchTokens = async (
           amount: info.tokenAmount.amount,
           decimals: info.tokenAmount.decimals,
           frozen: info.state === "frozen",
-          lamports: account.lamports as Lamports,
+          lamports: lamports(account.lamports),
           associated: getAssociatedTokenAddressSync(
             mint,
             owner,
@@ -347,6 +361,7 @@ const fetchAssets = async (
           collection?.group_value ?? null,
           hotspotCreator
         ),
+        leafDelegate: item.ownership?.delegate ?? null,
       });
     }
     if (items.length < DAS_PAGE_LIMIT) return holdings;
@@ -379,7 +394,7 @@ const fetchWelcomePacks = async (
           {
             address: key.toBase58(),
             asset: pack.asset.toBase58(),
-            lamports: info.lamports as Lamports,
+            lamports: lamports(info.lamports),
             rentRefund: pack.rentRefund.toBase58(),
           },
         ]
@@ -390,6 +405,26 @@ const fetchWelcomePacks = async (
 /** The pre task URL the migrate endpoint writes into a new fanout. */
 export const preTaskUrl = (asset: string) =>
   `${HNT_REWARDS_ORACLE_URL}/v1/tuktuk/asset/${asset}`;
+
+/** One share of a mini fanout on chain, as the run records it. */
+export const splitShare = (
+  wallet: PublicKey,
+  share: MiniFanout["shares"][number]["share"]
+): SplitShare => {
+  if (share.fixed)
+    return {
+      wallet: wallet.toBase58(),
+      kind: "fixed",
+      amount: share.fixed.amount.toString(),
+    };
+  if (share.share)
+    return {
+      wallet: wallet.toBase58(),
+      kind: "share",
+      amount: String(share.share.amount),
+    };
+  throw new Error(`the share of ${wallet.toBase58()} has no amount`);
+};
 
 /**
  * Where the given hotspots send HNT rewards: a live mini fanout (a split), or
@@ -443,22 +478,18 @@ const fetchRecipients = async (
       fanout: key.toBase58(),
       owner: fanout.owner.toBase58(),
       rentRefund: fanout.rentRefund.toBase58(),
-      lamports: info.lamports as Lamports,
-      tokenAccountLamports: (tokenInfo?.lamports ?? 0) as Lamports,
+      lamports: lamports(info.lamports),
+      tokenAccountLamports: lamports(tokenInfo?.lamports ?? 0),
       tokenAmount: tokenInfo
         ? unpackAccount(fanout.tokenAccount, tokenInfo).amount.toString()
         : "0",
       numShares: fanout.shares.length,
-      shares: fanout.shares.map(
-        ({ wallet, share }): SplitShare => ({
-          wallet: wallet.toBase58(),
-          ...(share.fixed
-            ? { kind: "fixed", amount: share.fixed.amount.toString() }
-            : { kind: "share", amount: String(share.share?.amount) }),
-        })
+      shares: fanout.shares.map(({ wallet, share }) =>
+        splitShare(wallet, share)
       ),
-      scheduleLen: Buffer.byteLength(fanout.schedule),
+      schedule: fanout.schedule,
       preTaskUrl: fanout.preTask?.remoteV0?.url ?? null,
+      preTaskSigner: fanout.preTask?.remoteV0?.signer.toBase58() ?? null,
     };
   });
   return { splits, destinations };
@@ -487,7 +518,7 @@ const fetchAutomation = async (
     cronProgram.account.cronJobV0.fetchNullable(cronJob),
     getMultipleAccountsInfo(connection, [cronJob, claimPayer]),
   ]);
-  const claimPayerLamports = (claimPayerInfo?.lamports ?? 0) as Lamports;
+  const claimPayerLamports = lamports(claimPayerInfo?.lamports ?? 0);
   if (!job || !cronInfo) return { cron: null, claimPayerLamports };
   const txKeys = Array.from(
     { length: job.nextTransactionId },
@@ -528,7 +559,7 @@ const fetchAutomation = async (
       removedFromQueue: job.removedFromQueue,
       schedule: job.schedule,
       claims,
-      refundLamports: refund as Lamports,
+      refundLamports: lamports(refund),
     },
     claimPayerLamports,
   };
@@ -564,7 +595,7 @@ const fetchDelegationBots = async (
                 BOT_RENT_REFUND_OFFSET + 32
               )
             ).toBase58(),
-            lamports: info.lamports as Lamports,
+            lamports: lamports(info.lamports),
           },
         ]
       : [];
@@ -576,14 +607,15 @@ export const fetchWalletOverview = async (
   ctx: OverviewContext,
   owner: PublicKey
 ): Promise<WalletOverview> => {
-  const [lamports, tokens, assets, welcomePacks, automation] =
-    await Promise.all([
+  const [balance, tokens, assets, welcomePacks, automation] = await Promise.all(
+    [
       ctx.connection.getBalance(owner),
       fetchTokens(ctx.connection, owner),
       fetchAssets(ctx, owner),
       fetchWelcomePacks(ctx, owner),
       fetchAutomation(ctx, owner),
-    ]);
+    ]
+  );
   const [positions, { splits, destinations }] = await Promise.all([
     fetchPositions(ctx, tokens),
     fetchRecipients(ctx, owner, [
@@ -593,7 +625,7 @@ export const fetchWalletOverview = async (
   ]);
   const delegationBots = await fetchDelegationBots(ctx, positions);
   return {
-    lamports: lamports as Lamports,
+    lamports: lamports(balance),
     tokens,
     assets,
     positions,

@@ -1,5 +1,5 @@
 import { Classification, EdgeCaseSignal, WalletStatus } from "./classify";
-import { Lamports } from "./overview";
+import { Lamports, lamports } from "./overview";
 import { PrivyResult } from "./privy";
 
 export type ReportRow = {
@@ -41,11 +41,12 @@ const lamportSpread = (
   const sorted = [...amounts].sort((a, b) => a - b);
   const mid = sorted.length >> 1;
   return {
-    total: sorted.reduce((a, b) => a + b, 0) as Lamports,
+    total: lamports(sorted.reduce((a, b) => a + b, 0)),
     max: sorted[sorted.length - 1],
-    median: (sorted.length % 2
-      ? sorted[mid]
-      : (sorted[mid - 1] + sorted[mid]) / 2) as Lamports,
+    median:
+      sorted.length % 2
+        ? sorted[mid]
+        : lamports((sorted[mid - 1] + sorted[mid]) / 2),
   };
 };
 
@@ -260,7 +261,7 @@ An email takes the worst status of its Magic wallets.
 | Delegation claim bots (follow the position) | ${this.delegationBots} |
 
 Stranded claim_payer SOL (not returned by teardown): ${sol(
-      stranded?.total ?? (0 as Lamports)
+      stranded?.total ?? lamports(0)
     )} across ${this.claimPayerStranded.length} wallets.${
       stranded
         ? ` Max ${sol(stranded.max)}, median ${sol(stranded.median)}.`

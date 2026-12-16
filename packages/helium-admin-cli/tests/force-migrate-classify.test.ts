@@ -1,4 +1,5 @@
 import { HNT_MINT, DC_MINT } from "@helium/spl-utils";
+import { BN } from "@anchor-lang/core";
 import { Keypair, LAMPORTS_PER_SOL } from "@solana/web3.js";
 import { expect } from "chai";
 import {
@@ -12,6 +13,8 @@ import {
   HELIUM_MOBILE_SUBSCRIBER_COLLECTION,
   isHotspotAsset,
   Lamports,
+  lamports,
+  splitShare,
   TokenHolding,
   WalletOverview,
 } from "../src/force-migrate/overview";
@@ -466,6 +469,44 @@ describe("RunSummary, stranded claim_payer SOL", () => {
       "Stranded claim_payer SOL (not returned by teardown): 0.000000000 SOL across 0 wallets."
     );
     expect(render([0])).not.to.include("Max");
+  });
+});
+
+describe("lamports", () => {
+  it("takes an amount, a part of a lamport too", () => {
+    expect(lamports(0)).to.equal(0);
+    expect(lamports(2_039_280)).to.equal(2_039_280);
+    expect(lamports(1.5)).to.equal(1.5);
+  });
+
+  it("refuses a number that is not an amount", () => {
+    for (const n of [-1, NaN, Infinity])
+      expect(() => lamports(n)).to.throw(RangeError, "lamports");
+  });
+});
+
+describe("splitShare", () => {
+  const partner = Keypair.generate().publicKey;
+
+  it("reads a weight and a fixed amount", () => {
+    expect(splitShare(partner, { share: { amount: 40 } })).to.deep.equal({
+      wallet: partner.toBase58(),
+      kind: "share",
+      amount: "40",
+    });
+    expect(
+      splitShare(partner, { fixed: { amount: new BN("18446744073709551615") } })
+    ).to.deep.equal({
+      wallet: partner.toBase58(),
+      kind: "fixed",
+      amount: "18446744073709551615",
+    });
+  });
+
+  it("throws on a share with no amount", () => {
+    expect(() => splitShare(partner, {})).to.throw(
+      `the share of ${partner.toBase58()} has no amount`
+    );
   });
 });
 

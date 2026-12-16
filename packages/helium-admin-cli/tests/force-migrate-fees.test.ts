@@ -3,6 +3,7 @@ import { Keypair } from "@solana/web3.js";
 import { expect } from "chai";
 import { Classification } from "../src/force-migrate/classify";
 import {
+  addTally,
   ASSUMPTIONS,
   ATA_SPACE,
   emptyTally,
@@ -61,6 +62,7 @@ const hotspot = (id = key()): DasAssetHolding => ({
   collection: null,
   collectionName: null,
   hotspot: true,
+  leafDelegate: null,
 });
 
 const wallet = (over: Partial<WalletOverview> = {}): WalletOverview => ({
@@ -90,8 +92,9 @@ const split = (
   tokenAmount: "0",
   numShares: 2,
   shares: [],
-  scheduleLen: 10,
+  schedule: "0 30 * * *",
   preTaskUrl: null,
+  preTaskSigner: null,
   ...over,
 });
 
@@ -179,6 +182,51 @@ describe("walletCost", () => {
         ASSUMPTIONS.computeScaleUp
     );
     expect(t.computeUnits).to.equal(resetTx + 2 * plain.computeUnits);
+  });
+
+  it("adds the delegate change for a self destination under another leaf delegate", () => {
+    const owner = key();
+    const [a, b] = [key(), key()];
+    const cost = (assets: DasAssetHolding[], kind: "self" | "other" = "self") =>
+      walletCost(
+        owner,
+        wallet({
+          assets,
+          rewardDestinations: assets.map(({ id }) => ({
+            asset: id,
+            destination: kind === "self" ? owner : key(),
+            kind,
+          })),
+        }),
+        moveAll,
+        new Set(),
+        inputs
+      );
+    const delegated = (id: string, leafDelegate = key()) => ({
+      ...hotspot(id),
+      leafDelegate,
+    });
+    const reset = cost([hotspot(a)]);
+    const t = cost([delegated(a)]);
+    expect(t.txs).to.equal(1);
+    expect(t.computeUnits).to.equal(
+      Math.ceil(
+        (COMPUTE_UNITS.computeBudget +
+          COMPUTE_UNITS.bubblegumDelegate +
+          COMPUTE_UNITS.updateCompressionDestination +
+          COMPUTE_UNITS.bubblegumTransfer) *
+          ASSUMPTIONS.computeScaleUp
+      )
+    );
+    // The delegate change, the reset and the transfer fill a transaction.
+    expect(cost([hotspot(a), delegated(b)]).txs).to.equal(2);
+    expect(cost([delegated(a), delegated(b)]).txs).to.equal(2);
+    // The source as the leaf delegate, or a destination that stays: no
+    // delegate change.
+    expect(cost([delegated(a, owner)])).to.deep.equal(reset);
+    expect(cost([delegated(a)], "other")).to.deep.equal(
+      cost([hotspot(a)], "other")
+    );
   });
 
   it("tears a cron down in the migrate call, after the transfers", () => {
@@ -466,6 +514,41 @@ describe("walletCost", () => {
     expect(t.sourceTopUpLamports).to.equal(ATA + rent(0));
   });
 
+  it("adds the delegate change to the last transaction of a split", () => {
+    const owner = key();
+    const asset = key();
+    const cost = (leafDelegate: string | null) =>
+      walletCost(
+        owner,
+        wallet({
+          lamports: 10_000_000 as Lamports,
+          assets: [{ ...hotspot(asset), leafDelegate }],
+          splits: [split(owner, asset)],
+        }),
+        moveAll,
+        new Set(),
+        inputs
+      );
+    const plain = cost(null);
+    const t = cost(key());
+    const lastTx = (extra: number) =>
+      Math.ceil(
+        (COMPUTE_UNITS.computeBudget +
+          COMPUTE_UNITS.updateCompressionDestination +
+          COMPUTE_UNITS.bubblegumTransfer +
+          extra) *
+          ASSUMPTIONS.computeScaleUp
+      );
+    expect(t.computeUnits - plain.computeUnits).to.equal(
+      lastTx(COMPUTE_UNITS.bubblegumDelegate) - lastTx(0)
+    );
+    expect({ ...t, computeUnits: 0 }).to.deep.equal({
+      ...plain,
+      computeUnits: 0,
+    });
+    expect(cost(owner)).to.deep.equal(plain);
+  });
+
   it("keeps a split's three transactions in one call", () => {
     const owner = key();
     const asset = key();
@@ -485,6 +568,26 @@ describe("walletCost", () => {
     expect(t.txs).to.equal(5);
     expect(t.calls).to.equal(2);
     expect(t.tippedCalls).to.equal(2);
+  });
+});
+
+describe("addTally", () => {
+  it("adds every count, the stranded claim_payer SOL too", () => {
+    const into = {
+      ...emptyTally(),
+      txs: 1,
+      claimPayerStranded: 5 as Lamports,
+    };
+    addTally(into, {
+      ...emptyTally(),
+      txs: 2,
+      claimPayerStranded: 7 as Lamports,
+    });
+    expect(into.txs).to.equal(3);
+    expect(into.claimPayerStranded).to.equal(12);
+    expect({ ...into, txs: 0, claimPayerStranded: 0 }).to.deep.equal(
+      emptyTally()
+    );
   });
 });
 

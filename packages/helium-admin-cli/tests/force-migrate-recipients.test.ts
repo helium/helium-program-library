@@ -1,4 +1,5 @@
 import { BN, BorshInstructionCoder, Idl } from "@anchor-lang/core";
+import { recipientKey } from "@helium/lazy-distributor-sdk";
 import {
   createApproveInstruction,
   createAssociatedTokenAccountIdempotentInstruction,
@@ -30,6 +31,10 @@ import {
   RecipientContext,
   RecipientVerdict,
 } from "../src/force-migrate/recipients";
+import {
+  HNT_LAZY_DISTRIBUTOR,
+  preTaskUrl,
+} from "../src/force-migrate/overview";
 
 const key = () => Keypair.generate().publicKey;
 const source = key();
@@ -61,6 +66,7 @@ const check = (
     feePayer,
     tables,
     splits: [],
+    destinationMints: [],
   });
 
 const ok = (v: RecipientVerdict) => expect(v).to.deep.equal({ kind: "ok" });
@@ -390,6 +396,25 @@ const otherIx = (name: keyof typeof IDL) =>
 const sol = (fromPubkey: PublicKey, toPubkey: PublicKey) =>
   SystemProgram.transfer({ fromPubkey, toPubkey, lamports: 5 });
 
+/**
+ * A Bubblegum transfer or delegate of the leaf with the nonce. The arguments:
+ * root, data hash, creator hash (32 bytes each), nonce (u64), index (u32).
+ */
+const leafIx = (
+  name: "transfer" | "delegate",
+  accounts: Record<string, PublicKey>,
+  nonce = 7
+) => {
+  const args = Buffer.alloc(108);
+  args.writeBigUInt64LE(BigInt(nonce), 96);
+  args.writeUInt32LE(nonce, 104);
+  return anchorIx(
+    name,
+    accounts,
+    Buffer.from([...IDL[name].discriminator, ...args])
+  );
+};
+
 describe("checkRecipients", () => {
   describe("programs", () => {
     it("takes compute budget and memo instructions", () => {
@@ -425,7 +450,14 @@ describe("checkRecipients", () => {
       refused(
         checkRecipients(
           [tx([sol(source, destination)]), tx([sol(source, stranger)])],
-          { source, destination, feePayer, tables: [], splits: [] }
+          {
+            source,
+            destination,
+            feePayer,
+            tables: [],
+            splits: [],
+            destinationMints: [],
+          }
         ),
         "tx 2 ix 1 system transfer: the source pays an account that is not the destination"
       );
@@ -522,6 +554,41 @@ describe("checkRecipients", () => {
           ),
           createCloseAccountInstruction(sourceAta, feePayer, source),
         ])
+      );
+    });
+
+    it("refuses a fee payer refund when the destination had the token account before", () => {
+      refused(
+        checkRecipients(
+          [
+            tx([
+              createAssociatedTokenAccountIdempotentInstruction(
+                feePayer,
+                destAta,
+                destination,
+                mint
+              ),
+              createTransferCheckedInstruction(
+                sourceAta,
+                mint,
+                destAta,
+                source,
+                7,
+                8
+              ),
+              createCloseAccountInstruction(sourceAta, feePayer, source),
+            ]),
+          ],
+          {
+            source,
+            destination,
+            feePayer,
+            tables: [],
+            splits: [],
+            destinationMints: [mint.toBase58()],
+          }
+        ),
+        "tx 1 ix 3 token closeAccount: the rent goes to the fee payer for an account that must refund the destination"
       );
     });
 
@@ -768,66 +835,135 @@ describe("checkRecipients", () => {
   });
 
   describe("bubblegum", () => {
-    it("takes a hotspot to the destination", () => {
-      ok(
-        check([
-          anchorIx("transfer", {
-            leaf_owner: source,
-            leaf_delegate: source,
-            new_leaf_owner: destination,
-          }),
-        ])
+    const tree = key();
+    const transfer = (accounts: Record<string, PublicKey>, nonce = 7) =>
+      leafIx(
+        "transfer",
+        {
+          leaf_owner: source,
+          new_leaf_owner: destination,
+          merkle_tree: tree,
+          ...accounts,
+        },
+        nonce
       );
+    const delegate = (accounts: Record<string, PublicKey> = {}, nonce = 7) =>
+      leafIx(
+        "delegate",
+        {
+          leaf_owner: source,
+          previous_leaf_delegate: stranger,
+          new_leaf_delegate: source,
+          merkle_tree: tree,
+          ...accounts,
+        },
+        nonce
+      );
+    const reset = anchorIx("update_compression_destination_v0", {
+      owner: source,
+      destination: PublicKey.default,
+    });
+    const otherDelegate =
+      "bubblegum transfer: the leaf delegate is not the source after the delegate change";
+
+    it("takes a hotspot to the destination", () => {
+      ok(check([transfer({ leaf_delegate: source })]));
+    });
+
+    it("takes a hotspot that keeps the leaf delegate of another key", () => {
+      ok(check([transfer({ leaf_delegate: stranger })]));
     });
 
     it("refuses a hotspot to any other owner", () => {
       refused(
         check([
-          anchorIx("transfer", {
-            leaf_owner: source,
-            leaf_delegate: destination,
-            new_leaf_owner: stranger,
-          }),
+          transfer({ leaf_delegate: destination, new_leaf_owner: stranger }),
         ]),
         "tx 1 ix 1 bubblegum transfer: the new leaf owner is not the destination"
       );
     });
 
-    it("takes a leaf delegate set back to the source", () => {
+    it("takes a leaf delegate set back to the source, from any key", () => {
+      for (const from of [stranger, destination, source])
+        ok(check([delegate({ previous_leaf_delegate: from })]));
+    });
+
+    it("takes the delegate change, the destination reset and the transfer of a hotspot", () => {
+      ok(check([delegate(), reset, transfer({ leaf_delegate: source })]));
+    });
+
+    it("refuses a transfer that names another leaf delegate after the delegate change", () => {
+      refused(
+        check([delegate(), reset, transfer({ leaf_delegate: stranger })]),
+        `tx 1 ix 3 ${otherDelegate}`
+      );
+      refused(
+        checkRecipients(
+          [tx([delegate()]), tx([transfer({ leaf_delegate: stranger })])],
+          {
+            source,
+            destination,
+            feePayer,
+            tables: [],
+            splits: [],
+            destinationMints: [],
+          }
+        ),
+        `tx 2 ix 1 ${otherDelegate}`
+      );
+    });
+
+    it("binds the leaf delegate only for the leaf of the delegate change", () => {
       ok(
+        check([
+          delegate(),
+          transfer({ leaf_delegate: source }),
+          transfer({ leaf_delegate: stranger }, 8),
+          transfer({ leaf_delegate: stranger, merkle_tree: key() }),
+        ])
+      );
+      // A refused delegate change binds nothing; it is refused itself.
+      refused(
+        check([
+          transfer({ leaf_delegate: stranger }),
+          delegate({ new_leaf_delegate: stranger }),
+        ]),
+        "tx 1 ix 2 bubblegum delegate: the new leaf delegate is not the source"
+      );
+    });
+
+    it("refuses leaf arguments that are short", () => {
+      refused(
+        check([
+          anchorIx("transfer", {
+            leaf_delegate: source,
+            new_leaf_owner: destination,
+          }),
+        ]),
+        "tx 1 ix 1 bubblegum transfer: the leaf arguments are short"
+      );
+      refused(
         check([
           anchorIx("delegate", {
             leaf_owner: source,
-            previous_leaf_delegate: stranger,
             new_leaf_delegate: source,
           }),
-        ])
+        ]),
+        "tx 1 ix 1 bubblegum delegate: the leaf arguments are short"
       );
     });
 
     it("refuses any other new leaf delegate", () => {
       for (const to of [stranger, destination, feePayer])
         refused(
-          check([
-            anchorIx("delegate", {
-              leaf_owner: source,
-              previous_leaf_delegate: source,
-              new_leaf_delegate: to,
-            }),
-          ]),
+          check([delegate({ new_leaf_delegate: to })]),
           "tx 1 ix 1 bubblegum delegate: the new leaf delegate is not the source"
         );
     });
 
     it("refuses a delegate change on a leaf the source does not own", () => {
       refused(
-        check([
-          anchorIx("delegate", {
-            leaf_owner: stranger,
-            previous_leaf_delegate: stranger,
-            new_leaf_delegate: source,
-          }),
-        ]),
+        check([delegate({ leaf_owner: stranger })]),
         "tx 1 ix 1 bubblegum delegate: the leaf owner is not the source"
       );
     });
@@ -937,6 +1073,10 @@ describe("checkRecipients", () => {
     const partner = key();
     const fanout = key();
     const U64_MAX = "18446744073709551615";
+    const ORACLE = new PublicKey("orc1TYY5L4B4ZWDEMayTqu99ikPM9bQo9fqzoaCPP5Q");
+    const SCHEDULE = "0 30 0 * * *";
+    const oracleUrl = preTaskUrl(asset.toBase58());
+    const oraclePreTask = { remoteV0: { url: oracleUrl, signer: ORACLE } };
     // The closed mini fanout, as the run reads it on chain.
     const splits: RecipientContext["splits"] = [
       {
@@ -946,6 +1086,9 @@ describe("checkRecipients", () => {
           { wallet: source.toBase58(), kind: "share", amount: "60" },
           { wallet: partner.toBase58(), kind: "fixed", amount: U64_MAX },
         ],
+        schedule: SCHEDULE,
+        preTaskUrl: oracleUrl,
+        preTaskSigner: ORACLE.toBase58(),
       },
     ];
     const share = (wallet: PublicKey, amount: number) => ({
@@ -957,13 +1100,18 @@ describe("checkRecipients", () => {
       share: { fixed: { amount: new BN(amount) } },
     });
     const newShares = [share(destination, 60), fixed(partner, U64_MAX)];
-    const args = (shares: unknown[] = newShares, seed = asset.toBuffer()) =>
+    const args = (
+      shares: unknown[] = newShares,
+      seed = asset.toBuffer(),
+      rest: { schedule?: string; preTask?: unknown } = {}
+    ) =>
       MINI_FANOUT_ARGS.encode("initializeMiniFanoutV0", {
         args: {
-          schedule: "0 30 0 * * *",
+          schedule: SCHEDULE,
           shares,
           seed,
-          preTask: { remoteV0: { url: "https://oracle/asset", signer: key() } },
+          preTask: oraclePreTask,
+          ...rest,
         },
       });
     const init = {
@@ -979,7 +1127,11 @@ describe("checkRecipients", () => {
       mini_fanout: oldFanout,
     });
     const schedule = { payer: feePayer, mini_fanout: fanout };
-    const point = { owner: source, destination: fanout };
+    const point = {
+      recipient: recipientKey(HNT_LAZY_DISTRIBUTOR, asset)[0],
+      owner: source,
+      destination: fanout,
+    };
     const checkSplit = (
       instructions: TransactionInstruction[],
       read = splits
@@ -990,6 +1142,7 @@ describe("checkRecipients", () => {
         feePayer,
         tables: [],
         splits: read,
+        destinationMints: [],
       });
     const at = "mini-fanout initialize_mini_fanout_v0";
     const otherShares = `${at}: the shares are not the shares of the closed mini fanout, with the destination for the source`;
@@ -1011,7 +1164,14 @@ describe("checkRecipients", () => {
             ]),
             tx([close]),
           ],
-          { source, destination, feePayer, tables: [], splits }
+          {
+            source,
+            destination,
+            feePayer,
+            tables: [],
+            splits,
+            destinationMints: [],
+          }
         )
       );
       ok(
@@ -1167,6 +1327,137 @@ describe("checkRecipients", () => {
         );
     });
 
+    it("takes the delegate change in the last transaction of a split", () => {
+      const tree = key();
+      ok(
+        checkRecipients(
+          [
+            tx([close]),
+            tx([
+              initIx(),
+              sol(feePayer, fanout),
+              anchorIx("schedule_task_v0", schedule),
+            ]),
+            tx([
+              leafIx("delegate", {
+                leaf_owner: source,
+                previous_leaf_delegate: stranger,
+                new_leaf_delegate: source,
+                merkle_tree: tree,
+              }),
+              anchorIx("update_compression_destination_v0", point),
+              leafIx("transfer", {
+                leaf_owner: source,
+                leaf_delegate: source,
+                new_leaf_owner: destination,
+                merkle_tree: tree,
+              }),
+            ]),
+          ],
+          {
+            source,
+            destination,
+            feePayer,
+            tables: [],
+            splits,
+            destinationMints: [],
+          }
+        )
+      );
+    });
+
+    it("refuses a new mini fanout as the rewards destination of another hotspot", () => {
+      for (const recipient of [
+        key(),
+        recipientKey(HNT_LAZY_DISTRIBUTOR, key())[0],
+      ])
+        refused(
+          checkSplit([
+            close,
+            initIx(),
+            anchorIx("update_compression_destination_v0", {
+              ...point,
+              recipient,
+            }),
+          ]),
+          "tx 1 ix 3 lazy-distributor update_compression_destination_v0: the recipient is not the one of the new mini fanout's hotspot"
+        );
+    });
+
+    it("refuses a new mini fanout with another schedule", () => {
+      refused(
+        checkSplit([
+          close,
+          initIx(
+            args(newShares, asset.toBuffer(), { schedule: "0 0 0 * * *" })
+          ),
+        ]),
+        `tx 1 ix 2 ${at}: the schedule is not the schedule of the closed mini fanout`
+      );
+    });
+
+    it("takes no pre task when the closed mini fanout has none of the oracle", () => {
+      const none = args(newShares, asset.toBuffer(), { preTask: null });
+      for (const read of [
+        { preTaskUrl: null, preTaskSigner: null },
+        {
+          preTaskUrl: "https://elsewhere/task",
+          preTaskSigner: ORACLE.toBase58(),
+        },
+        { preTaskUrl: oracleUrl, preTaskSigner: stranger.toBase58() },
+      ])
+        ok(checkSplit([close, initIx(none)], [{ ...splits[0], ...read }]));
+    });
+
+    it("refuses a pre task that the endpoint does not carry over", () => {
+      const why = `tx 1 ix 2 ${at}: the pre task is not the one the endpoint carries over`;
+      const withPreTask = (preTask: unknown) =>
+        initIx(args(newShares, asset.toBuffer(), { preTask }));
+      // The closed mini fanout has the oracle's pre task.
+      for (const preTask of [
+        null,
+        { remoteV0: { url: "https://elsewhere/task", signer: ORACLE } },
+        { remoteV0: { url: oracleUrl, signer: stranger } },
+      ])
+        refused(checkSplit([close, withPreTask(preTask)]), why);
+      // It has none, or one that is not the oracle's.
+      const elsewhere = "https://elsewhere/task";
+      for (const [read, preTask] of [
+        [{ preTaskUrl: null, preTaskSigner: null }, oraclePreTask],
+        [
+          { preTaskUrl: elsewhere, preTaskSigner: ORACLE.toBase58() },
+          { remoteV0: { url: elsewhere, signer: ORACLE } },
+        ],
+        [
+          { preTaskUrl: oracleUrl, preTaskSigner: stranger.toBase58() },
+          { remoteV0: { url: oracleUrl, signer: stranger } },
+        ],
+      ] as const)
+        refused(
+          checkSplit(
+            [close, withPreTask(preTask)],
+            [{ ...splits[0], ...read }]
+          ),
+          why
+        );
+    });
+
+    it("refuses a compiled pre task and bytes after the arguments", () => {
+      const why = `tx 1 ix 2 ${at}: the arguments do not decode`;
+      const none = args(newShares, asset.toBuffer(), { preTask: null });
+      // Some, then variant 0: a compiled transaction.
+      const compiled = Buffer.concat([
+        none.subarray(0, none.length - 1),
+        Buffer.from([1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+      ]);
+      refused(checkSplit([close, initIx(compiled)]), why);
+      for (const data of [args(), none])
+        refused(
+          checkSplit([close, initIx(Buffer.concat([data, Buffer.from([0])]))]),
+          why
+        );
+    });
+
     it("refuses a task that the source pays for", () => {
       refused(
         checkSplit([
@@ -1217,7 +1508,14 @@ describe("checkRecipients", () => {
     it("refuses a message whose table is not given", () => {
       const v = checkRecipients(
         [tx([sol(source, destination)], [table([destination])])],
-        { source, destination, feePayer, tables: [], splits: [] }
+        {
+          source,
+          destination,
+          feePayer,
+          tables: [],
+          splits: [],
+          destinationMints: [],
+        }
       );
       refused(v, "tx 1: lookup tables do not resolve");
     });
@@ -1232,6 +1530,7 @@ describe("checkRecipients", () => {
           feePayer,
           tables: [table([stranger], at)],
           splits: [],
+          destinationMints: [],
         }
       );
       refused(v, "tx 1: lookup tables do not resolve");

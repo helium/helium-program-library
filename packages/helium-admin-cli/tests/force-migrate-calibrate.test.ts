@@ -67,6 +67,7 @@ const hotspot = (): DasAssetHolding => ({
   collection: null,
   collectionName: null,
   hotspot: true,
+  leafDelegate: null,
 });
 
 const wallet = (over: Partial<WalletOverview> = {}): WalletOverview => ({
