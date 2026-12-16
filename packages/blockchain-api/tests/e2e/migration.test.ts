@@ -1079,6 +1079,9 @@ describe("migration", () => {
           tokens: [],
         });
 
+        // The group fits one transaction, so the call leaves no hotspot out.
+        expect(result.manualHotspots).to.equal(undefined);
+
         const transferTx = result.transactionData.transactions.find((t: any) =>
           programOrder(t.serializedTransaction).includes(
             BUBBLEGUM_PROGRAM_ID.toBase58()

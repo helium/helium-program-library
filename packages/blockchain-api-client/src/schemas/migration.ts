@@ -37,6 +37,17 @@ export const MigrateOutputSchema = z.object({
   transactionData: MigrateTransactionDataSchema,
   estimatedSolFee: TokenAmountOutputSchema,
   warnings: z.array(z.string()).optional(),
+  manualHotspots: z
+    .array(
+      z.object({
+        entityKey: HeliumPublicKeySchema,
+        reason: z.string(),
+      })
+    )
+    .optional()
+    .describe(
+      "Hotspots this call leaves out on purpose, each with the reason. They are in no transaction and not in nextParams. Migrate them manually."
+    ),
   hasMore: z
     .boolean()
     .optional()

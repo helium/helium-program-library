@@ -3,7 +3,8 @@ import { planSolTransfer } from "./helpers/plan-sol-transfer";
 import { carriedPreTask } from "./helpers/carried-pre-task";
 import { requireSourceSigner } from "./helpers/require-source-signer";
 import { rewardsDestinationReset } from "./helpers/rewards-destination-reset";
-import { fitsOneTransaction } from "./helpers/fits-one-transaction";
+import { bubblegumLeafInstructions } from "./helpers/bubblegum-leaf-instructions";
+import { planDelegateFirstGroup } from "./helpers/plan-delegate-first-group";
 import { walletClaimCronTeardown } from "./helpers/wallet-claim-cron-teardown";
 import {
   fanoutCloseCreatesTokenAccount,
@@ -87,15 +88,7 @@ import {
   type TransactionDraft,
   type TransactionSigning,
 } from "@helium/spl-utils";
-import {
-  PROGRAM_ID as BUBBLEGUM_PROGRAM_ID,
-  createDelegateInstruction,
-  createTransferInstruction,
-} from "@metaplex-foundation/mpl-bubblegum";
-import {
-  SPL_ACCOUNT_COMPRESSION_PROGRAM_ID,
-  SPL_NOOP_PROGRAM_ID,
-} from "@solana/spl-account-compression";
+import { PROGRAM_ID as BUBBLEGUM_PROGRAM_ID } from "@metaplex-foundation/mpl-bubblegum";
 import {
   AddressLookupTableAccount,
   PublicKey,
@@ -128,20 +121,6 @@ const MIGRATION_SIGNING: TransactionSigning = {
   feePayer: "keypair",
   coSigners: ["wallet"],
 };
-
-// mpl-bubblegum's createTransferInstruction marks leafOwner with isSigner: false,
-// but the on-chain program requires the leaf owner or delegate to sign.
-// Without this fix, the compiled transaction won't include the leaf owner as a
-// required signer, so the client never asks the wallet to sign it.
-function markLeafOwnerAsSigner(
-  ix: TransactionInstruction,
-  leafOwner: PublicKey
-): TransactionInstruction {
-  ix.keys = ix.keys.map((key) =>
-    key.pubkey.equals(leafOwner) ? { ...key, isSigner: true } : key
-  );
-  return ix;
-}
 
 const MEMO_PROGRAM_ID = new PublicKey(
   "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr"
@@ -234,6 +213,14 @@ export const migrate = publicProcedure.migration.migrate.handler(
     const assetEndpoint = env.ASSET_ENDPOINT || connection.rpcEndpoint;
 
     const warnings: string[] = [];
+    // Hotspots this call leaves out on purpose, for manual migration.
+    const manualHotspots: { entityKey: string; reason: string }[] = [];
+    const leaveForManualMigration = (entityKey: string, reason: string) => {
+      manualHotspots.push({ entityKey, reason });
+      warnings.push(
+        `Hotspot ${entityKey}: ${reason} Left this hotspot out of this call. Migrate it manually.`
+      );
+    };
 
     // Token transfers (first in the batch). Each token's create/transfer/close
     // instructions form one group so the batcher keeps them in a single tx — a
@@ -486,6 +473,10 @@ export const migrate = publicProcedure.migration.migrate.handler(
     let fanoutCloseRentLamports = BigInt(0);
     // Read at most once, for the first group that needs a size check.
     let lookupTables: AddressLookupTableAccount[] | undefined;
+    const sizeCheckLookupTables = async () =>
+      (lookupTables ??= await getAddressLookupTableAccounts(connection, [
+        getHeliumLookupTable(),
+      ]));
 
     for (const hotspotPubkey of hotspots) {
       const assetId = await getAssetIdFromPubkey(hotspotPubkey);
@@ -633,9 +624,38 @@ export const migrate = publicProcedure.migration.migrate.handler(
       const effectiveLeafDelegate = welcomePackCloseIx
         ? sourcePubkey
         : leafDelegate;
+      const leafIxs = bubblegumLeafInstructions({
+        treeAuthority,
+        leafOwner: effectiveLeafOwner,
+        merkleTree,
+        proofAccounts: remainingAccounts,
+        args,
+      });
+      // Names the delegate that is on the leaf now.
+      const transferIx = () =>
+        leafIxs.transfer({
+          leafDelegate: effectiveLeafDelegate,
+          newLeafOwner: destPubkey,
+        });
+      const delegateFirstGroup = async (
+        destinationUpdate: TransactionInstruction
+      ) =>
+        planDelegateFirstGroup({
+          leaf: leafIxs,
+          leafDelegate: effectiveLeafDelegate,
+          source: sourcePubkey,
+          destinationUpdate,
+          newLeafOwner: destPubkey,
+          feePayer,
+          addressLookupTables: await sizeCheckLookupTables(),
+          signing: MIGRATION_SIGNING,
+        });
 
       if (miniFanoutAccount && miniFanoutKey) {
         const fanoutMint: PublicKey = miniFanoutAccount.mint;
+        // The rent this hotspot's close adds. The call reserves it only when
+        // the hotspot stays in the call.
+        let newCloseRentLamports: bigint | null = null;
         if (!fanoutCloseMints.has(fanoutMint.toBase58())) {
           const rentLamports = (await fanoutCloseCreatesTokenAccount(
             connection,
@@ -663,8 +683,7 @@ export const migrate = publicProcedure.migration.migrate.handler(
             );
             continue;
           }
-          fanoutCloseMints.add(fanoutMint.toBase58());
-          fanoutCloseRentLamports += rentLamports;
+          newCloseRentLamports = rentLamports;
         }
 
         // Hotspot WITH mini fanout — collect all 3 groups per-hotspot
@@ -787,29 +806,26 @@ export const migrate = publicProcedure.migration.migrate.handler(
             assetEndpoint,
           })
         ).instruction();
-        groups.push([
-          setRecipientIx,
-          markLeafOwnerAsSigner(
-            createTransferInstruction(
-              {
-                treeAuthority,
-                leafOwner: effectiveLeafOwner,
-                leafDelegate: effectiveLeafDelegate,
-                newLeafOwner: destPubkey,
-                merkleTree,
-                logWrapper: SPL_NOOP_PROGRAM_ID,
-                compressionProgram: SPL_ACCOUNT_COMPRESSION_PROGRAM_ID,
-                anchorRemainingAccounts: remainingAccounts,
-              },
-              {
-                ...args,
-                nonce: args.index,
-              }
-            ),
-            effectiveLeafOwner
-          ),
-        ]);
+        if (effectiveLeafDelegate.equals(sourcePubkey)) {
+          groups.push([setRecipientIx, transferIx()]);
+        } else {
+          // The lazy distributor verifies the leaf with its owner as the
+          // delegate, so the source first takes the delegate role.
+          const plan = await delegateFirstGroup(setRecipientIx);
+          switch (plan.kind) {
+            case "manual":
+              leaveForManualMigration(hotspotPubkey, plan.reason);
+              continue;
+            case "emit":
+              groups.push(plan.instructions);
+              break;
+          }
+        }
 
+        if (newCloseRentLamports !== null) {
+          fanoutCloseMints.add(fanoutMint.toBase58());
+          fanoutCloseRentLamports += newCloseRentLamports;
+        }
         splitHotspotWorkList.push({ hotspotPubkey, groups });
       } else {
         // Simple hotspot transfer (close welcome pack first if needed, then transfer)
@@ -828,27 +844,6 @@ export const migrate = publicProcedure.migration.migrate.handler(
             })
             .remainingAccounts(remainingAccounts)
             .instruction();
-        // Simple transfers only need source signing
-        const transferIx = (leafDelegate: PublicKey) =>
-          markLeafOwnerAsSigner(
-            createTransferInstruction(
-              {
-                treeAuthority,
-                leafOwner: effectiveLeafOwner,
-                leafDelegate,
-                newLeafOwner: destPubkey,
-                merkleTree,
-                logWrapper: SPL_NOOP_PROGRAM_ID,
-                compressionProgram: SPL_ACCOUNT_COMPRESSION_PROGRAM_ID,
-                anchorRemainingAccounts: remainingAccounts,
-              },
-              {
-                ...args,
-                nonce: args.index,
-              }
-            ),
-            effectiveLeafOwner
-          );
         // The source signs the reset, so it runs before the leaf leaves the
         // source. A welcome-pack close sets the default destination itself.
         switch (
@@ -861,54 +856,22 @@ export const migrate = publicProcedure.migration.migrate.handler(
           })
         ) {
           case "reset":
-            ixs.push(await resetIx(), transferIx(effectiveLeafDelegate));
+            ixs.push(await resetIx(), transferIx());
             break;
           case "delegate-then-reset": {
-            // The lazy distributor verifies the leaf with its owner as the
-            // delegate, so the source first takes the delegate role. The
-            // tree's change log holds that leaf change, so the reset and the
-            // transfer keep the root and the proof, and name the new delegate.
-            const group = [
-              createDelegateInstruction(
-                {
-                  treeAuthority,
-                  leafOwner: effectiveLeafOwner,
-                  previousLeafDelegate: effectiveLeafDelegate,
-                  newLeafDelegate: sourcePubkey,
-                  merkleTree,
-                  logWrapper: SPL_NOOP_PROGRAM_ID,
-                  compressionProgram: SPL_ACCOUNT_COMPRESSION_PROGRAM_ID,
-                  anchorRemainingAccounts: remainingAccounts,
-                },
-                {
-                  ...args,
-                  nonce: args.index,
-                }
-              ),
-              await resetIx(),
-              transferIx(sourcePubkey),
-            ];
-            lookupTables ??= await getAddressLookupTableAccounts(connection, [
-              getHeliumLookupTable(),
-            ]);
-            if (
-              !fitsOneTransaction({
-                instructions: group,
-                feePayer,
-                addressLookupTables: lookupTables,
-                signing: MIGRATION_SIGNING,
-              })
-            ) {
-              warnings.push(
-                `Hotspot ${hotspotPubkey} sends rewards to the source wallet, and ${effectiveLeafDelegate.toBase58()} is its leaf delegate. The delegate change, the rewards destination reset and the transfer do not fit in one transaction. Left this hotspot out of this call. Migrate it manually.`
-              );
-              continue;
+            const plan = await delegateFirstGroup(await resetIx());
+            switch (plan.kind) {
+              case "manual":
+                leaveForManualMigration(hotspotPubkey, plan.reason);
+                continue;
+              case "emit":
+                ixs.push(...plan.instructions);
+                break;
             }
-            ixs.push(...group);
             break;
           }
           case "keep":
-            ixs.push(transferIx(effectiveLeafDelegate));
+            ixs.push(transferIx());
             break;
         }
         simpleHotspotWorkList.push({ hotspotPubkey, instructions: ixs });
@@ -1258,6 +1221,7 @@ export const migrate = publicProcedure.migration.migrate.handler(
         NATIVE_MINT.toBase58()
       ),
       warnings: warnings.length > 0 ? warnings : undefined,
+      manualHotspots: manualHotspots.length > 0 ? manualHotspots : undefined,
       hasMore,
       nextParams,
     };
