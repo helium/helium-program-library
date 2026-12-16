@@ -56,6 +56,6 @@ export const planDelegateFirstGroup = ({
     ? { kind: "emit", instructions }
     : {
         kind: "manual",
-        reason: `${leafDelegate.toBase58()} is the leaf delegate, not the source wallet. The delegate change, the rewards destination update and the transfer do not fit in one transaction.`,
+        reason: `${leafDelegate.toBase58()} is the leaf delegate, not the source wallet. The delegate change, the rewards destination change and the transfer do not fit in one transaction.`,
       };
 };

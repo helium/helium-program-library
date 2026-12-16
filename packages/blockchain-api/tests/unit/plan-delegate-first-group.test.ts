@@ -6,7 +6,7 @@ import {
 } from "@metaplex-foundation/mpl-bubblegum";
 import { Keypair, PublicKey, TransactionInstruction } from "@solana/web3.js";
 import { expect } from "chai";
-import { before, describe, it } from "mocha";
+import { after, before, describe, it } from "mocha";
 
 /**
  * Type-only, so naming the modules here does not import them: the planner
@@ -35,22 +35,39 @@ const discriminatorOf = (ix: TransactionInstruction) => [
 const signs = (ix: TransactionInstruction, signer: PublicKey) =>
   ix.keys.some((k) => k.pubkey.equals(signer) && k.isSigner);
 
+// Every server variable the env schema requires without a default.
+const SERVER_ENV = {
+  PG_USER: "test",
+  PG_NAME: "test",
+  PG_HOST: "localhost",
+  PG_PORT: "5432",
+  JUPITER_API_KEY: "test",
+  NO_PG: "true",
+};
+
 describe("planDelegateFirstGroup", () => {
   let planDelegateFirstGroup: PlanModule["planDelegateFirstGroup"];
   let bubblegumLeafInstructions: LeafModule["bubblegumLeafInstructions"];
 
+  let envBefore: [string, string | undefined][];
+
   before(async () => {
-    // Every server variable the env schema requires without a default.
-    process.env.PG_USER = "test";
-    process.env.PG_NAME = "test";
-    process.env.PG_HOST = "localhost";
-    process.env.PG_PORT = "5432";
-    process.env.JUPITER_API_KEY = "test";
-    process.env.NO_PG = "true";
+    envBefore = Object.keys(SERVER_ENV).map((name) => [
+      name,
+      process.env[name],
+    ]);
+    Object.assign(process.env, SERVER_ENV);
     ({ planDelegateFirstGroup } =
       await import("../../src/server/api/routers/migration/procedures/helpers/plan-delegate-first-group"));
     ({ bubblegumLeafInstructions } =
       await import("../../src/server/api/routers/migration/procedures/helpers/bubblegum-leaf-instructions"));
+  });
+
+  after(() => {
+    for (const [name, value] of envBefore) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
   });
 
   /** A hotspot leaf whose proof needs `proofNodes` accounts in a transaction. */
@@ -133,20 +150,18 @@ describe("planDelegateFirstGroup", () => {
 
     if (plan.kind !== "manual") throw new Error(`Planned ${plan.kind}`);
     expect(plan.reason).to.equal(
-      `${foreignDelegate.toBase58()} is the leaf delegate, not the source wallet. The delegate change, the rewards destination update and the transfer do not fit in one transaction.`
+      `${foreignDelegate.toBase58()} is the leaf delegate, not the source wallet. The delegate change, the rewards destination change and the transfer do not fit in one transaction.`
     );
   });
 
   it("emits the group at the largest proof that fits, and not one node more", () => {
-    const largestThatFits = Array.from({ length: 30 }, (_, n) => n).filter(
+    const proofsThatFit = Array.from({ length: 30 }, (_, n) => n).filter(
       (proofNodes) => planFor(proofNodes).kind === "emit"
     );
 
-    // No gap: every proof up to the largest fits, every larger one does not.
-    expect(largestThatFits).to.deep.equal(
-      Array.from({ length: largestThatFits.length }, (_, n) => n)
-    );
-    expect(largestThatFits.length).to.be.greaterThan(3);
-    expect(largestThatFits.length).to.be.lessThan(20);
+    // The group is 1 005 bytes with no proof node. Each node adds 35 bytes:
+    // its key, and one index in each of the three instructions. 6 nodes are
+    // 1 215 bytes and 7 nodes are 1 250 bytes. The packet limit is 1 232.
+    expect(proofsThatFit).to.deep.equal([0, 1, 2, 3, 4, 5, 6]);
   });
 });

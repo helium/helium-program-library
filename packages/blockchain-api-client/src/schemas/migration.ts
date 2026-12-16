@@ -46,7 +46,7 @@ export const MigrateOutputSchema = z.object({
     )
     .optional()
     .describe(
-      "Hotspots this call leaves out on purpose, each with the reason. They are in no transaction and not in nextParams. Migrate them manually."
+      "Hotspots that need a manual migration, each with the reason. They are in no transaction and not in nextParams. A hotspot that this call skips for a retry is not in this list: when the source wallet cannot pay the fanout close rent, a warning names the hotspot, and the caller sends it again in a later call."
     ),
   hasMore: z
     .boolean()
