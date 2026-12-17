@@ -45,6 +45,8 @@ export interface CoreAssetTransferPlan {
   /** The TransferV1 instruction, or null when the asset does not move. */
   instruction: TransactionInstruction | null;
   warning?: string;
+  /** Why the asset does not move. A retry cannot move it either. */
+  manualReason?: string;
 }
 
 /**
@@ -71,6 +73,7 @@ export const planCoreAssetTransfer = async ({
   const skip = (reason: string): CoreAssetTransferPlan => ({
     instruction: null,
     warning: `Skipping asset ${asset.toBase58()}: ${reason}`,
+    manualReason: reason,
   });
 
   const parsed = parseCoreAsset(account);

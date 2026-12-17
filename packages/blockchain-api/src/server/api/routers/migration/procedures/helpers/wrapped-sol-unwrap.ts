@@ -36,6 +36,14 @@ export const wrappedSolLamports = (
 };
 
 /**
+ * The system program refuses a transfer from an account that carries data,
+ * such as a nonce account, so the source cannot send its SOL.
+ */
+export const sourceCannotSendSol = (
+  sourceAccount: AccountInfo<Buffer> | null
+): boolean => (sourceAccount?.data.length ?? 0) > 0;
+
+/**
  * The instructions that move native SOL to the destination wallet. With a
  * wrapped SOL account, the source closes it to itself first, so the wrapped
  * SOL moves as SOL in the same transaction.

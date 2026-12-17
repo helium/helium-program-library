@@ -18,6 +18,7 @@ import {
 } from "./helpers/plan-token-transfer";
 import {
   solTransferGroup,
+  sourceCannotSendSol,
   wrappedSolLamports,
 } from "./helpers/wrapped-sol-unwrap";
 import { env } from "@/lib/env";
@@ -211,8 +212,7 @@ export const migrate = publicProcedure.migration.migrate.handler(
       });
     }
 
-    const { provider: sourceProvider, connection } =
-      createSolanaConnection(sourceWallet);
+    const { connection } = createSolanaConnection(sourceWallet);
     // Provider with fee payer as wallet — used for batching (feePayer = provider.wallet.publicKey)
     const { provider } = createSolanaConnection(feePayer.toBase58());
     const assetEndpoint = env.ASSET_ENDPOINT || connection.rpcEndpoint;
@@ -226,6 +226,12 @@ export const migrate = publicProcedure.migration.migrate.handler(
         `Hotspot ${entityKey}: ${reason} Left this hotspot out of this call. Migrate it manually.`
       );
     };
+    // Tokens and MPL Core assets this call skips and a retry cannot move.
+    const manualAssets: {
+      id: string;
+      kind: "token" | "core";
+      reason: string;
+    }[] = [];
 
     // Token transfers (first in the batch). Each token's create/transfer/close
     // instructions form one group so the batcher keeps them in a single tx — a
@@ -311,7 +317,7 @@ export const migrate = publicProcedure.migration.migrate.handler(
               getAssociatedTokenAddressSync(mintKey, owner, true, tokenProgram)
             )
           );
-        const { group, warning } = planTokenTransfer({
+        const { group, warning, manualReason } = planTokenTransfer({
           feePayer,
           source: sourcePubkey,
           destination: destPubkey,
@@ -322,6 +328,13 @@ export const migrate = publicProcedure.migration.migrate.handler(
           destinationAccount,
         });
         if (warning) warnings.push(warning);
+        if (manualReason) {
+          manualAssets.push({
+            id: token.mint,
+            kind: "token",
+            reason: manualReason,
+          });
+        }
         if (group) tokenWorkList.push({ token, group });
       }
     }
@@ -358,15 +371,19 @@ export const migrate = publicProcedure.migration.migrate.handler(
       )
     ).flat();
     for (const [index, asset] of coreAssetKeys.entries()) {
-      const { instruction, warning } = await planCoreAssetTransfer({
-        asset: new PublicKey(asset),
-        account: coreAssetAccounts[index],
-        feePayer,
-        source: sourcePubkey,
-        destination: destPubkey,
-        transferFails,
-      });
+      const { instruction, warning, manualReason } =
+        await planCoreAssetTransfer({
+          asset: new PublicKey(asset),
+          account: coreAssetAccounts[index],
+          feePayer,
+          source: sourcePubkey,
+          destination: destPubkey,
+          transferFails,
+        });
       if (warning) warnings.push(warning);
+      if (manualReason) {
+        manualAssets.push({ id: asset, kind: "core", reason: manualReason });
+      }
       if (instruction) coreAssetWorkList.push({ asset, group: [instruction] });
     }
 
@@ -580,6 +597,21 @@ export const migrate = publicProcedure.migration.migrate.handler(
         if (!recipientAcc) {
           recipientAcc =
             await ldProgram.account.recipientV0.fetchNullable(recipientK);
+        }
+
+        // The database can lag the chain: a split it does not know of yet is
+        // still the recipient destination on chain.
+        if (
+          !assetOwner?.recipient?.split &&
+          recipientAcc &&
+          !recipientAcc.destination.equals(PublicKey.default)
+        ) {
+          const destKey = recipientAcc.destination;
+          miniFanoutAccount =
+            await miniFanoutProgram.account.miniFanoutV0.fetchNullable(destKey);
+          if (miniFanoutAccount) {
+            miniFanoutKey = destKey;
+          }
         }
       }
 
@@ -936,7 +968,14 @@ export const migrate = publicProcedure.migration.migrate.handler(
 
     // SOL transfer: planned after the hotspot loop so it keeps back the token
     // account rent of the fanout closes in this call.
-    if (solWork) {
+    if (
+      solWork &&
+      sourceCannotSendSol(await connection.getAccountInfo(sourcePubkey))
+    ) {
+      warnings.push(
+        "Skipping SOL transfer: the source wallet account carries data (for example, it is a nonce account), so the system program refuses a transfer from it"
+      );
+    } else if (solWork) {
       const { lamports, warning } = planSolTransfer(
         BigInt(solWork.token.amount) + solWork.unwrapLamports,
         sourceLamports + solWork.unwrapLamports,
@@ -1311,6 +1350,7 @@ export const migrate = publicProcedure.migration.migrate.handler(
       ),
       warnings: warnings.length > 0 ? warnings : undefined,
       manualHotspots: manualHotspots.length > 0 ? manualHotspots : undefined,
+      manualAssets: manualAssets.length > 0 ? manualAssets : undefined,
       hasMore,
       nextParams,
     };

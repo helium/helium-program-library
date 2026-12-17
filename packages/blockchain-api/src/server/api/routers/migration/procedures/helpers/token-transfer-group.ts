@@ -1,8 +1,10 @@
 import {
   createAssociatedTokenAccountIdempotentInstruction,
   createCloseAccountInstruction,
+  createHarvestWithheldTokensToMintInstruction,
   createTransferCheckedInstruction,
   getAssociatedTokenAddressSync,
+  TOKEN_2022_PROGRAM_ID,
 } from "@solana/spl-token";
 import { PublicKey, TransactionInstruction } from "@solana/web3.js";
 
@@ -11,8 +13,10 @@ import { PublicKey, TransactionInstruction } from "@solana/web3.js";
  * wallet and close the source token account. The fee payer pays to create a
  * missing destination token account and gets the rent of the closed source
  * account back. When the destination token account exists, the fee payer pays
- * for no account, so that rent goes to the destination wallet. A source token
- * account that is kept stays open, and nobody gets its rent.
+ * for no account, so that rent goes to the destination wallet. A Token-2022
+ * source account that holds withheld transfer fees harvests them to the mint
+ * right before the close, because the program closes no account that holds
+ * them.
  */
 export const tokenTransferGroup = ({
   feePayer,
@@ -23,7 +27,7 @@ export const tokenTransferGroup = ({
   amount,
   decimals,
   destinationTokenAccount,
-  sourceTokenAccount,
+  withheldFees,
 }: {
   feePayer: PublicKey;
   source: PublicKey;
@@ -34,7 +38,7 @@ export const tokenTransferGroup = ({
   amount: bigint;
   decimals: number;
   destinationTokenAccount: "exists" | "missing";
-  sourceTokenAccount: "close" | "keep";
+  withheldFees: "harvest" | "none";
 }): TransactionInstruction[] => {
   const sourceAta = getAssociatedTokenAddressSync(
     mint,
@@ -58,18 +62,18 @@ export const tokenTransferGroup = ({
     [],
     tokenProgram
   );
-  const close = (rentTo: PublicKey) =>
-    sourceTokenAccount === "close"
+  const close = (rentTo: PublicKey) => [
+    ...(withheldFees === "harvest"
       ? [
-          createCloseAccountInstruction(
-            sourceAta,
-            rentTo,
-            source,
-            [],
-            tokenProgram
+          createHarvestWithheldTokensToMintInstruction(
+            mint,
+            [sourceAta],
+            TOKEN_2022_PROGRAM_ID
           ),
         ]
-      : [];
+      : []),
+    createCloseAccountInstruction(sourceAta, rentTo, source, [], tokenProgram),
+  ];
 
   return destinationTokenAccount === "exists"
     ? [transfer, ...close(destination)]

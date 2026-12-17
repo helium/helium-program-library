@@ -1,7 +1,10 @@
 import {
+  AccountState,
   ExtensionType,
   getAssociatedTokenAddressSync,
+  getDefaultAccountState,
   getExtensionTypes,
+  getPausableConfig,
   getTransferFeeAmount,
   getTransferHook,
   TOKEN_2022_PROGRAM_ID,
@@ -22,6 +25,11 @@ export interface TokenTransferPlan {
   /** The instructions that move the token, or null when it does not move. */
   group: TransactionInstruction[] | null;
   warning?: string;
+  /**
+   * Why the token does not move, when a retry cannot move it either. The
+   * caller lists the token for a manual migration.
+   */
+  manualReason?: string;
 }
 
 /**
@@ -54,7 +62,9 @@ const cannotTransferChecked = (mint: Mint): boolean => {
 
 /**
  * Token-2022 closes no account that holds withheld transfer fees. The fees
- * come from transfers into the account, and the owner cannot take them out.
+ * come from transfers into the account, and the owner cannot take them out,
+ * but anyone can harvest them to the mint. A harvest before the close lets
+ * the close go through.
  */
 const holdsWithheldFees = (account: Account): boolean =>
   (getTransferFeeAmount(account)?.withheldAmount ?? BigInt(0)) > BigInt(0);
@@ -62,8 +72,7 @@ const holdsWithheldFees = (account: Account): boolean =>
 /**
  * Decides how one token moves, from the accounts as they are on chain. The
  * whole balance moves: a mint with a transfer fee takes its fee out of it, so
- * the destination receives less. The source token account closes unless the
- * token program would refuse the close.
+ * the destination receives less. The source token account closes.
  */
 export const planTokenTransfer = ({
   feePayer,
@@ -91,6 +100,12 @@ export const planTokenTransfer = ({
   const tokenAccount = (owner: PublicKey, info: AccountInfo<Buffer> | null) =>
     unpacked(() => unpackAccount(ata(owner), info, tokenProgram));
 
+  const manualSkip = (reason: string): TokenTransferPlan => ({
+    group: null,
+    warning: `Skipping ${mint.toBase58()}: ${reason}`,
+    manualReason: reason,
+  });
+
   const mintInfo = unpacked(() => unpackMint(mint, mintAccount, tokenProgram));
   if (!mintInfo) {
     return {
@@ -99,10 +114,10 @@ export const planTokenTransfer = ({
     };
   }
   if (cannotTransferChecked(mintInfo)) {
-    return {
-      group: null,
-      warning: `Skipping ${mint.toBase58()}: the mint has a transfer hook or is non-transferable`,
-    };
+    return manualSkip("the mint has a transfer hook or is non-transferable");
+  }
+  if (getPausableConfig(mintInfo)?.paused) {
+    return manualSkip("the mint is paused and cannot be transferred");
   }
 
   const sourceInfo = tokenAccount(source, sourceAccount);
@@ -114,13 +129,25 @@ export const planTokenTransfer = ({
   }
   // Skip frozen token accounts (e.g. DC tokens are frozen by the data credits program)
   if (sourceInfo.isFrozen) {
-    return {
-      group: null,
-      warning: `Skipping ${mint.toBase58()}: token account is frozen and cannot be transferred`,
-    };
+    return manualSkip("token account is frozen and cannot be transferred");
   }
 
-  const keepSource = holdsWithheldFees(sourceInfo);
+  const destinationInfo = tokenAccount(destination, destinationAccount);
+  const destinationExists = destinationInfo?.owner.equals(destination) ?? false;
+  if (destinationExists && destinationInfo?.isFrozen) {
+    return manualSkip(
+      "the destination token account is frozen and cannot receive it"
+    );
+  }
+  if (
+    !destinationExists &&
+    getDefaultAccountState(mintInfo)?.state === AccountState.Frozen
+  ) {
+    return manualSkip(
+      "the mint creates frozen token accounts, so the destination cannot receive it"
+    );
+  }
+
   return {
     group: tokenTransferGroup({
       feePayer,
@@ -130,16 +157,8 @@ export const planTokenTransfer = ({
       tokenProgram,
       amount: sourceInfo.amount,
       decimals: mintInfo.decimals,
-      destinationTokenAccount: tokenAccount(
-        destination,
-        destinationAccount
-      )?.owner.equals(destination)
-        ? "exists"
-        : "missing",
-      sourceTokenAccount: keepSource ? "keep" : "close",
-    }),
-    ...(keepSource && {
-      warning: `Left the source token account of ${mint.toBase58()} open: it holds withheld transfer fees and cannot be closed`,
+      destinationTokenAccount: destinationExists ? "exists" : "missing",
+      withheldFees: holdsWithheldFees(sourceInfo) ? "harvest" : "none",
     }),
   };
 };

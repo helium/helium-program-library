@@ -1,6 +1,5 @@
 import { z } from "zod";
 import {
-  TransactionDataSchema,
   TokenAmountInputSchema,
   TokenAmountOutputSchema,
   HeliumPublicKeySchema,
@@ -18,9 +17,9 @@ export const MigrateInputSchema = z.object({
   hotspots: z.array(HeliumPublicKeySchema).default([]),
   // Malformed mints/amounts must fail validation as BAD_REQUEST — the handler
   // feeds them straight into new PublicKey()/BigInt(), which would 500.
-  tokens: z.array(TokenAmountInputSchema).default([]),
+  tokens: z.array(TokenAmountInputSchema).max(100).default([]),
   // MPL Core assets that the source wallet owns, by asset address.
-  coreAssets: z.array(PublicKeySchema).default([]),
+  coreAssets: z.array(PublicKeySchema).max(100).default([]),
 });
 
 export const MigrateTransactionItemSchema = z.object({
@@ -49,7 +48,19 @@ export const MigrateOutputSchema = z.object({
     )
     .optional()
     .describe(
-      "Hotspots that need a manual migration, each with the reason. They are in no transaction and not in nextParams. A hotspot that this call skips for a retry is not in this list: when the source wallet cannot pay the fanout close rent, a warning names the hotspot, and the caller sends it again in a later call."
+      "Hotspots that need a manual migration, each with the reason. They are in no transaction and not in nextParams. A hotspot whose fanout close rent the source wallet cannot pay is in this list, with that reason."
+    ),
+  manualAssets: z
+    .array(
+      z.object({
+        id: PublicKeySchema,
+        kind: z.enum(["token", "core"]),
+        reason: z.string(),
+      })
+    )
+    .optional()
+    .describe(
+      "Tokens (by mint) and MPL Core assets (by asset address) that this call skips and that a retry cannot move, each with the reason. They are in no transaction and not in nextParams. A warning still names each."
     ),
   hasMore: z
     .boolean()
