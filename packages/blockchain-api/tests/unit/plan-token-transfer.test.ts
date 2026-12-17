@@ -387,6 +387,24 @@ describe("planTokenTransfer", () => {
     );
   });
 
+  it("moves a token whose mint creates frozen accounts when the destination already has an unfrozen one", () => {
+    const { group, manualReason } = plan({
+      mintAccount: account(
+        TOKEN_2022_PROGRAM_ID,
+        extended(mintData(), MINT_TYPE, [
+          extension(DEFAULT_ACCOUNT_STATE, Buffer.from([AccountState.Frozen])),
+        ])
+      ),
+      destinationAccount: account(
+        TOKEN_2022_PROGRAM_ID,
+        extended(tokenAccountData(destination, BigInt(0)), ACCOUNT_TYPE, [])
+      ),
+    });
+
+    expect(manualReason).to.eq(undefined);
+    expect(kinds(group)).to.deep.eq([TRANSFER_CHECKED, CLOSE_ACCOUNT]);
+  });
+
   it("skips a token whose mint is paused", () => {
     const paused = Buffer.concat([
       Keypair.generate().publicKey.toBuffer(),

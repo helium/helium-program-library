@@ -136,4 +136,17 @@ describe("planCoreAssetTransfer", () => {
       `Skipping asset ${ASSET.toBase58()}: it is frozen or locked by a plugin and cannot be transferred`
     );
   });
+
+  it("gives every skip a reason for the manual list", async () => {
+    const skips = await Promise.all([
+      plan({ account: null }),
+      plan({ source: Keypair.generate().publicKey }),
+      plan({ transferFails: true }),
+    ]);
+
+    for (const { instruction, manualReason } of skips) {
+      expect(instruction).to.eq(null);
+      expect(manualReason).to.be.a("string").and.not.eq("");
+    }
+  });
 });
