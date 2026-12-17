@@ -12,6 +12,7 @@ import {
   sourceCanPayFanoutCloseRent,
 } from "./helpers/fanout-close-token-account";
 import { planCoreAssetTransfer } from "./helpers/core-asset-transfer";
+import { fetchMiniFanoutAt } from "./helpers/fetch-mini-fanout-at";
 import {
   planTokenTransfer,
   tokenProgramOf,
@@ -559,8 +560,11 @@ export const migrate = publicProcedure.migration.migrate.handler(
           !recipientAcc.destination.equals(PublicKey.default)
         ) {
           const destKey = recipientAcc.destination;
-          miniFanoutAccount =
-            await miniFanoutProgram.account.miniFanoutV0.fetchNullable(destKey);
+          miniFanoutAccount = await fetchMiniFanoutAt(
+            miniFanoutProgram,
+            connection,
+            destKey
+          );
           if (miniFanoutAccount) {
             miniFanoutKey = destKey;
           }
@@ -607,8 +611,11 @@ export const migrate = publicProcedure.migration.migrate.handler(
           !recipientAcc.destination.equals(PublicKey.default)
         ) {
           const destKey = recipientAcc.destination;
-          miniFanoutAccount =
-            await miniFanoutProgram.account.miniFanoutV0.fetchNullable(destKey);
+          miniFanoutAccount = await fetchMiniFanoutAt(
+            miniFanoutProgram,
+            connection,
+            destKey
+          );
           if (miniFanoutAccount) {
             miniFanoutKey = destKey;
           }
