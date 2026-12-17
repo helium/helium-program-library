@@ -15,7 +15,7 @@ import {
   vetTx,
 } from "../src/force-migrate/express";
 import { ExpressCredentials } from "../src/force-migrate/credentials";
-import { HttpResponse } from "../src/force-migrate/calibrate";
+import { HttpResponse } from "../src/force-migrate/endpoint";
 
 const { privateKey } = crypto.generateKeyPairSync("rsa", {
   modulusLength: 2048,

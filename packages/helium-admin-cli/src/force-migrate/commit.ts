@@ -12,8 +12,7 @@ import {
   migrateRequest,
   MigrateResponse,
   RateLimited,
-  shapeOf,
-} from "./calibrate";
+} from "./endpoint";
 import {
   Classification,
   classifyWallet,
@@ -609,7 +608,6 @@ export const migrateWallet = async (
             owner: ownerStr,
             overview,
             moveMints,
-            shape: shapeOf(overview, moveMints),
           },
           keys,
           destination,

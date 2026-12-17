@@ -1,7 +1,7 @@
 import { expect } from "chai";
 import { ensureDestination } from "../src/force-migrate/destination";
 import { HeaderHttp } from "../src/force-migrate/express";
-import { HttpResponse } from "../src/force-migrate/calibrate";
+import { HttpResponse } from "../src/force-migrate/endpoint";
 
 const creds = { appId: "app", appSecret: "secret" };
 

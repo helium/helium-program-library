@@ -2,7 +2,7 @@ import axios from "axios";
 import bs58 from "bs58";
 import crypto from "crypto";
 import { PublicKey, VersionedTransaction } from "@solana/web3.js";
-import { HttpResponse } from "./calibrate";
+import { HttpResponse } from "./endpoint";
 import { ExpressCredentials } from "./credentials";
 
 /**

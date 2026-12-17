@@ -32,17 +32,11 @@ import {
 } from "./force-migrate/classify";
 import {
   axiosHttp,
-  CalibrationRow,
-  calibrateWallet,
   CommitApiUrl,
   commitApiUrl,
   DEFAULT_API_URL,
   fetchEntityKeys,
-  MAX_CALIBRATE,
-  RateLimited,
-  renderCalibration,
-  Sampler,
-} from "./force-migrate/calibrate";
+} from "./force-migrate/endpoint";
 import {
   CommitDeps,
   dryRunReading,
@@ -77,7 +71,6 @@ import {
   FeeInputs,
   FeeRun,
   linearRent,
-  mintsToMove,
   movableSolLamports,
   PriorityPrices,
   Rent,
@@ -291,15 +284,10 @@ export async function run(args: any = process.argv) {
       describe:
         "Magic wallets read in parallel; with --rehearse, also rehearsed in parallel; with --commit, emails migrated in parallel. Default 20, or 5 with --commit",
     },
-    calibrate: {
-      type: "number",
-      describe: `After the dry run, build up to N sampled wallets (at most ${MAX_CALIBRATE}) on the migrate endpoint and report model drift. Nothing is submitted`,
-      default: 0,
-    },
     apiUrl: {
       type: "string",
       describe:
-        "blockchain-api base URL for --calibrate, --rehearse and --commit. --rehearse and --commit take only the origin of the default",
+        "blockchain-api base URL for --rehearse and --commit. They take only the origin of the default",
       default: DEFAULT_API_URL,
     },
     commit: {
@@ -311,7 +299,7 @@ export async function run(args: any = process.argv) {
     rehearse: {
       type: "boolean",
       describe:
-        "After the read of each wallet that has work, ask the migrate endpoint for its transactions, run the checks of --commit on them and simulate them. Nothing is signed or sent, and Privy is only read. A wallet without a World wallet is rehearsed to a stand-in key. Needs --feePayer. Does not mix with --commit or --calibrate",
+        "After the read of each wallet that has work, ask the migrate endpoint for its transactions, run the checks of --commit on them and simulate them. Nothing is signed or sent, and Privy is only read. A wallet without a World wallet is rehearsed to a stand-in key. Needs --feePayer. Does not mix with --commit",
       default: false,
     },
     feePayer: {
@@ -393,10 +381,6 @@ export async function run(args: any = process.argv) {
       );
       process.exit(1);
     }
-    if (argv.calibrate > 0) {
-      console.error("--commit and --calibrate do not mix.");
-      process.exit(1);
-    }
     if (
       !(argv.callsPerHour > 0) ||
       !Number.isInteger(argv.maxCallsPerWallet) ||
@@ -410,17 +394,6 @@ export async function run(args: any = process.argv) {
     }
   }
   const concurrency = argv.concurrency ?? (argv.commit ? 5 : 20);
-
-  if (
-    !Number.isInteger(argv.calibrate) ||
-    argv.calibrate < 0 ||
-    argv.calibrate > MAX_CALIBRATE
-  ) {
-    console.error(
-      `--calibrate takes a whole number from 0 to ${MAX_CALIBRATE}.`
-    );
-    process.exit(1);
-  }
 
   const outDir = path.resolve(argv.out);
   if (isInsideGitWorkTree(outDir)) {
@@ -495,7 +468,6 @@ export async function run(args: any = process.argv) {
     crankRewardLamports: taskQueue.minCrankReward.toNumber(),
   };
   const fees = new FeeRun(feeInputs);
-  const sampler = new Sampler(argv.calibrate);
   const privyCredentials = readPrivyCredentials(process.env);
   if (!privyCredentials) {
     console.error(
@@ -622,16 +594,6 @@ export async function run(args: any = process.argv) {
           report.overview,
           row.classification
         );
-        if (
-          row.classification.status !== "already-migrated" &&
-          row.classification.status !== "manual"
-        ) {
-          sampler.offer(
-            row.magicWallet,
-            report.overview,
-            mintsToMove(row.classification)
-          );
-        }
       }
       if (
         "classification" in row &&
@@ -701,17 +663,6 @@ export async function run(args: any = process.argv) {
     { mode: 0o600 }
   );
 
-  if (argv.calibrate > 0) {
-    await calibrate(
-      sampler,
-      argv.calibrate,
-      argv.apiUrl.replace(/\/+$/, ""),
-      feeInputs,
-      priority.base,
-      outDir
-    );
-  }
-
   if (rehearsal?.stop.reason) {
     console.error(`The rehearsal stopped early: ${rehearsal.stop.reason}.`);
   }
@@ -719,66 +670,6 @@ export async function run(args: any = process.argv) {
     `Read ${done} Magic wallets (${summary.errors} failed, ${summary.byStatus["edge-case"]} edge cases), rejected ${rejected.length} input rows. Report: ${outDir}`
   );
 }
-
-/**
- * Builds the sampled wallets on the migrate endpoint, one at a time, and
- * writes calibration.md and calibration.jsonl. The endpoint signs what it
- * builds with the endpoint's fee payer: only derived numbers are kept.
- */
-const calibrate = async (
-  sampler: Sampler,
-  requested: number,
-  apiUrl: string,
-  inputs: FeeInputs,
-  basePrice: number,
-  outDir: string
-): Promise<void> => {
-  const rows: CalibrationRow[] = [];
-  let rateLimited = false;
-  const picked = sampler.pick();
-  for (const candidate of picked) {
-    try {
-      rows.push(
-        await calibrateWallet(
-          axiosHttp,
-          apiUrl,
-          candidate,
-          inputs,
-          Keypair.generate().publicKey
-        )
-      );
-    } catch (e) {
-      if (e instanceof RateLimited) {
-        rateLimited = true;
-        console.error(
-          "The migrate endpoint rate-limited the calibration. Stopping."
-        );
-        break;
-      }
-      rows.push({
-        owner: candidate.owner,
-        shape: candidate.shape,
-        model: { calls: [], txs: 0, computeUnits: 0 },
-        error: {
-          status: 0,
-          code: "CLIENT",
-          message: String(e instanceof Error ? e.message : e).slice(0, 300),
-        },
-      });
-    }
-    console.error(`${rows.length}/${picked.length} wallets calibrated`);
-  }
-  fs.writeFileSync(
-    path.join(outDir, "calibration.jsonl"),
-    rows.map((r) => JSON.stringify(r) + "\n").join(""),
-    { mode: 0o600 }
-  );
-  fs.writeFileSync(
-    path.join(outDir, "calibration.md"),
-    renderCalibration({ rows, rateLimited, requested, apiUrl, basePrice }),
-    { mode: 0o600 }
-  );
-};
 
 type CommitArgs = {
   credentials: CommitCredentials;

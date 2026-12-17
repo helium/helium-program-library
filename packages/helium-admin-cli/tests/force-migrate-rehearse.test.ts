@@ -11,7 +11,7 @@ import {
 } from "@solana/web3.js";
 import bs58 from "bs58";
 import { expect } from "chai";
-import { HttpResponse, RateLimited } from "../src/force-migrate/calibrate";
+import { HttpResponse, RateLimited } from "../src/force-migrate/endpoint";
 import { classifyWallet, SOL_MINT } from "../src/force-migrate/classify";
 import { unpricedMovable } from "../src/force-migrate/commit";
 import {
@@ -1035,32 +1035,23 @@ describe("rpcSimulate", () => {
 });
 
 describe("rehearseFlagsFault", () => {
-  const fault = "--rehearse does not mix with --commit or --calibrate.";
+  const fault = "--rehearse does not mix with --commit.";
 
   it("accepts --rehearse alone", () => {
-    expect(
-      rehearseFlagsFault({ rehearse: true, commit: false, calibrate: 0 })
-    ).to.equal(null);
+    expect(rehearseFlagsFault({ rehearse: true, commit: false })).to.equal(
+      null
+    );
   });
 
   it("refuses --rehearse with --commit", () => {
-    expect(
-      rehearseFlagsFault({ rehearse: true, commit: true, calibrate: 0 })
-    ).to.equal(fault);
-  });
-
-  it("refuses --rehearse with --calibrate", () => {
-    expect(
-      rehearseFlagsFault({ rehearse: true, commit: false, calibrate: 3 })
-    ).to.equal(fault);
+    expect(rehearseFlagsFault({ rehearse: true, commit: true })).to.equal(
+      fault
+    );
   });
 
   it("leaves the other runs alone", () => {
-    expect(
-      rehearseFlagsFault({ rehearse: false, commit: true, calibrate: 0 })
-    ).to.equal(null);
-    expect(
-      rehearseFlagsFault({ rehearse: false, commit: false, calibrate: 3 })
-    ).to.equal(null);
+    expect(rehearseFlagsFault({ rehearse: false, commit: true })).to.equal(
+      null
+    );
   });
 });

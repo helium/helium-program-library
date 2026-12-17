@@ -12,8 +12,7 @@ import {
   migrateRequest,
   MigrateResponse,
   RateLimited,
-  shapeOf,
-} from "./calibrate";
+} from "./endpoint";
 import {
   Assessment,
   decode,
@@ -137,10 +136,9 @@ export type RehearseRow = {
 export const rehearseFlagsFault = (flags: {
   rehearse: boolean;
   commit: boolean;
-  calibrate: number;
 }): string | null =>
-  flags.rehearse && (flags.commit || flags.calibrate > 0)
-    ? "--rehearse does not mix with --commit or --calibrate."
+  flags.rehearse && flags.commit
+    ? "--rehearse does not mix with --commit."
     : null;
 
 /**
@@ -296,7 +294,6 @@ export const rehearseWallet = async (
       owner: ownerStr,
       overview,
       moveMints,
-      shape: shapeOf(overview, moveMints),
     },
     keys,
     destination,

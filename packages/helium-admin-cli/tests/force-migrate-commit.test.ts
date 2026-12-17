@@ -23,7 +23,7 @@ import {
   HttpResponse,
   migrateRequest,
   RateLimited,
-} from "../src/force-migrate/calibrate";
+} from "../src/force-migrate/endpoint";
 import { classifyWallet, SOL_MINT } from "../src/force-migrate/classify";
 import {
   CommitDeps,

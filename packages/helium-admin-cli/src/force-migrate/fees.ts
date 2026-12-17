@@ -639,32 +639,6 @@ export const walletPlan = (
   return { tally: t, migrateCalls, secondPassComputeUnits };
 };
 
-/** What the model says one deployed migrate run builds for a wallet. */
-export type EndpointView = {
-  /** Transactions per call, tip not counted. */
-  calls: number[];
-  txs: number;
-  computeUnits: number;
-};
-
-/**
- * The model cut down to what the endpoint builds in its migrate calls: no
- * source top-up, no second pass, and a destination that has no ATAs yet.
- */
-export const endpointView = (
-  owner: string,
-  overview: WalletOverview,
-  moveMints: Set<string>,
-  inputs: FeeInputs
-): EndpointView => {
-  const plan = walletPlan(owner, overview, moveMints, new Set(), inputs);
-  return {
-    calls: plan.migrateCalls,
-    txs: plan.migrateCalls.reduce((a, b) => a + b, 0),
-    computeUnits: plan.tally.computeUnits - plan.secondPassComputeUnits,
-  };
-};
-
 /** Priority prices for one run, in micro-lamports per CU. */
 export type PriorityPrices = { base: number; stress: number };
 
