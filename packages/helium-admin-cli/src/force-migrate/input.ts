@@ -8,6 +8,9 @@ const WALLET_SEPARATOR = ";";
 /** Lowercased and trimmed. Privy matches emails in lowercase. */
 export type Email = string & { readonly __brand: "Email" };
 
+export const toEmail = (raw: string): Email =>
+  raw.trim().toLowerCase() as Email;
+
 export type MagicWalletRow = {
   /** 1-based line in the input file, header included. */
   line: number;
@@ -70,7 +73,7 @@ export const parseMagicWalletCsv = (
       [WALLETS_COLUMN]: rawWallets,
       ...columns
     } = record;
-    const email = rawEmail.trim().toLowerCase() as Email;
+    const email = toEmail(rawEmail);
     if (!email) {
       rejected.push({ line, reason: "no email" });
       return;

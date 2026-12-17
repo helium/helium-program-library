@@ -1,14 +1,13 @@
 import { PrivyCredentials } from "./credentials";
 import { axiosHeaderHttp, HeaderHttp } from "./express";
-import { solanaWallets } from "./privy";
+import { toEmail } from "./input";
+import { PRIVY_API, solanaWallets } from "./privy";
 
 /**
  * The World wallet a --commit run sends one owner's assets to. Unlike the
  * dry-run lookup, this creates the Privy user or its Solana wallet when they
  * do not exist. No retries: the next run picks up what this one left.
  */
-
-const PRIVY_API = "https://api.privy.io/v1";
 
 export type DestinationStep = "lookup" | "create-user" | "create-wallet";
 
@@ -76,7 +75,7 @@ export const ensureDestination = async (
   creds: PrivyCredentials,
   rawEmail: string
 ): Promise<Destination> => {
-  const email = rawEmail.trim().toLowerCase();
+  const email = toEmail(rawEmail);
   const headers = headersOf(creds);
 
   let found = await lookup(http, headers, email);

@@ -1,5 +1,6 @@
 import { sleep } from "@helium/spl-utils";
 import axios, { AxiosError } from "axios";
+import { toEmail } from "./input";
 
 /**
  * What Privy holds for one email. Read only: the lookup never creates a user
@@ -18,7 +19,7 @@ export type PrivyResult =
 
 export type PrivyLookup = (email: string) => Promise<PrivyResult>;
 
-const PRIVY_API = "https://api.privy.io/v1";
+export const PRIVY_API = "https://api.privy.io/v1";
 const ATTEMPTS = 4;
 const RETRY_DELAY_MS = 1000;
 
@@ -88,7 +89,7 @@ export class PrivyCache {
   constructor(private readonly lookup: PrivyLookup) {}
 
   get(email: string): Promise<PrivyResult> {
-    const key = email.trim().toLowerCase();
+    const key = toEmail(email);
     let result = this.results.get(key);
     if (!result) this.results.set(key, (result = this.lookup(key)));
     return result;

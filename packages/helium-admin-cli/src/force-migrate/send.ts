@@ -118,6 +118,12 @@ export const sendAndConfirm = async (
   };
   const done = (o: SendOutcome): SendOutcome =>
     bundleId === undefined ? o : { ...o, bundleId };
+  const settled = (c: Exclude<Check, { kind: "pending" }>): SendOutcome =>
+    done(
+      c.kind === "landed"
+        ? { kind: "landed", signatures }
+        : { ...c, signatures }
+    );
 
   try {
     await send();
@@ -132,14 +138,12 @@ export const sendAndConfirm = async (
     let valid: boolean;
     try {
       c = check(await chain.signatureStatuses(signatures));
-      if (c.kind === "landed") return done({ kind: "landed", signatures });
-      if (c.kind === "failed") return done({ ...c, signatures });
+      if (c.kind !== "pending") return settled(c);
       valid = await chain.blockhashValid(blockhash);
       if (!valid) {
         // The txs can no longer land. One last look for any that did.
         const last = check(await chain.signatureStatuses(signatures));
-        if (last.kind === "landed") return done({ kind: "landed", signatures });
-        if (last.kind === "failed") return done({ ...last, signatures });
+        if (last.kind !== "pending") return settled(last);
         return done({ kind: "expired", signatures });
       }
       errors = 0;
@@ -163,33 +167,31 @@ export const feePayerFunded = async (
   floorLamports: number
 ): Promise<boolean> => (await chain.lamports(feePayer)) >= floorLamports;
 
+/** One JSON-RPC call to the Jito block engine. */
+const jitoPost = (jitoUrl: string, method: string, params: unknown[]) =>
+  axios.post(
+    `${jitoUrl}/api/v1/bundles`,
+    { jsonrpc: "2.0", id: 1, method, params },
+    { validateStatus: () => true, timeout: 30_000 }
+  );
+
 /** Chain over a Solana RPC connection and the Jito block engine. */
 export const rpcChain = (
   connection: Connection,
   jitoUrl: string = DEFAULT_JITO_URL
 ): Chain => ({
   sendBundle: async (txs) => {
-    const r = await axios.post(
-      `${jitoUrl}/api/v1/bundles`,
-      {
-        jsonrpc: "2.0",
-        id: 1,
-        method: "sendBundle",
-        params: [txs, { encoding: "base64" }],
-      },
-      { validateStatus: () => true, timeout: 30_000 }
-    );
+    const r = await jitoPost(jitoUrl, "sendBundle", [
+      txs,
+      { encoding: "base64" },
+    ]);
     const error = (r.data as { error?: { message?: string } })?.error;
     if (r.status !== 200 || error)
       throw new Error(`Jito HTTP ${r.status}: ${error?.message ?? ""}`);
     return String((r.data as { result?: unknown }).result);
   },
   tipAccounts: async () => {
-    const r = await axios.post(
-      `${jitoUrl}/api/v1/bundles`,
-      { jsonrpc: "2.0", id: 1, method: "getTipAccounts", params: [] },
-      { validateStatus: () => true, timeout: 30_000 }
-    );
+    const r = await jitoPost(jitoUrl, "getTipAccounts", []);
     const data = r.data as
       | { result?: unknown; error?: { message?: string } }
       | undefined;

@@ -31,7 +31,7 @@ export const csvLine = (fields: (string | number)[]): string =>
 
 const usd = (n: number) => `$${n.toFixed(2)}`;
 
-const sol = (amount: Lamports) => `${(amount / 1e9).toFixed(9)} SOL`;
+export const sol = (amount: Lamports) => `${(amount / 1e9).toFixed(9)} SOL`;
 
 /** The total, the max and the median of the amounts, or null with none. */
 const lamportSpread = (
@@ -93,6 +93,14 @@ const STATUS_RANK: Record<WalletStatus, number> = {
 
 type MintTally = { holders: number; usd: number };
 
+/** A zero count for every wallet status. */
+const zeroByStatus = (): Record<WalletStatus, number> => ({
+  "already-migrated": 0,
+  "happy-path": 0,
+  "edge-case": 0,
+  manual: 0,
+});
+
 const tally = (map: Map<string, MintTally>, key: string, value = 0) => {
   const t = map.get(key) ?? { holders: 0, usd: 0 };
   t.holders++;
@@ -104,12 +112,7 @@ const tally = (map: Map<string, MintTally>, key: string, value = 0) => {
 export class RunSummary {
   wallets = 0;
   errors = 0;
-  readonly byStatus: Record<WalletStatus, number> = {
-    "already-migrated": 0,
-    "happy-path": 0,
-    "edge-case": 0,
-    manual: 0,
-  };
+  readonly byStatus: Record<WalletStatus, number> = zeroByStatus();
   /** Wallets the migrate endpoint would leave holdings in. */
   withLeftovers = 0;
   readonly usd = { sol: 0, happyPath: 0, other: 0 };
@@ -192,12 +195,7 @@ export class RunSummary {
     edgeUsd: number;
     minLiquidity: number;
   }) {
-    const emailStatus = {
-      "already-migrated": 0,
-      "happy-path": 0,
-      "edge-case": 0,
-      manual: 0,
-    };
+    const emailStatus = zeroByStatus();
     for (const s of this.emails.values()) emailStatus[s]++;
     const top = (map: Map<string, MintTally>, withUsd: boolean, n = 25) => {
       const rows = [...map.entries()]

@@ -42,19 +42,15 @@ export type Http = {
   post(url: string, body: unknown): Promise<HttpResponse>;
 };
 
+const AXIOS_OPTIONS = { validateStatus: () => true, timeout: 120_000 };
+
 export const axiosHttp: Http = {
   get: async (url) => {
-    const r = await axios.get(url, {
-      validateStatus: () => true,
-      timeout: 120_000,
-    });
+    const r = await axios.get(url, AXIOS_OPTIONS);
     return { status: r.status, data: r.data };
   },
   post: async (url, body) => {
-    const r = await axios.post(url, body, {
-      validateStatus: () => true,
-      timeout: 120_000,
-    });
+    const r = await axios.post(url, body, AXIOS_OPTIONS);
     return { status: r.status, data: r.data };
   },
 };

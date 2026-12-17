@@ -21,7 +21,8 @@ import {
 } from "./commit";
 import { vetTx } from "./express";
 import { PrivyResult } from "./privy";
-import { csvLine } from "./report";
+import { Lamports } from "./overview";
+import { csvLine, sol } from "./report";
 import { redact, short } from "./send";
 
 /**
@@ -457,7 +458,7 @@ Destinations of the wallets with a call: ${
 
 Calls: ${this.calls}. Transactions: ${this.txs}. Compute units: ${
       this.computeUnits
-    }. Total fee (estimatedSolFee): ${(this.feeLamports / 1e9).toFixed(9)} SOL.
+    }. Total fee (estimatedSolFee): ${sol(this.feeLamports as Lamports)}.
 
 ${
   this.dependentTxs
