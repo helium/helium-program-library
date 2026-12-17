@@ -5,16 +5,27 @@ import {
   Keypair,
   LAMPORTS_PER_SOL,
   PublicKey,
+  sendAndConfirmTransaction,
+  SystemProgram,
+  Transaction,
   VersionedTransaction,
 } from "@solana/web3.js";
 import {
   createAssociatedTokenAccountIdempotent,
+  createInitializeMintInstruction,
+  createInitializeTransferFeeConfigInstruction,
   createMint,
+  createSyncNativeInstruction,
+  ExtensionType,
   getAccount,
   getAssociatedTokenAddressSync,
+  getMintLen,
+  getTransferFeeAmount,
   mintTo,
   NATIVE_MINT,
+  TOKEN_2022_PROGRAM_ID,
   TOKEN_PROGRAM_ID,
+  transferChecked,
 } from "@solana/spl-token";
 import { AnchorProvider } from "@anchor-lang/core";
 import { init as initWelcomePack } from "@helium/welcome-pack-sdk";
@@ -48,6 +59,7 @@ import { ensureServer, rpcUrl, stopServer } from "./helpers/server";
 import {
   ensureSurfpool,
   getSurfpoolRpcUrl,
+  setSurfnetAccount,
   stopSurfpool,
 } from "./helpers/surfpool";
 import {
@@ -58,6 +70,7 @@ import {
 } from "./helpers/wallet";
 import { TOKEN_MINTS } from "../../src/lib/constants/tokens";
 import { ENTITY_CLAIM_CRON_NAME } from "../../src/lib/utils/automation-helpers";
+import { MPL_CORE_PROGRAM_ID } from "../../src/server/api/routers/migration/procedures/helpers/core-asset-transfer";
 import { createORPCClient, createSafeClient } from "@orpc/client";
 import { RPCLink } from "@orpc/client/fetch";
 import type { appRouter } from "@/server/api";
@@ -422,6 +435,272 @@ describe("migration", () => {
     expect(result.warnings!.some((w) => w.includes("frozen"))).to.equal(true);
   });
 
+  // A Token-2022 mint with 6 decimals and a 4% transfer fee. The payer is its
+  // mint authority.
+  const createTransferFeeMint = async (): Promise<PublicKey> => {
+    const mint = Keypair.generate();
+    const space = getMintLen([ExtensionType.TransferFeeConfig]);
+    await sendAndConfirmTransaction(
+      connection,
+      new Transaction().add(
+        SystemProgram.createAccount({
+          fromPubkey: payer.publicKey,
+          newAccountPubkey: mint.publicKey,
+          space,
+          lamports: await connection.getMinimumBalanceForRentExemption(space),
+          programId: TOKEN_2022_PROGRAM_ID,
+        }),
+        createInitializeTransferFeeConfigInstruction(
+          mint.publicKey,
+          payer.publicKey,
+          payer.publicKey,
+          400,
+          BigInt(1_000_000_000),
+          TOKEN_2022_PROGRAM_ID
+        ),
+        createInitializeMintInstruction(
+          mint.publicKey,
+          6,
+          payer.publicKey,
+          null,
+          TOKEN_2022_PROGRAM_ID
+        )
+      ),
+      [payer, mint]
+    );
+    return mint.publicKey;
+  };
+
+  it("migrates a Token-2022 balance, less its transfer fee, and closes the source account", async () => {
+    const feeSource = Keypair.generate();
+    const feeDestination = Keypair.generate();
+    const mint = await createTransferFeeMint();
+    const sourceAta = await createAssociatedTokenAccountIdempotent(
+      connection,
+      payer,
+      mint,
+      feeSource.publicKey,
+      undefined,
+      TOKEN_2022_PROGRAM_ID
+    );
+    await mintTo(
+      connection,
+      payer,
+      mint,
+      sourceAta,
+      payer,
+      1_000_000,
+      [],
+      undefined,
+      TOKEN_2022_PROGRAM_ID
+    );
+
+    const result = await client.migration.migrate({
+      sourceWallet: feeSource.publicKey.toBase58(),
+      destinationWallet: feeDestination.publicKey.toBase58(),
+      hotspots: [],
+      tokens: [{ mint: mint.toBase58(), amount: "0" }],
+    });
+
+    await signAndSubmitTransactionData(
+      connection,
+      result.transactionData,
+      feeSource
+    );
+
+    // The mint keeps 4% of the 1,000,000 that the source sends.
+    const received = await getAccount(
+      connection,
+      getAssociatedTokenAddressSync(
+        mint,
+        feeDestination.publicKey,
+        true,
+        TOKEN_2022_PROGRAM_ID
+      ),
+      undefined,
+      TOKEN_2022_PROGRAM_ID
+    );
+    expect(received.amount).to.equal(BigInt(960_000));
+    expect(await connection.getAccountInfo(sourceAta)).to.equal(null);
+  });
+
+  it("leaves a Token-2022 source account that holds withheld fees open, with a warning", async () => {
+    const withheldSource = Keypair.generate();
+    const withheldDestination = Keypair.generate();
+    const mint = await createTransferFeeMint();
+    const ataOf = (owner: PublicKey) =>
+      createAssociatedTokenAccountIdempotent(
+        connection,
+        payer,
+        mint,
+        owner,
+        undefined,
+        TOKEN_2022_PROGRAM_ID
+      );
+    const payerAta = await ataOf(payer.publicKey);
+    const sourceAta = await ataOf(withheldSource.publicKey);
+    await mintTo(
+      connection,
+      payer,
+      mint,
+      payerAta,
+      payer,
+      1_000_000,
+      [],
+      undefined,
+      TOKEN_2022_PROGRAM_ID
+    );
+    // A transfer into the source account: it gets 960,000 and the program
+    // withholds the 40,000 fee in it.
+    await transferChecked(
+      connection,
+      payer,
+      payerAta,
+      mint,
+      sourceAta,
+      payer,
+      1_000_000,
+      6,
+      [],
+      undefined,
+      TOKEN_2022_PROGRAM_ID
+    );
+
+    const result = await client.migration.migrate({
+      sourceWallet: withheldSource.publicKey.toBase58(),
+      destinationWallet: withheldDestination.publicKey.toBase58(),
+      hotspots: [],
+      tokens: [{ mint: mint.toBase58(), amount: "0" }],
+    });
+
+    expect(
+      result.warnings!.some((w) => w.includes("withheld transfer fees"))
+    ).to.equal(true);
+
+    await signAndSubmitTransactionData(
+      connection,
+      result.transactionData,
+      withheldSource
+    );
+
+    // The mint keeps 4% of the 960,000 that the source sends.
+    const received = await getAccount(
+      connection,
+      getAssociatedTokenAddressSync(
+        mint,
+        withheldDestination.publicKey,
+        true,
+        TOKEN_2022_PROGRAM_ID
+      ),
+      undefined,
+      TOKEN_2022_PROGRAM_ID
+    );
+    expect(received.amount).to.equal(BigInt(921_600));
+    const left = await getAccount(
+      connection,
+      sourceAta,
+      undefined,
+      TOKEN_2022_PROGRAM_ID
+    );
+    expect(left.amount).to.equal(BigInt(0));
+    expect(getTransferFeeAmount(left)?.withheldAmount).to.equal(BigInt(40_000));
+  });
+
+  it("migrates an MPL Core asset to the destination", async () => {
+    const assetSource = Keypair.generate();
+    const assetDestination = Keypair.generate();
+    const asset = Keypair.generate().publicKey;
+    const text = (value: string) => {
+      const length = Buffer.alloc(4);
+      length.writeUInt32LE(Buffer.byteLength(value));
+      return Buffer.concat([length, Buffer.from(value)]);
+    };
+    // An AssetV1 account as the program stores it, with no collection and no
+    // plugin: key, owner, update authority (an address), name, uri, and no
+    // sequence number.
+    const data = Buffer.concat([
+      Buffer.from([1]),
+      assetSource.publicKey.toBuffer(),
+      Buffer.from([1]),
+      payer.publicKey.toBuffer(),
+      text("Migration test asset"),
+      text("https://example.com/asset.json"),
+      Buffer.from([0]),
+    ]);
+    await setSurfnetAccount(asset, {
+      data,
+      owner: MPL_CORE_PROGRAM_ID,
+      lamports: await connection.getMinimumBalanceForRentExemption(data.length),
+    });
+
+    const result = await client.migration.migrate({
+      sourceWallet: assetSource.publicKey.toBase58(),
+      destinationWallet: assetDestination.publicKey.toBase58(),
+      hotspots: [],
+      tokens: [],
+      coreAssets: [asset.toBase58()],
+    });
+
+    expect(
+      result.transactionData.transactions.length,
+      (result.warnings ?? []).join("; ")
+    ).to.equal(1);
+
+    await signAndSubmitTransactionData(
+      connection,
+      result.transactionData,
+      assetSource
+    );
+
+    const moved = await connection.getAccountInfo(asset);
+    expect(new PublicKey(moved!.data.subarray(1, 33)).toBase58()).to.equal(
+      assetDestination.publicKey.toBase58()
+    );
+  });
+
+  it("unwraps the wrapped SOL of the source and moves it as SOL", async () => {
+    const wrappedSource = Keypair.generate();
+    const wrappedDestination = Keypair.generate();
+    await ensureFunds(wrappedSource.publicKey, 0.1 * LAMPORTS_PER_SOL);
+    const wrappedSolAta = await createAssociatedTokenAccountIdempotent(
+      connection,
+      payer,
+      NATIVE_MINT,
+      wrappedSource.publicKey
+    );
+    await sendAndConfirmInstructions(connection, payer, [
+      SystemProgram.transfer({
+        fromPubkey: payer.publicKey,
+        toPubkey: wrappedSolAta,
+        lamports: 5_000_000,
+      }),
+      createSyncNativeInstruction(wrappedSolAta),
+    ]);
+    const nativeLamports = await connection.getBalance(wrappedSource.publicKey);
+    // The wrapped 5,000,000 lamports and the rent of the token account.
+    const wrappedAccountLamports = await connection.getBalance(wrappedSolAta);
+    expect(wrappedAccountLamports).to.be.greaterThan(5_000_000);
+
+    const result = await client.migration.migrate({
+      sourceWallet: wrappedSource.publicKey.toBase58(),
+      destinationWallet: wrappedDestination.publicKey.toBase58(),
+      hotspots: [],
+      tokens: [{ mint: TOKEN_MINTS.WSOL, amount: String(nativeLamports) }],
+    });
+
+    await signAndSubmitTransactionData(
+      connection,
+      result.transactionData,
+      wrappedSource
+    );
+
+    expect(await connection.getAccountInfo(wrappedSolAta)).to.equal(null);
+    expect(await connection.getBalance(wrappedSource.publicKey)).to.equal(0);
+    expect(await connection.getBalance(wrappedDestination.publicKey)).to.equal(
+      nativeLamports + wrappedAccountLamports
+    );
+  });
+
   it("rate limits repeated migrations for the same wallet pair", async () => {
     const prev = process.env.MIGRATION_RATE_LIMIT_PER_PAIR;
     process.env.MIGRATION_RATE_LIMIT_PER_PAIR = "2";
@@ -531,8 +810,8 @@ describe("migration", () => {
   });
 
   it("skips an unsupported mint with a warning instead of failing", async () => {
-    // A pubkey with no account behind it makes getMint throw — the endpoint
-    // must skip it (same path as token-2022 mints), not 500.
+    // A pubkey with no account behind it is not a mint — the endpoint must
+    // skip it, not 500.
     const bogusMint = Keypair.generate().publicKey.toBase58();
 
     const result = await client.migration.migrate({
