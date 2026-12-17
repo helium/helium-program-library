@@ -1,0 +1,658 @@
+import * as anchor from "@anchor-lang/core";
+import { init as initCron } from "@helium/cron-sdk";
+import { entityCreatorKey } from "@helium/helium-entity-manager-sdk";
+import { daoKey } from "@helium/helium-sub-daos-sdk";
+import { init as initLazyDistributor } from "@helium/lazy-distributor-sdk";
+import { init as initMiniFanout } from "@helium/mini-fanout-sdk";
+import { chunks, HNT_MINT, sleep } from "@helium/spl-utils";
+import { init as initVsr } from "@helium/voter-stake-registry-sdk";
+import { init as initWelcomePack } from "@helium/welcome-pack-sdk";
+import {
+  Connection,
+  Keypair,
+  LAMPORTS_PER_SOL,
+  PublicKey,
+} from "@solana/web3.js";
+import fs from "fs";
+import path from "path";
+import yargs from "yargs/yargs";
+import {
+  Classification,
+  ClassifyOptions,
+  classifyWallet,
+  mintsToPrice,
+} from "./force-migrate/classify";
+import {
+  axiosHttp,
+  CommitApiUrl,
+  commitApiUrl,
+  DEFAULT_API_URL,
+  fetchEntityKeys,
+} from "./force-migrate/endpoint";
+import {
+  Assessment,
+  CommitDeps,
+  dryRunReading,
+  Pacer,
+  unpricedMovable,
+  runCommit,
+  StopFlag,
+  commitPreflight,
+} from "./force-migrate/commit";
+import { privyDestination } from "./force-migrate/destination";
+import {
+  REHEARSE_HEADER,
+  rehearseCsvLine,
+  RehearseDeps,
+  rehearseFlagsFault,
+  RehearseStop,
+  RehearseSummary,
+  rehearseWallet,
+  RehearseWallet,
+  rpcSimulate,
+} from "./force-migrate/rehearse";
+import { axiosHeaderHttp, ExpressClient } from "./force-migrate/express";
+import { RunLog } from "./force-migrate/runlog";
+import {
+  DEFAULT_JITO_URL,
+  DEFAULT_SEND_OPTIONS,
+  rpcChain,
+} from "./force-migrate/send";
+import { movableSolLamports } from "./force-migrate/movable";
+import { MagicWalletRow, parseMagicWalletCsv } from "./force-migrate/input";
+import {
+  CommitCredentials,
+  parseCommitCredentials,
+  readPrivyCredentials,
+} from "./force-migrate/credentials";
+import { isInsideGitWorkTree } from "./force-migrate/out-dir";
+import {
+  fetchTokens,
+  fetchWalletOverview,
+  OverviewContext,
+  WalletOverview,
+} from "./force-migrate/overview";
+import {
+  jupiterPriceFetcher,
+  PriceCache,
+  Prices,
+} from "./force-migrate/prices";
+import {
+  noPrivyLookup,
+  PrivyCache,
+  privyRestLookup,
+} from "./force-migrate/privy";
+import {
+  csvLine,
+  EDGE_CASES_HEADER,
+  edgeCaseCsvLine,
+  ReportRow,
+  RunSummary,
+} from "./force-migrate/report";
+
+type WalletReport = {
+  line: number;
+  email: string;
+  magicWallet: string;
+  columns: Record<string, string>;
+} & ({ overview: WalletOverview } | { error: string });
+
+const READ_ATTEMPTS = 3;
+const READ_RETRY_DELAY_MS = 2000;
+
+/** Reads one Magic wallet. A failed read, usually a rate limit, runs again. */
+const reportWallet = async (
+  ctx: OverviewContext,
+  { line, email, magicWallet, columns }: MagicWalletRow
+): Promise<WalletReport> => {
+  const base = { line, email, magicWallet: magicWallet.toBase58(), columns };
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return { ...base, overview: await fetchWalletOverview(ctx, magicWallet) };
+    } catch (e) {
+      if (attempt >= READ_ATTEMPTS) {
+        return { ...base, error: e instanceof Error ? e.message : String(e) };
+      }
+      await sleep(READ_RETRY_DELAY_MS * attempt);
+    }
+  }
+};
+
+/**
+ * Mints of the SPL Token and Token-2022 accounts a World wallet holds. Only
+ * the derived ATA is the destination; another account of the mint is not.
+ */
+const worldWalletMints = async (
+  connection: Connection,
+  wallet: PublicKey
+): Promise<string[]> =>
+  (await fetchTokens(connection, wallet))
+    .filter((t) => t.associated)
+    .map((t) => t.mint);
+
+/** A wallet as the commit run assesses it. */
+const assessmentOf = (
+  overview: WalletOverview,
+  known: Prices,
+  options: ClassifyOptions
+): Assessment => ({
+  overview,
+  classification: classifyWallet(overview, known, options),
+  unpriced: unpricedMovable(overview, known),
+});
+
+/** The endpoint and chain reads that --rehearse and --commit share. */
+const endpointDeps = (
+  connection: Connection,
+  apiUrl: CommitApiUrl,
+  callsPerHour: number
+) => ({
+  entityKeys: (owner: string) => fetchEntityKeys(axiosHttp, apiUrl, owner),
+  destinationMints: (destination: PublicKey) =>
+    worldWalletMints(connection, destination),
+  migrate: (body: unknown) =>
+    axiosHttp.post(`${apiUrl}/migration/migrate`, body),
+  lookupTable: (key: PublicKey) =>
+    connection.getAddressLookupTable(key).then((r) => r.value),
+  pacer: new Pacer(callsPerHour, Date.now, sleep),
+});
+
+/** The live dependencies of --rehearse. Not one of them signs or sends. */
+const rehearseDeps = (a: {
+  connection: Connection;
+  feePayer: PublicKey;
+  apiUrl: CommitApiUrl;
+  minUsd: number;
+  zeroByteRentLamports: number;
+  callsPerHour: number;
+  maxCallsPerWallet: number;
+}): RehearseDeps => ({
+  feePayer: a.feePayer,
+  maxCallsPerWallet: a.maxCallsPerWallet,
+  minUsd: a.minUsd,
+  zeroByteRentLamports: a.zeroByteRentLamports,
+  standIn: () => Keypair.generate().publicKey,
+  lamports: (key) => a.connection.getBalance(key),
+  simulate: rpcSimulate(a.connection),
+  ...endpointDeps(a.connection, a.apiUrl, a.callsPerHour),
+});
+
+export async function run(args: any = process.argv) {
+  const yarg = yargs(args).options({
+    url: {
+      alias: "u",
+      type: "string",
+      describe: "Mainnet RPC URL with DAS support",
+      demandOption: true,
+    },
+    input: {
+      type: "string",
+      describe:
+        "CSV with an email column and a magic_wallet_addresses column (';'-separated)",
+      demandOption: true,
+    },
+    out: {
+      type: "string",
+      describe: "Report directory. Must be outside any git repository",
+      demandOption: true,
+    },
+    minUsd: {
+      type: "number",
+      describe:
+        "A holding below this USD value has no value. 0 counts any value above zero",
+      default: 0,
+    },
+    edgeUsd: {
+      type: "number",
+      describe:
+        "An off-path token below this USD value, or without a price, is dust: it is ignored and stays in the Magic wallet",
+      default: 1,
+    },
+    minLiquidity: {
+      type: "number",
+      describe: "Ignore a Jupiter price whose liquidity is below this USD",
+      default: 1000,
+    },
+    jupiterUrl: {
+      type: "string",
+      describe: "Jupiter API base URL. Set JUPITER_API_KEY to send a key",
+      default: process.env.JUPITER_API_URL || "https://lite-api.jup.ag",
+    },
+    limit: {
+      type: "number",
+      describe: "Read only the first N Magic wallets, for a smoke run",
+    },
+    concurrency: {
+      type: "number",
+      describe:
+        "Magic wallets read in parallel; with --rehearse, also rehearsed in parallel; with --commit, emails migrated in parallel. Default 20, or 5 with --commit",
+    },
+    apiUrl: {
+      type: "string",
+      describe:
+        "blockchain-api base URL for --rehearse and --commit. They take only the origin of the default",
+      default: DEFAULT_API_URL,
+    },
+    commit: {
+      type: "boolean",
+      describe:
+        "Migrate: sign each Magic wallet's migrate txs through Express and send them. Needs the credentials in the environment. Before the run, confirm that ORACLE_SIGNER and HPL_CRONS_TASK_QUEUE in the prod env of the endpoint are the values this CLI checks",
+      default: false,
+    },
+    rehearse: {
+      type: "boolean",
+      describe:
+        "After the read of each wallet that has work, ask the migrate endpoint for its transactions, run the checks of --commit on them and simulate them. Nothing is signed or sent, and Privy is only read. A wallet without a World wallet is rehearsed to a stand-in key. Needs --feePayer. Does not mix with --commit",
+      default: false,
+    },
+    feePayer: {
+      type: "string",
+      describe:
+        "With --commit or --rehearse: the fee payer the migrate endpoint must use. With --commit, a tx with any other fee payer is not signed",
+    },
+    minFeePayerSol: {
+      type: "number",
+      describe: "With --commit: stop when the fee payer holds less than this",
+      default: 1,
+    },
+    callsPerHour: {
+      type: "number",
+      describe:
+        "With --commit or --rehearse: migrate calls an hour across all workers. Keep it below the endpoint's per-IP limit",
+      default: 55,
+    },
+    maxCallsPerWallet: {
+      type: "number",
+      describe:
+        "With --commit or --rehearse: migrate calls per wallet per run. Keep it below the endpoint's per-pair limit of 30",
+      default: 25,
+    },
+    jitoUrl: {
+      type: "string",
+      describe: "With --commit: Jito block engine URL",
+      default: DEFAULT_JITO_URL,
+    },
+  });
+  yarg.check((a) => {
+    const positive = (v: unknown) => Number.isInteger(v) && (v as number) >= 1;
+    if (a.concurrency !== undefined && !positive(a.concurrency)) {
+      throw new Error("--concurrency takes a whole number of 1 or more.");
+    }
+    if (a.limit !== undefined && !positive(a.limit)) {
+      throw new Error("--limit takes a whole number of 1 or more.");
+    }
+    return true;
+  });
+  const argv = await yarg.argv;
+
+  const rehearseFault = rehearseFlagsFault(argv);
+  if (rehearseFault) {
+    console.error(rehearseFault);
+    process.exit(1);
+  }
+  let credentials: CommitCredentials | null = null;
+  let feePayer: PublicKey | null = null;
+  let apiUrl: CommitApiUrl | null = null;
+  if (argv.commit) {
+    // The credentials are the gate: the package is public, so a key check
+    // would stop no one.
+    const parsedCredentials = parseCommitCredentials(process.env);
+    if (parsedCredentials.kind === "missing") {
+      console.error(
+        `--commit needs credentials:\n${parsedCredentials.problems.join("\n")}`
+      );
+      process.exit(1);
+    }
+    credentials = parsedCredentials.credentials;
+  }
+  if (argv.commit || argv.rehearse) {
+    const flag = argv.commit ? "--commit" : "--rehearse";
+    try {
+      feePayer = new PublicKey(argv.feePayer ?? "");
+    } catch {
+      console.error(
+        `${flag} needs --feePayer, the migrate endpoint's fee payer.`
+      );
+      process.exit(1);
+    }
+    // The run signs what this host builds: no other origin. A rehearsal
+    // takes the same lock, so it rehearses the host of the real run.
+    apiUrl = commitApiUrl(argv.apiUrl);
+    if (!apiUrl) {
+      console.error(
+        `${flag} takes only an --apiUrl on ${new URL(DEFAULT_API_URL).origin}.`
+      );
+      process.exit(1);
+    }
+    if (
+      !(argv.callsPerHour > 0) ||
+      !Number.isInteger(argv.maxCallsPerWallet) ||
+      argv.maxCallsPerWallet < 1 ||
+      argv.maxCallsPerWallet >= 30
+    ) {
+      console.error(
+        "--callsPerHour must be above 0 and --maxCallsPerWallet from 1 to 29."
+      );
+      process.exit(1);
+    }
+  }
+  const concurrency = argv.concurrency ?? (argv.commit ? 5 : 20);
+
+  const outDir = path.resolve(argv.out);
+  if (isInsideGitWorkTree(outDir)) {
+    console.error(
+      `${outDir} is inside a git work tree. The report holds emails and wallet addresses: pick a directory outside any repository.`
+    );
+    process.exit(1);
+  }
+  fs.mkdirSync(outDir, { recursive: true, mode: 0o700 });
+
+  const parsed = parseMagicWalletCsv(fs.readFileSync(argv.input, "utf8"));
+  const rejected = parsed.rejected;
+  const rows =
+    argv.limit === undefined ? parsed.rows : parsed.rows.slice(0, argv.limit);
+  fs.writeFileSync(
+    path.join(outDir, "rejected.csv"),
+    csvLine(["line", "reason"]) +
+      rejected.map((r) => csvLine([r.line, r.reason])).join(""),
+    { mode: 0o600 }
+  );
+
+  // Reads only: the provider's wallet never signs.
+  const provider = new anchor.AnchorProvider(
+    new Connection(argv.url, "confirmed"),
+    new anchor.Wallet(Keypair.generate()),
+    { commitment: "confirmed" }
+  );
+  const ctx: OverviewContext = {
+    connection: provider.connection,
+    dasUrl: argv.url,
+    vsrProgram: await initVsr(provider),
+    welcomePackProgram: await initWelcomePack(provider),
+    lazyDistributorProgram: await initLazyDistributor(provider),
+    miniFanoutProgram: await initMiniFanout(provider),
+    cronProgram: await initCron(provider),
+    hotspotCreator: entityCreatorKey(daoKey(HNT_MINT)[0])[0],
+  };
+
+  const prices = new PriceCache(
+    jupiterPriceFetcher(argv.jupiterUrl, process.env.JUPITER_API_KEY),
+    argv.minLiquidity
+  );
+
+  if (credentials && feePayer && apiUrl) {
+    await commit({
+      credentials,
+      feePayer,
+      ctx,
+      prices,
+      rows,
+      concurrency,
+      outDir,
+      apiUrl,
+      jitoUrl: argv.jitoUrl,
+      minUsd: argv.minUsd,
+      edgeUsd: argv.edgeUsd,
+      minFeePayerLamports: Math.round(argv.minFeePayerSol * LAMPORTS_PER_SOL),
+      callsPerHour: argv.callsPerHour,
+      maxCallsPerWallet: argv.maxCallsPerWallet,
+      limited: argv.limit !== undefined,
+    });
+    return;
+  }
+  const zeroByteRentLamports =
+    await provider.connection.getMinimumBalanceForRentExemption(0);
+  const privyCredentials = readPrivyCredentials(process.env);
+  if (!privyCredentials) {
+    console.error(
+      "PRIVY_APP_ID or PRIVY_APP_SECRET is not set: every World wallet is assumed new."
+    );
+  }
+  const privy = new PrivyCache(
+    privyCredentials
+      ? privyRestLookup(privyCredentials.appId, privyCredentials.appSecret)
+      : noPrivyLookup
+  );
+  const classifyForDryRun = (
+    overview: WalletOverview,
+    known: Prices,
+    solBelowRent: boolean
+  ): { classification: Classification; leftovers?: string } => {
+    try {
+      const reading = dryRunReading(
+        overview,
+        known,
+        { minUsd: argv.minUsd, edgeUsd: argv.edgeUsd },
+        solBelowRent
+      );
+      return { ...reading, leftovers: reading.leftovers ?? undefined };
+    } catch (e) {
+      console.error(e instanceof Error ? e.message : String(e));
+      process.exit(1);
+    }
+  };
+  const rehearsal =
+    argv.rehearse && feePayer && apiUrl
+      ? {
+          deps: rehearseDeps({
+            connection: provider.connection,
+            feePayer,
+            apiUrl,
+            minUsd: argv.minUsd,
+            zeroByteRentLamports,
+            callsPerHour: argv.callsPerHour,
+            maxCallsPerWallet: argv.maxCallsPerWallet,
+          }),
+          stop: new RehearseStop(),
+          summary: new RehearseSummary(),
+          out: fs.createWriteStream(path.join(outDir, "rehearse.csv"), {
+            mode: 0o600,
+          }),
+        }
+      : null;
+  rehearsal?.out.write(REHEARSE_HEADER);
+  const summary = new RunSummary();
+  const out = fs.createWriteStream(path.join(outDir, "wallets.jsonl"), {
+    mode: 0o600,
+  });
+  const edgeCases = fs.createWriteStream(path.join(outDir, "edge-cases.csv"), {
+    mode: 0o600,
+  });
+  edgeCases.write(EDGE_CASES_HEADER);
+  let done = 0;
+  for (const batch of chunks(rows, concurrency)) {
+    const reports = await Promise.all(batch.map((r) => reportWallet(ctx, r)));
+    const privyResults = new Map(
+      await Promise.all(
+        [...new Set(reports.map((r) => r.email))].map(
+          async (e) => [e, await privy.get(e)] as const
+        )
+      )
+    );
+    const known = await prices.load(
+      reports.flatMap((r) => ("overview" in r ? mintsToPrice(r.overview) : []))
+    );
+    const toRehearse: RehearseWallet[] = [];
+    for (const report of reports) {
+      const privyResult = privyResults.get(report.email);
+      const row: ReportRow =
+        "overview" in report
+          ? {
+              ...report,
+              privy: privyResult,
+              // Only an existing World wallet can hold rent already.
+              ...classifyForDryRun(
+                report.overview,
+                known,
+                privyResult?.kind !== "existing" &&
+                  movableSolLamports(report.overview) < zeroByteRentLamports
+              ),
+            }
+          : { ...report, privy: privyResult };
+      summary.add(row);
+      if (
+        "classification" in row &&
+        row.classification.status === "edge-case"
+      ) {
+        edgeCases.write(edgeCaseCsvLine(row));
+      }
+      out.write(JSON.stringify(row) + "\n");
+      if (
+        rehearsal &&
+        "overview" in report &&
+        "classification" in row &&
+        row.classification.status !== "already-migrated"
+      ) {
+        toRehearse.push({
+          line: report.line,
+          owner: new PublicKey(report.magicWallet),
+          // The wallet as the commit run assesses it.
+          assessment: assessmentOf(report.overview, known, {
+            minUsd: argv.minUsd,
+            edgeUsd: argv.edgeUsd,
+          }),
+          privy: privyResult,
+        });
+      }
+    }
+    if (rehearsal) {
+      const rehearsed = await Promise.all(
+        toRehearse.map((w) => rehearseWallet(rehearsal.deps, rehearsal.stop, w))
+      );
+      for (const r of rehearsed) {
+        rehearsal.out.write(rehearseCsvLine(r));
+        rehearsal.summary.add(r);
+      }
+    }
+    done += reports.length;
+    console.error(
+      `${done}/${rows.length} Magic wallets read, ${summary.errors} failed`
+    );
+  }
+  await Promise.all(
+    [out, edgeCases, ...(rehearsal ? [rehearsal.out] : [])].map(
+      (s) => new Promise((resolve) => s.end(resolve))
+    )
+  );
+  fs.writeFileSync(
+    path.join(outDir, "summary.md"),
+    summary.render({
+      input: path.resolve(argv.input),
+      minUsd: argv.minUsd,
+      edgeUsd: argv.edgeUsd,
+      minLiquidity: argv.minLiquidity,
+    }) + (rehearsal ? `\n${rehearsal.summary.render()}` : ""),
+    { mode: 0o600 }
+  );
+  if (rehearsal?.stop.reason) {
+    console.error(`The rehearsal stopped early: ${rehearsal.stop.reason}.`);
+  }
+  console.log(
+    `Read ${done} Magic wallets (${summary.errors} failed, ${summary.byStatus["edge-case"]} edge cases), rejected ${rejected.length} input rows. Report: ${outDir}`
+  );
+}
+
+type CommitArgs = {
+  credentials: CommitCredentials;
+  feePayer: PublicKey;
+  ctx: OverviewContext;
+  prices: PriceCache;
+  rows: MagicWalletRow[];
+  concurrency: number;
+  outDir: string;
+  apiUrl: CommitApiUrl;
+  jitoUrl: string;
+  minUsd: number;
+  edgeUsd: number;
+  minFeePayerLamports: number;
+  callsPerHour: number;
+  maxCallsPerWallet: number;
+  limited: boolean;
+};
+
+/**
+ * The --commit run. Appends to runlog.jsonl and manual.csv in the report
+ * directory, so every run adds to the same record. Ctrl-C stops new work;
+ * calls already sent run to an outcome first.
+ */
+const commit = async (a: CommitArgs): Promise<void> => {
+  const chain = rpcChain(a.ctx.connection, a.jitoUrl);
+  const fault = await commitPreflight(chain, a.feePayer, a.minFeePayerLamports);
+  if (fault) {
+    console.error(fault);
+    process.exit(1);
+  }
+
+  const runId = new Date().toISOString();
+  const log = new RunLog(path.join(a.outDir, "runlog.jsonl"), runId);
+  const manualPath = path.join(a.outDir, "manual.csv");
+  if (!fs.existsSync(manualPath))
+    fs.writeFileSync(
+      manualPath,
+      csvLine(["run", "line", "magic_wallet", "reason"]),
+      { mode: 0o600 }
+    );
+
+  const express = new ExpressClient(a.credentials.express, axiosHeaderHttp);
+  const deps: CommitDeps = {
+    feePayer: a.feePayer,
+    minFeePayerLamports: a.minFeePayerLamports,
+    maxCallsPerWallet: a.maxCallsPerWallet,
+    minUsd: a.minUsd,
+    zeroByteRentLamports:
+      await a.ctx.connection.getMinimumBalanceForRentExemption(0),
+    assess: async (owner) => {
+      const overview = await fetchWalletOverview(a.ctx, owner);
+      const known = await a.prices.load(mintsToPrice(overview));
+      return assessmentOf(overview, known, {
+        minUsd: a.minUsd,
+        edgeUsd: a.edgeUsd,
+      });
+    },
+    destination: privyDestination(a.credentials.privy, axiosHeaderHttp),
+    express: {
+      session: (email, expected) => express.session(email, expected),
+      signTx: (session, tx) => express.signTx(session, tx),
+    },
+    ...endpointDeps(a.ctx.connection, a.apiUrl, a.callsPerHour),
+    chain,
+    sendOptions: DEFAULT_SEND_OPTIONS,
+    log,
+    manual: (m) =>
+      fs.appendFileSync(
+        manualPath,
+        csvLine([runId, m.line, m.owner, m.reason]),
+        { mode: 0o600 }
+      ),
+    settleMs: 5_000,
+    settleReads: 3,
+    sleep,
+  };
+
+  const stop = new StopFlag();
+  const onSigint = () => {
+    console.error("Stopping: calls already sent finish first.");
+    stop.stop("interrupted", log);
+  };
+  process.on("SIGINT", onSigint);
+  log.append({
+    event: "start",
+    apiUrl: a.apiUrl,
+    feePayer: a.feePayer.toBase58(),
+    concurrency: a.concurrency,
+    limit: a.limited ? a.rows.length : null,
+    wallets: a.rows.length,
+  });
+  const counts = await runCommit(deps, a.rows, a.concurrency, stop, (done) =>
+    console.error(`${done}/${a.rows.length} Magic wallets done`)
+  );
+  process.off("SIGINT", onSigint);
+  log.append({ event: "end", counts });
+  console.log(
+    `${Object.entries(counts)
+      .map(([k, n]) => `${k} ${n}`)
+      .join(
+        ", "
+      )}${stop.reason ? ` (stopped: ${stop.reason})` : ""}. Log: ${a.outDir}`
+  );
+};
