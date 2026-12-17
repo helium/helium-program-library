@@ -73,6 +73,9 @@ class FakeChain implements Chain {
   async lamports() {
     return this.balance;
   }
+  async tipAccounts(): Promise<string[]> {
+    return [];
+  }
 }
 
 const opts = {
@@ -257,6 +260,56 @@ describe("rpcChain.sendBundle", () => {
       expect(await chain.sendBundle(["tx"])).to.equal("bundle-id");
     } finally {
       axios.post = post;
+    }
+  });
+});
+
+describe("rpcChain.tipAccounts", () => {
+  const withPost = async <T>(
+    reply: (url: string, body: any) => unknown,
+    run: () => Promise<T>
+  ): Promise<T> => {
+    const post = axios.post;
+    axios.post = (async (url: string, body: any) =>
+      reply(url, body)) as typeof axios.post;
+    try {
+      return await run();
+    } finally {
+      axios.post = post;
+    }
+  };
+  const tipAccounts = () =>
+    rpcChain({} as Connection, "http://jito.invalid").tipAccounts();
+
+  it("asks the block engine for getTipAccounts and returns the list", async () => {
+    const calls: { url: string; method: string }[] = [];
+    const live = await withPost((url, body) => {
+      calls.push({ url, method: body.method });
+      return { status: 200, data: { result: ["tip-1", "tip-2"] } };
+    }, tipAccounts);
+    expect(live).to.deep.equal(["tip-1", "tip-2"]);
+    expect(calls).to.deep.equal([
+      { url: "http://jito.invalid/api/v1/bundles", method: "getTipAccounts" },
+    ]);
+  });
+
+  it("throws when the answer is not a list of accounts", async () => {
+    for (const reply of [
+      { status: 200, data: { result: "tip-1" } },
+      { status: 200, data: { result: ["tip-1", 2] } },
+      { status: 200, data: { error: { message: "busy" } } },
+      { status: 503, data: { result: ["tip-1"] } },
+      { status: 502, data: "Bad Gateway" },
+    ]) {
+      const thrown = await withPost(
+        () => reply,
+        () =>
+          tipAccounts().then(
+            () => null,
+            (e: Error) => e.message
+          )
+      );
+      expect(thrown, JSON.stringify(reply)).to.match(/^Jito HTTP \d+: /);
     }
   });
 });

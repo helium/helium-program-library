@@ -25,6 +25,7 @@ import {
   TransactionMessage,
   VersionedTransaction,
 } from "@solana/web3.js";
+import { getLeafAssetId } from "@metaplex-foundation/mpl-bubblegum";
 import bs58 from "bs58";
 import { expect } from "chai";
 import {
@@ -69,6 +70,7 @@ const check = (
     tables,
     splits: [],
     destinationMints: [],
+    rewardDestinations: [],
   });
 
 const ok = (v: RecipientVerdict) => expect(v).to.deep.equal({ kind: "ok" });
@@ -459,6 +461,7 @@ describe("checkRecipients", () => {
             tables: [],
             splits: [],
             destinationMints: [],
+            rewardDestinations: [],
           }
         ),
         "tx 2 ix 1 system transfer: the source pays an account that is not the destination"
@@ -588,6 +591,7 @@ describe("checkRecipients", () => {
             tables: [],
             splits: [],
             destinationMints: [mint.toBase58()],
+            rewardDestinations: [],
           }
         ),
         "tx 1 ix 3 token closeAccount: the rent goes to the fee payer for an account that must refund the destination"
@@ -909,6 +913,7 @@ describe("checkRecipients", () => {
             tables: [],
             splits: [],
             destinationMints: [],
+            rewardDestinations: [],
           }
         ),
         `tx 2 ix 1 ${otherDelegate}`
@@ -975,6 +980,87 @@ describe("checkRecipients", () => {
         check([otherIx("transfer")]),
         "tx 1 ix 1: bubblegum instruction 0102030405060708 is not allowed"
       );
+    });
+
+    describe("a hotspot whose rewards destination is the source", () => {
+      // The hotspot of the leaf with nonce 7, and its HNT recipient.
+      let asset: PublicKey;
+      let recipient: PublicKey;
+      before(async () => {
+        asset = await getLeafAssetId(tree, new BN(7));
+        recipient = recipientKey(HNT_LAZY_DISTRIBUTOR, asset)[0];
+      });
+      const move = transfer({ leaf_delegate: source });
+      // What the run read: the hotspot's rewards go to the given key.
+      const checkPaying = (
+        to: PublicKey,
+        instructions: TransactionInstruction[]
+      ) =>
+        checkRecipients([tx(instructions)], {
+          source,
+          destination,
+          feePayer,
+          tables: [],
+          splits: [],
+          destinationMints: [],
+          rewardDestinations: [
+            { asset: asset.toBase58(), destination: to.toBase58() },
+          ],
+        });
+      const notReset =
+        "bubblegum transfer: the hotspot's rewards destination is not reset";
+
+      it("refuses the transfer without a reset of the rewards destination", () => {
+        refused(checkPaying(source, [move]), `tx 1 ix 1 ${notReset}`);
+      });
+
+      it("takes the transfer with the reset of the hotspot's rewards destination", () => {
+        const resetOf = anchorIx("update_compression_destination_v0", {
+          recipient,
+          owner: source,
+          destination: PublicKey.default,
+        });
+        ok(checkPaying(source, [resetOf, move]));
+      });
+
+      it("refuses the transfer with the reset of another hotspot only", () => {
+        // The reset of the bubblegum tests names a recipient of no hotspot.
+        refused(checkPaying(source, [reset, move]), `tx 1 ix 2 ${notReset}`);
+      });
+
+      it("takes the transfer without a reset when the rewards go to another key", () => {
+        ok(checkPaying(stranger, [move]));
+        ok(checkPaying(destination, [move]));
+      });
+
+      it("takes the transfer with the close of the hotspot's welcome pack", () => {
+        // The close sets the default destination on the recipient it names.
+        ok(
+          checkPaying(source, [
+            anchorIx("close_welcome_pack_v0", { owner: source, recipient }),
+            move,
+          ])
+        );
+      });
+
+      it("refuses the transfer with the close of another hotspot's welcome pack", () => {
+        refused(
+          checkPaying(source, [
+            anchorIx("close_welcome_pack_v0", { owner: source }),
+            move,
+          ]),
+          `tx 1 ix 2 ${notReset}`
+        );
+      });
+
+      it("takes the transfer of another hotspot without a reset", () => {
+        ok(checkPaying(source, [transfer({ leaf_delegate: source }, 8)]));
+        ok(
+          checkPaying(source, [
+            transfer({ leaf_delegate: source, merkle_tree: key() }),
+          ])
+        );
+      });
     });
   });
 
@@ -1213,6 +1299,7 @@ describe("checkRecipients", () => {
         tables: [],
         splits: read,
         destinationMints: [],
+        rewardDestinations: [],
       });
     const at = "mini-fanout initialize_mini_fanout_v0";
     const otherShares = `${at}: the shares are not the shares of the closed mini fanout, with the destination for the source`;
@@ -1239,6 +1326,53 @@ describe("checkRecipients", () => {
       );
     });
 
+    it("takes the transfer of a hotspot that paid the source with its split replacement", async () => {
+      // The hotspot of the leaf with nonce 7. The run read its rewards
+      // destination as the source, and the response points it to the new
+      // mini fanout.
+      const tree = key();
+      const hotspot = await getLeafAssetId(tree, new BN(7));
+      const url = preTaskUrl(hotspot.toBase58());
+      ok(
+        checkRecipients(
+          [
+            tx([
+              close,
+              initIx(
+                args(newShares, hotspot.toBuffer(), {
+                  preTask: { remoteV0: { url, signer: ORACLE } },
+                })
+              ),
+              anchorIx("update_compression_destination_v0", {
+                recipient: recipientKey(HNT_LAZY_DISTRIBUTOR, hotspot)[0],
+                owner: source,
+                destination: fanout,
+              }),
+              leafIx("transfer", {
+                leaf_owner: source,
+                leaf_delegate: source,
+                new_leaf_owner: destination,
+                merkle_tree: tree,
+              }),
+            ]),
+          ],
+          {
+            source,
+            destination,
+            feePayer,
+            tables: [],
+            splits: [
+              { ...splits[0], asset: hotspot.toBase58(), preTaskUrl: url },
+            ],
+            destinationMints: [],
+            rewardDestinations: [
+              { asset: hotspot.toBase58(), destination: source.toBase58() },
+            ],
+          }
+        )
+      );
+    });
+
     it("refuses a close of a mini fanout that is not one of the source's splits", () => {
       refused(
         check([anchorIx("close_mini_fanout_v0", { owner: source })]),
@@ -1259,6 +1393,7 @@ describe("checkRecipients", () => {
           tables: [],
           splits: read,
           destinationMints: [],
+          rewardDestinations: [],
         }
       );
 
@@ -1389,6 +1524,7 @@ describe("checkRecipients", () => {
             tables: [],
             splits,
             destinationMints: [],
+            rewardDestinations: [],
           }
         )
       );
@@ -1611,6 +1747,7 @@ describe("checkRecipients", () => {
             tables: [],
             splits,
             destinationMints: [],
+            rewardDestinations: [],
           }
         )
       );
@@ -1774,6 +1911,7 @@ describe("checkRecipients", () => {
           tables: [],
           splits: [],
           destinationMints: [],
+          rewardDestinations: [],
         }
       );
       refused(v, "tx 1: lookup tables do not resolve");
@@ -1790,6 +1928,7 @@ describe("checkRecipients", () => {
           tables: [table([stranger], at)],
           splits: [],
           destinationMints: [],
+          rewardDestinations: [],
         }
       );
       refused(v, "tx 1: lookup tables do not resolve");

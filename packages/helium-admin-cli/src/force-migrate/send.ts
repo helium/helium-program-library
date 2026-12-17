@@ -21,6 +21,8 @@ export type SigStatus = {
 export type Chain = {
   /** Resolves to the bundle id Jito returns. */
   sendBundle(txs: string[]): Promise<string>;
+  /** The tip accounts Jito has now. */
+  tipAccounts(): Promise<string[]>;
   sendTransaction(tx: string): Promise<void>;
   signatureStatuses(sigs: string[]): Promise<SigStatus[]>;
   blockhashValid(blockhash: string): Promise<boolean>;
@@ -180,6 +182,28 @@ export const rpcChain = (
     if (r.status !== 200 || error)
       throw new Error(`Jito HTTP ${r.status}: ${error?.message ?? ""}`);
     return String((r.data as { result?: unknown }).result);
+  },
+  tipAccounts: async () => {
+    const r = await axios.post(
+      `${jitoUrl}/api/v1/bundles`,
+      { jsonrpc: "2.0", id: 1, method: "getTipAccounts", params: [] },
+      { validateStatus: () => true, timeout: 30_000 }
+    );
+    const data = r.data as
+      | { result?: unknown; error?: { message?: string } }
+      | undefined;
+    const result = data?.result;
+    if (
+      r.status !== 200 ||
+      !Array.isArray(result) ||
+      !result.every((k) => typeof k === "string")
+    )
+      throw new Error(
+        `Jito HTTP ${r.status}: ${
+          data?.error?.message ?? "no list of tip accounts"
+        }`
+      );
+    return result;
   },
   sendTransaction: async (tx) => {
     await connection.sendRawTransaction(Buffer.from(tx, "base64"), {

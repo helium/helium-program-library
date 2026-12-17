@@ -49,6 +49,7 @@ import {
   unpricedMovable,
   runCommit,
   StopFlag,
+  tipAccountsFault,
 } from "./force-migrate/commit";
 import { privyDestination } from "./force-migrate/destination";
 import { axiosHeaderHttp, ExpressClient } from "./force-migrate/express";
@@ -258,7 +259,7 @@ export async function run(args: any = process.argv) {
     commit: {
       type: "boolean",
       describe:
-        "Migrate: sign each Magic wallet's migrate txs through Express and send them. Needs the credentials in the environment",
+        "Migrate: sign each Magic wallet's migrate txs through Express and send them. Needs the credentials in the environment. Before the run, confirm that ORACLE_SIGNER and HPL_CRONS_TASK_QUEUE in the prod env of the endpoint are the values this CLI checks",
       default: false,
     },
     feePayer: {
@@ -668,6 +669,13 @@ type CommitArgs = {
  */
 const commit = async (a: CommitArgs): Promise<void> => {
   const chain = rpcChain(a.ctx.connection, a.jitoUrl);
+  const tipFault = await tipAccountsFault(chain);
+  if (tipFault) {
+    console.error(
+      `${tipFault} The run does not start: a tip to an account that is not in the CLI's list sends the wallet to the manual list.`
+    );
+    process.exit(1);
+  }
   if (!(await feePayerFunded(chain, a.feePayer, a.minFeePayerLamports))) {
     console.error(
       `Fee payer ${a.feePayer.toBase58()} holds less than the floor. Fund it first.`

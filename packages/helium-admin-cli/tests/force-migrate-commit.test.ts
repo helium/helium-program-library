@@ -36,6 +36,7 @@ import {
   unpricedMovable,
   runCommit,
   StopFlag,
+  tipAccountsFault,
 } from "../src/force-migrate/commit";
 import { Destination } from "../src/force-migrate/destination";
 import { Email, MagicWalletRow } from "../src/force-migrate/input";
@@ -154,6 +155,18 @@ const response = (
 
 type Wallet = { kp: Keypair; state: WalletOverview };
 
+// The eight tip accounts of Jito, in another order than the CLI's list.
+const liveTipAccounts = [
+  "3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT",
+  "DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL",
+  "ADuUkR4vqLUMWXxW9gh6D6L8pMSawimctcNZ5pGwDcEt",
+  "DfXygSm4jCyNCybVYYK6DwvWqjKee8pbDmJGcLWNDXjh",
+  "ADaUMid9yfUytqMBgopwjb2DTLSokTSzL1zt6iGPaS49",
+  "Cw8CFyM9FkoMi7K7Crf6HNQqf4uEMzpKw6QNghXLvLkY",
+  "HFqU5x63VTqvQss8hp11i4wVV8bD44PvwucfZ2bU7gRe",
+  "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5",
+];
+
 /** The whole outside world, faked. Sending a tx empties the wallet. */
 class World {
   wallets = new Map<string, Wallet>();
@@ -179,6 +192,7 @@ class World {
   prices: Map<string, Price> = prices;
   entityKeys: string[] = [];
   destinationMints: string[] = [];
+  tipAccounts = liveTipAccounts;
 
   add(state: WalletOverview, email = "a@x.io"): MagicWalletRow {
     const kp = Keypair.generate();
@@ -228,6 +242,7 @@ class World {
         ),
       blockhashValid: async () => false,
       lamports: async () => this.balance,
+      tipAccounts: async () => this.tipAccounts,
     };
   }
 
@@ -1075,6 +1090,59 @@ describe("runCommit", () => {
       });
     });
 
+    // The endpoint's last cron teardown group with a transfer of SOL:
+    // close_entity_claim_cron_v0 with the fee payer as payer, the destination
+    // as rent_refund and the source as user_authority.
+    const teardownTx = (source: PublicKey) => {
+      const tx = new VersionedTransaction(
+        new TransactionMessage({
+          payerKey: feePayer.publicKey,
+          recentBlockhash: blockhash,
+          instructions: [
+            SystemProgram.transfer({
+              fromPubkey: source,
+              toPubkey: destination,
+              lamports: 1,
+            }),
+            new TransactionInstruction({
+              programId: new PublicKey(
+                "hcrLPFgFUY6sCUKzqLWxXx5bntDiDCrAZVcrXfx9AHu"
+              ),
+              keys: [
+                {
+                  pubkey: feePayer.publicKey,
+                  isSigner: true,
+                  isWritable: true,
+                },
+                { pubkey: destination, isSigner: false, isWritable: true },
+                { pubkey: source, isSigner: true, isWritable: true },
+              ],
+              data: Buffer.from([224, 5, 69, 48, 156, 173, 52, 119]),
+            }),
+          ],
+        }).compileToV0Message()
+      );
+      tx.sign([feePayer]);
+      return Buffer.from(tx.serialize()).toString("base64");
+    };
+    const autoClaimRemoved =
+      "auto-claim removed for hotspots left on the source";
+
+    it("says that auto-claim is removed when a landed call closed the claim cron of a wallet with a hotspot left", async () => {
+      const world = new World();
+      const row = withHotspots(world, ["ek1"]);
+      world.replies(row.magicWallet, () =>
+        response([teardownTx(row.magicWallet)], {
+          manualHotspots: [{ entityKey: "ek1", reason: tooLarge }],
+        })
+      );
+      const { counts } = await run(world, [row]);
+      expect(counts.manual).to.equal(1);
+      expect(world.manual.map((m) => m.reason)).to.deep.equal([
+        `leftovers: 1 endpoint-manual; ek1: ${tooLarge}; ${autoClaimRemoved}`,
+      ]);
+    });
+
     it("ends a wallet whose hotspots left are all for a manual migration at the first settle read", async () => {
       const world = new World();
       const row = withHotspots(world, ["ek1"]);
@@ -1114,6 +1182,21 @@ describe("runCommit", () => {
       );
       expect(world.manual.map((m) => m.reason)).to.deep.equal([
         `leftovers: 1 endpoint-manual; ek1: ${tooLarge}`,
+      ]);
+    });
+
+    it("says that auto-claim is removed on the manual row when round 2 leaves work", async () => {
+      const world = new World();
+      const row = withHotspots(world, ["ek1"], { tokens: [hnt(10)] });
+      const reply = () =>
+        response([teardownTx(row.magicWallet)], {
+          manualHotspots: [{ entityKey: "ek1", reason: tooLarge }],
+        });
+      world.replies(row.magicWallet, reply, reply);
+      const { counts } = await run(world, [row]);
+      expect(counts.failed).to.equal(1);
+      expect(world.manual.map((m) => m.reason)).to.deep.equal([
+        `leftovers: 1 endpoint-manual; ek1: ${tooLarge}; ${autoClaimRemoved}`,
       ]);
     });
 
@@ -1669,6 +1752,41 @@ describe("bundle id", () => {
     await run(world, [row]);
     const bundle = world.events.find((e) => e.event === "bundle");
     expect(bundle).to.include({ outcome: "landed", bundleId: "bundle-1" });
+  });
+});
+
+describe("tipAccountsFault", () => {
+  it("finds no fault when Jito has the tip accounts of the CLI's list", async () => {
+    expect(await tipAccountsFault(new World().chain())).to.equal(null);
+  });
+
+  it("names the accounts that are in one list only", async () => {
+    const world = new World();
+    const added = Keypair.generate().publicKey.toBase58();
+    world.tipAccounts = [...liveTipAccounts.slice(1), added];
+    expect(await tipAccountsFault(world.chain())).to.equal(
+      `Jito tip accounts differ from the CLI's list. Jito only: ${added}. CLI only: 3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT.`
+    );
+  });
+
+  it("finds a fault when the read of the tip accounts fails", async () => {
+    const chain = {
+      ...new World().chain(),
+      tipAccounts: async () => {
+        throw new Error("Jito HTTP 503: no list of tip accounts");
+      },
+    };
+    expect(await tipAccountsFault(chain)).to.equal(
+      "Jito tip accounts: Jito HTTP 503: no list of tip accounts"
+    );
+  });
+
+  it("finds a fault when Jito has fewer tip accounts than the CLI's list", async () => {
+    const world = new World();
+    world.tipAccounts = liveTipAccounts.slice(0, 7);
+    expect(await tipAccountsFault(world.chain())).to.equal(
+      "Jito tip accounts differ from the CLI's list. Jito only: none. CLI only: 96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5."
+    );
   });
 });
 

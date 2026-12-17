@@ -28,6 +28,7 @@ import { ORACLE_SIGNER } from "../create-common-lut";
 import {
   HNT_LAZY_DISTRIBUTOR,
   preTaskUrl,
+  RewardDestination,
   SplitHolding,
   SplitShare,
 } from "./overview";
@@ -59,6 +60,12 @@ export type RecipientContext = {
    * response. The destination paid that rent: the fee payer has no refund.
    */
   destinationMints: string[];
+  /**
+   * Where the source's hotspots send their HNT rewards, as read on chain. It
+   * has only the hotspots with a destination that is not the default and not
+   * a mini fanout.
+   */
+  rewardDestinations: Pick<RewardDestination, "asset" | "destination">[];
 };
 
 export type RecipientVerdict =
@@ -709,7 +716,38 @@ export const checkRecipients = (
 };
 
 const REMOVE_ENTITY_FROM_CRON = "remove_entity_from_cron_v0";
+const CLOSE_ENTITY_CLAIM_CRON = "close_entity_claim_cron_v0";
 const UPDATE_COMPRESSION_DESTINATION = "update_compression_destination_v0";
+const BUBBLEGUM_TRANSFER = "transfer";
+const CLOSE_WELCOME_PACK = "close_welcome_pack_v0";
+// Accounts of close_welcome_pack_v0: 10 recipient.
+const WELCOME_PACK_RECIPIENT = 10;
+
+/**
+ * A response that passed checkRecipients takes down claim automation of the
+ * source: it removes a claim from the cron, or it closes the cron.
+ */
+export const carriesCronTeardown = (
+  txs: VersionedTransaction[],
+  tables: AddressLookupTableAccount[]
+): boolean =>
+  txs.some((tx) =>
+    instructionsOf(tx, tables)?.some(
+      (ix) =>
+        isKnown(
+          ix,
+          HPL_CRONS_PROGRAM_ID,
+          REMOVE_ENTITY_FROM_CRON,
+          removeEntityFromCron
+        ) ||
+        isKnown(
+          ix,
+          HPL_CRONS_PROGRAM_ID,
+          CLOSE_ENTITY_CLAIM_CRON,
+          closeEntityClaimCron
+        )
+    )
+  );
 
 /** A system transfer from the source to the destination. */
 const isSourceToDestination = (ix: Instruction | undefined, ctx: Context) =>
@@ -722,10 +760,27 @@ const isSourceToDestination = (ix: Instruction | undefined, ctx: Context) =>
   ix.keys[1].equals(ctx.destination);
 
 /**
+ * The hotspot a Bubblegum transfer moves: the address Bubblegum derives from
+ * the tree and the nonce of the leaf. The instruction has passed its rule, so
+ * the leaf arguments are there.
+ */
+const assetOf = ({ keys, data }: Instruction): PublicKey =>
+  PublicKey.findProgramAddressSync(
+    [
+      Buffer.from("asset"),
+      keys[4].toBuffer(),
+      data.subarray(LEAF_NONCE_AT, LEAF_NONCE_AT + 8),
+    ],
+    BUBBLEGUM_PROGRAM_ID
+  )[0];
+
+/**
  * The rules that read more than one instruction. A cron removal refunds the
  * source, so the next instruction must send that rent on to the destination.
- * A closed mini fanout must be a split of the source, and the response must
- * create its replacement and point the hotspot's rewards to it.
+ * A hotspot that sends its rewards to the source must not keep that
+ * destination when it moves. A closed mini fanout must be a split of the
+ * source, and the response must create its replacement and point the
+ * hotspot's rewards to it.
  */
 const setFault = (
   resolved: Instruction[][],
@@ -747,6 +802,39 @@ const setFault = (
         return refused(
           `${at} hpl-crons ${REMOVE_ENTITY_FROM_CRON}: the cron rent is not forwarded to the destination`
         );
+      if (
+        isKnown(ix, BUBBLEGUM_PROGRAM_ID, BUBBLEGUM_TRANSFER, bubblegumTransfer)
+      ) {
+        const asset = assetOf(ix);
+        const paysSource = ctx.rewardDestinations.some(
+          (d) =>
+            d.asset === asset.toBase58() &&
+            d.destination === ctx.source.toBase58()
+        );
+        const recipient = recipientKey(HNT_LAZY_DISTRIBUTOR, asset)[0];
+        // The rule of the update takes only the default key or the new mini
+        // fanout of the hotspot as the destination. The close of a welcome
+        // pack sets the default key on the recipient it names: the endpoint
+        // builds no other reset for a hotspot in a pack.
+        const reset = all.some(
+          (u) =>
+            (isKnown(
+              u,
+              LAZY_DISTRIBUTOR_PROGRAM_ID,
+              UPDATE_COMPRESSION_DESTINATION,
+              updateCompressionDestination
+            ) &&
+              u.keys[0].equals(recipient)) ||
+            (isKnown(u, WELCOME_PACK_PROGRAM_ID, CLOSE_WELCOME_PACK, {
+              accounts: WELCOME_PACK_RECIPIENT + 1,
+            }) &&
+              u.keys[WELCOME_PACK_RECIPIENT].equals(recipient))
+        );
+        if (paysSource && !reset)
+          return refused(
+            `${at} bubblegum ${BUBBLEGUM_TRANSFER}: the hotspot's rewards destination is not reset`
+          );
+      }
       if (
         !isKnown(ix, MINI_FANOUT_PROGRAM_ID, CLOSE_MINI_FANOUT, { accounts: 2 })
       )

@@ -28,7 +28,12 @@ import { mintsToMove, movableTokens } from "./fees";
 import { MagicWalletRow } from "./input";
 import { WalletOverview } from "./overview";
 import { Prices } from "./prices";
-import { checkRecipients, lookupTableKeys } from "./recipients";
+import {
+  carriesCronTeardown,
+  checkRecipients,
+  JITO_TIP_ACCOUNTS,
+  lookupTableKeys,
+} from "./recipients";
 import { RunEvent, WalletOutcome } from "./runlog";
 import {
   Chain,
@@ -469,6 +474,13 @@ export const migrateWallet = async (
   // left for a manual migration, by entity key, and its warnings.
   const manualHotspots = new Map<string, string>();
   const warnings = new Set<string>();
+  // A landed call took down claim automation of the source. The endpoint
+  // takes down all of it, also for the hotspots it leaves on the source.
+  let cronTeardown = false;
+  const withTeardownNote = (rest: string) =>
+    cronTeardown
+      ? `${rest}; auto-claim removed for hotspots left on the source`
+      : rest;
 
   // Round 2 picks up value that reached the source after round 1 built its
   // calls, such as rent refunded by a fanout close. It starts from a fresh
@@ -571,6 +583,7 @@ export const migrateWallet = async (
           tables,
           splits: current.overview.splits,
           destinationMints,
+          rewardDestinations: current.overview.rewardDestinations,
         });
         if (recipients.kind === "refused")
           return manual(`recipient: ${recipients.reason}`, destStr);
@@ -626,6 +639,7 @@ export const migrateWallet = async (
           hasMore,
         });
         if (outcome.kind !== "landed") return fail(`send ${outcome.kind}`);
+        cronTeardown ||= carriesCronTeardown(decoded.txs, tables);
       }
 
       if (!hasMore) break;
@@ -707,7 +721,7 @@ export const migrateWallet = async (
             deps.minUsd,
             solMovable(after)
           );
-          if (rest && !others) return manual(rest, destStr);
+          if (rest && !others) return manual(withTeardownNote(rest), destStr);
         }
       }
       if (read >= deps.settleReads) {
@@ -727,7 +741,11 @@ export const migrateWallet = async (
               }))
             );
           if (rest)
-            deps.manual({ line: row.line, owner: ownerStr, reason: rest });
+            deps.manual({
+              line: row.line,
+              owner: ownerStr,
+              reason: withTeardownNote(rest),
+            });
           return fail(
             listed.length > 0
               ? `work left after the last call; manual: ${listed.join(", ")}`
@@ -740,6 +758,30 @@ export const migrateWallet = async (
       await deps.sleep(deps.settleMs);
     }
   }
+};
+
+/**
+ * Why a run must not start: the tip accounts Jito has now are not the tip
+ * accounts the recipient check takes. Null when the two sets are the same.
+ */
+export const tipAccountsFault = async (
+  chain: Chain
+): Promise<string | null> => {
+  let live: string[];
+  try {
+    live = await chain.tipAccounts();
+  } catch (e) {
+    return `Jito tip accounts: ${short(e)}`;
+  }
+  const known = JITO_TIP_ACCOUNTS.map((k) => k.toBase58());
+  const jitoOnly = live.filter((k) => !known.includes(k));
+  const cliOnly = known.filter((k) => !live.includes(k));
+  const list = (keys: string[]) => keys.join(", ") || "none";
+  return jitoOnly.length === 0 && cliOnly.length === 0
+    ? null
+    : `Jito tip accounts differ from the CLI's list. Jito only: ${list(
+        jitoOnly
+      )}. CLI only: ${list(cliOnly)}.`;
 };
 
 /** Groups rows by email, in input order. */
