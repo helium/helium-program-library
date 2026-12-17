@@ -4,6 +4,7 @@ import {
   TokenAmountInputSchema,
   TokenAmountOutputSchema,
   HeliumPublicKeySchema,
+  PublicKeySchema,
   WalletAddressSchema,
   TransactionMetadataSchema,
 } from "./common";
@@ -18,6 +19,8 @@ export const MigrateInputSchema = z.object({
   // Malformed mints/amounts must fail validation as BAD_REQUEST — the handler
   // feeds them straight into new PublicKey()/BigInt(), which would 500.
   tokens: z.array(TokenAmountInputSchema).default([]),
+  // MPL Core assets that the source wallet owns, by asset address.
+  coreAssets: z.array(PublicKeySchema).default([]),
 });
 
 export const MigrateTransactionItemSchema = z.object({
