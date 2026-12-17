@@ -1200,6 +1200,63 @@ describe("runCommit", () => {
       ]);
     });
 
+    describe("a manual row after a landed cron teardown", () => {
+      const next = { tokens: [{ mint: HNT, amount: "1" }] };
+      /** Call 1 lands the teardown. Call 2 answers with `second`. */
+      const afterTeardown = async (
+        second: (source: PublicKey) => string,
+        over: Partial<World> = {}
+      ) => {
+        const world = Object.assign(new World(), over);
+        const row = withHotspots(world, ["ek1"], { tokens: [hnt(10)] });
+        const src = row.magicWallet;
+        world.replies(
+          src,
+          () => response([teardownTx(src)], { next }),
+          () => response([second(src)])
+        );
+        const { counts } = await run(world, [row]);
+        expect(counts.manual).to.equal(1);
+        expect(world.sent).to.have.length(1);
+        return world.manual.map((m) => m.reason);
+      };
+
+      it("says that auto-claim is removed when a later call fails the vet", async () => {
+        expect(
+          await afterTeardown((src) => endpointTx(src, Keypair.generate()))
+        ).to.deep.equal([`vet fee-payer; ${autoClaimRemoved}`]);
+      });
+
+      it("says that auto-claim is removed when a later call names a lookup table that is not on chain", async () => {
+        const missing = new AddressLookupTableAccount({
+          key: Keypair.generate().publicKey,
+          state: {
+            deactivationSlot: BigInt("18446744073709551615"),
+            lastExtendedSlot: 0,
+            lastExtendedSlotStartIndex: 0,
+            authority: undefined,
+            addresses: [destination],
+          },
+        });
+        expect(
+          await afterTeardown((src) =>
+            endpointTx(src, feePayer, destination, [missing])
+          )
+        ).to.deep.equal([
+          `recipient: lookup table ${missing.key.toBase58()} not found; ${autoClaimRemoved}`,
+        ]);
+      });
+
+      it("says that auto-claim is removed when a later call pays another account", async () => {
+        const thief = Keypair.generate().publicKey;
+        expect(
+          await afterTeardown((src) => endpointTx(src, feePayer, thief))
+        ).to.deep.equal([
+          `recipient: tx 1 ix 1 system transfer: the source pays an account that is not the destination; ${autoClaimRemoved}`,
+        ]);
+      });
+    });
+
     it("counts a listed hotspot from each call of the chain", async () => {
       const world = new World();
       world.landOnSend = false;

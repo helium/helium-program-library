@@ -552,7 +552,7 @@ export const migrateWallet = async (
       if (decoded.txs.length > 0) {
         for (const tx of decoded.txs) {
           const vet = vetTx(tx, deps.feePayer, owner);
-          if (vet) return manual(`vet ${vet}`, destStr);
+          if (vet) return manual(withTeardownNote(`vet ${vet}`), destStr);
         }
         // Every instruction must pay an account of this migration.
         const tables: AddressLookupTableAccount[] = [];
@@ -565,7 +565,9 @@ export const migrateWallet = async (
           }
           if (!table)
             return manual(
-              `recipient: lookup table ${key.toBase58()} not found`,
+              withTeardownNote(
+                `recipient: lookup table ${key.toBase58()} not found`
+              ),
               destStr
             );
           tables.push(table);
@@ -586,7 +588,10 @@ export const migrateWallet = async (
           rewardDestinations: current.overview.rewardDestinations,
         });
         if (recipients.kind === "refused")
-          return manual(`recipient: ${recipients.reason}`, destStr);
+          return manual(
+            withTeardownNote(`recipient: ${recipients.reason}`),
+            destStr
+          );
         if (
           !(await feePayerFunded(
             deps.chain,
