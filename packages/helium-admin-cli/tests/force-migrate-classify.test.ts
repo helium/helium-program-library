@@ -1,6 +1,7 @@
 import { HNT_MINT, DC_MINT } from "@helium/spl-utils";
 import { BN } from "@anchor-lang/core";
 import { Keypair, LAMPORTS_PER_SOL } from "@solana/web3.js";
+import axios from "axios";
 import { expect } from "chai";
 import {
   classifyWallet,
@@ -18,7 +19,11 @@ import {
   TokenHolding,
   WalletOverview,
 } from "../src/force-migrate/overview";
-import { Price, PriceCache } from "../src/force-migrate/prices";
+import {
+  jupiterPriceFetcher,
+  Price,
+  PriceCache,
+} from "../src/force-migrate/prices";
 import {
   csvField,
   EDGE_CASES_HEADER,
@@ -647,6 +652,40 @@ describe("classifyWallet, movable value", () => {
       edge
     );
     expect(c.status).to.equal("already-migrated");
+  });
+
+  it("sums movable happy-path tokens below minUsd each", () => {
+    const c = classifyWallet(
+      wallet({
+        tokens: [token(HNT_MINT.toBase58(), 0.3), token(USDC_MINT, 0.6)],
+      }),
+      prices,
+      opts
+    );
+    expect(c.status).to.equal("happy-path");
+  });
+});
+
+describe("jupiterPriceFetcher", () => {
+  it("reads a usdPrice of 0 as no price", async () => {
+    const get = axios.get;
+    axios.get = (async () => ({
+      status: 200,
+      data: {
+        [HNT_MINT.toBase58()]: { usdPrice: 0, liquidity: 1e6 },
+        [USDC_MINT]: { usdPrice: 1, liquidity: 1e9 },
+      },
+    })) as typeof axios.get;
+    try {
+      const fetched = await jupiterPriceFetcher("http://jupiter.invalid")([
+        HNT_MINT.toBase58(),
+        USDC_MINT,
+      ]);
+      expect(fetched.has(HNT_MINT.toBase58())).to.equal(false);
+      expect(fetched.get(USDC_MINT)?.usd).to.equal(1);
+    } finally {
+      axios.get = get;
+    }
   });
 });
 

@@ -7,6 +7,7 @@ import {
   createAssociatedTokenAccountIdempotentInstruction,
   createAssociatedTokenAccountInstruction,
   createCloseAccountInstruction,
+  createHarvestWithheldTokensToMintInstruction,
   createRecoverNestedInstruction,
   createSetAuthorityInstruction,
   createTransferCheckedInstruction,
@@ -15,6 +16,7 @@ import {
   AuthorityType,
   getAssociatedTokenAddressSync,
   NATIVE_MINT,
+  NATIVE_MINT_2022,
   TOKEN_2022_PROGRAM_ID,
 } from "@solana/spl-token";
 import {
@@ -499,6 +501,14 @@ describe("checkRecipients", () => {
       );
     });
 
+    it("refuses SOL from a sender that is not the source or the fee payer", () => {
+      for (const to of [destination, JITO_TIP_ACCOUNTS[0]])
+        refused(
+          check([sol(stranger, to)]),
+          "tx 1 ix 1 system transfer: the sender is not the source or the fee payer"
+        );
+    });
+
     it("refuses a system instruction that is not a transfer", () => {
       refused(
         check([
@@ -884,6 +894,49 @@ describe("checkRecipients", () => {
           check([create(), close(feePayer, account)]),
           `tx 1 ix 2 ${why}`
         );
+    });
+
+    it("takes a harvest of the source account's withheld fees before the close", () => {
+      ok(
+        check([
+          create(),
+          transfer(destAta),
+          createHarvestWithheldTokensToMintInstruction(
+            mint,
+            [sourceAta],
+            TOKEN_2022_PROGRAM_ID
+          ),
+          close(feePayer),
+        ])
+      );
+    });
+
+    it("refuses a harvest of an account that is not the source's token account", () => {
+      for (const accounts of [[ata(stranger)], [sourceAta, ata(stranger)]])
+        refused(
+          check([
+            createHarvestWithheldTokensToMintInstruction(
+              mint,
+              accounts,
+              TOKEN_2022_PROGRAM_ID
+            ),
+          ]),
+          "tx 1 ix 1 token-2022 harvestWithheldTokensToMint: an account is not the source's token account for the mint"
+        );
+    });
+
+    it("refuses a Token-2022 wrapped SOL close that refunds the fee payer", () => {
+      const create2022 = createAssociatedTokenAccountIdempotentInstruction(
+        feePayer,
+        ata(destination, NATIVE_MINT_2022),
+        destination,
+        NATIVE_MINT_2022,
+        TOKEN_2022_PROGRAM_ID
+      );
+      refused(
+        check([create2022, close(feePayer, ata(source, NATIVE_MINT_2022))]),
+        "tx 1 ix 2 token-2022 closeAccount: the rent goes to the fee payer for an account that must refund the destination"
+      );
     });
 
     it("refuses a fee payer refund when the destination had the token account before", () => {

@@ -85,6 +85,22 @@ describe("parseMagicWalletCsv", () => {
     expect(rejected).to.deep.equal([{ line: 2, reason: "no email" }]);
   });
 
+  it("rejects a row with too few or too many columns and keeps the rest", () => {
+    const { rows, rejected } = parseMagicWalletCsv(
+      csv(
+        `x@example.com,X,${a}`,
+        `y@example.com,Y,${a},1,extra`,
+        `z@example.com,Z,${b},1`
+      )
+    );
+
+    expect(rows.map((r) => r.magicWallet.toBase58())).to.deep.equal([b]);
+    expect(rejected).to.deep.equal([
+      { line: 2, reason: "column-count" },
+      { line: 3, reason: "column-count" },
+    ]);
+  });
+
   it("refuses a file without the required columns", () => {
     expect(() => parseMagicWalletCsv("email,tier\nx@example.com,1")).to.throw(
       "magic_wallet_addresses"

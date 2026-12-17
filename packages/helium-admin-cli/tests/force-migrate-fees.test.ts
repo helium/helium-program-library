@@ -6,6 +6,7 @@ import {
   addTally,
   ASSUMPTIONS,
   ATA_SPACE,
+  TOKEN_2022_ATA_SPACE,
   emptyTally,
   FeeInputs,
   FeeRun,
@@ -384,6 +385,7 @@ describe("walletCost", () => {
       inputs
     );
     expect(t.tokenGroups).to.equal(1);
+    expect(t.rentCreated).to.equal(rent(TOKEN_2022_ATA_SPACE));
   });
 
   it("moves only associated, unfrozen, nonzero, listed tokens", () => {

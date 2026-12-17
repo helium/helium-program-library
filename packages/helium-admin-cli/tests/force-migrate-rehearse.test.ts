@@ -821,9 +821,10 @@ describe("rehearseWallet", () => {
     });
 
     it("reports a failed chain read", async () => {
-      const boom = async () => {
-        throw new Error("503 from https://rpc.example/?api-key=SECRET");
-      };
+      const boom = () =>
+        Promise.reject(
+          new Error("503 from https://rpc.example/?api-key=SECRET")
+        );
       const reason = "503 from https://rpc.example/?api-key=REDACTED";
       const existing = wallet(funded(), {
         kind: "existing",

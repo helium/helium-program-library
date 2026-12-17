@@ -145,6 +145,7 @@ const response = (
     next?: Record<string, unknown>;
     warnings?: unknown;
     manualHotspots?: unknown;
+    manualAssets?: unknown;
   } = {}
 ): HttpResponse => ({
   status: 200,
@@ -159,6 +160,7 @@ const response = (
     estimatedSolFee: { amount: "10000" },
     warnings: opts.warnings,
     manualHotspots: opts.manualHotspots,
+    manualAssets: opts.manualAssets,
     hasMore: opts.next !== undefined,
     nextParams: opts.next,
   },
@@ -975,6 +977,29 @@ describe("runCommit", () => {
     expect(world.sent).to.deep.equal([]);
   });
 
+  it("stops the run when the renewed session fails auth at sign too", async () => {
+    const world = new World();
+    const row = world.add(funded());
+    world.replies(row.magicWallet, () =>
+      response([endpointTx(row.magicWallet)])
+    );
+    const base = world.deps();
+    let sessions = 0;
+    const { counts, stop } = await run(world, [row], {
+      express: {
+        session: async (email: string, expected: PublicKey) => {
+          sessions++;
+          return base.express.session(email, expected);
+        },
+        signTx: async () => ({ kind: "auth", step: "sign", status: 401 }),
+      },
+    });
+    expect(sessions).to.equal(2);
+    expect(stop.reason).to.equal("express auth at sign");
+    expect(counts.skipped).to.equal(1);
+    expect(world.sent).to.deep.equal([]);
+  });
+
   it("fails a wallet whose send expired, keeping the signatures", async () => {
     const world = new World();
     world.landOnSend = false;
@@ -1306,6 +1331,18 @@ describe("runCommit", () => {
         expect(world.sent).to.have.length(1);
         return world.manual.map((m) => m.reason);
       };
+
+      it("says that auto-claim is removed when a later call fails", async () => {
+        const world = new World();
+        const row = withHotspots(world, ["ek1"], { tokens: [hnt(10)] });
+        const src = row.magicWallet;
+        world.replies(src, () => response([teardownTx(src)], { next }));
+        const { counts } = await run(world, [row]);
+        expect(counts.failed).to.equal(1);
+        expect(world.walletEvents()[0].reason).to.equal(
+          `migrate: no reply queued; ${autoClaimRemoved}`
+        );
+      });
 
       it("says that auto-claim is removed when a later call fails the vet", async () => {
         expect(
@@ -1656,18 +1693,17 @@ describe("wrapped SOL", () => {
 
   it("cannot value wrapped SOL without a SOL price", () => {
     const overview = { ...empty(), tokens: [wsol(5 * LAMPORTS_PER_SOL)] };
-    expect(() => unpricedMovable(overview, new Map())).to.throw(
-      "no SOL price"
-    );
+    expect(() => unpricedMovable(overview, new Map())).to.throw("no SOL price");
   });
 
   it("lists a wrapped SOL account that is not the wallet's ATA as a leftover", async () => {
     const world = new World();
     const row = world.add({
       ...empty(),
-      tokens: [wsol(5 * LAMPORTS_PER_SOL), wsol(LAMPORTS_PER_SOL)].map(
-        (t) => ({ ...t, associated: false })
-      ),
+      tokens: [wsol(5 * LAMPORTS_PER_SOL), wsol(LAMPORTS_PER_SOL)].map((t) => ({
+        ...t,
+        associated: false,
+      })),
     });
     const { counts } = await run(world, [row]);
     expect(counts.manual).to.equal(1);
@@ -2024,5 +2060,107 @@ describe("dryRunClassification", () => {
     expect(() =>
       dryRunClassification(overview, new Map(), { minUsd: 0 })
     ).to.throw("SOL has no price");
+  });
+});
+
+describe("assets the endpoint skipped", () => {
+  const hook = { id: HNT, kind: "token", reason: "transfer hook" };
+
+  it("ends a wallet whose only leftover is a listed token as manual", async () => {
+    const world = new World();
+    world.landOnSend = false;
+    const row = world.add({ ...empty(), tokens: [hnt(10)] });
+    const reply = () => response([], { manualAssets: [hook] });
+    world.replies(row.magicWallet, reply, reply);
+    const { counts } = await run(world, [row]);
+    expect(counts.manual).to.equal(1);
+    expect(counts.failed).to.equal(0);
+    expect(world.manual).to.have.length(1);
+    expect(world.manual[0].reason).to.include(`${HNT}: transfer hook`);
+  });
+
+  it("does not ask again for a listed token on the next call", async () => {
+    const world = new World();
+    world.landOnSend = false;
+    const row = world.add({ ...empty(), tokens: [hnt(10)] });
+    const reply = () => response([], { manualAssets: [hook] });
+    world.replies(row.magicWallet, reply, reply);
+    await run(world, [row]);
+    expect(world.bodies).to.have.length(2);
+    expect(world.bodies[0].tokens.map((t: any) => t.mint)).to.include(HNT);
+    expect(world.bodies[1].tokens.map((t: any) => t.mint)).to.not.include(HNT);
+  });
+
+  it("fails a response whose manualAssets is malformed", async () => {
+    const world = new World();
+    const row = world.add(funded());
+    world.replies(row.magicWallet, () =>
+      response([], { manualAssets: [{ id: HNT }] })
+    );
+    const { counts } = await run(world, [row]);
+    expect(counts.failed).to.equal(1);
+    expect(world.walletEvents()[0].reason).to.equal("response: manualAssets");
+  });
+});
+
+describe("SOL in a nonce account", () => {
+  const locked = (): WalletOverview => ({
+    ...empty(),
+    lamports: LAMPORTS_PER_SOL as Lamports,
+    solLocked: true,
+  });
+
+  it("is not pending work and is a leftover", () => {
+    const o = locked();
+    const c = classifyWallet(o, prices, { minUsd: 1 });
+    expect(pendingWork(o, c, 1)).to.equal(false);
+    expect(leftovers(o, c, false)).to.include("sol-in-nonce-account");
+  });
+
+  it("puts the wallet on the manual list without a migrate call", async () => {
+    const world = new World();
+    const row = world.add(locked());
+    const { counts } = await run(world, [row]);
+    expect(counts.manual).to.equal(1);
+    expect(world.bodies).to.deep.equal([]);
+    expect(world.manual[0].reason).to.include("sol-in-nonce-account");
+  });
+
+  it("leaves the SOL entry out of the request", () => {
+    const body = migrateRequest(
+      {
+        owner: Keypair.generate().publicKey.toBase58(),
+        overview: { ...locked(), tokens: [hnt(10)] },
+        moveMints: new Set([SOL_MINT, HNT]),
+        shape: "tokens",
+      },
+      [],
+      Keypair.generate().publicKey
+    );
+    expect(body.tokens.map((t) => t.mint)).to.deep.equal([HNT]);
+  });
+});
+
+describe("migrateRequest entry cap", () => {
+  it("sends at most 100 tokens and 100 Core assets", () => {
+    const tokens = Array.from({ length: 101 }, () =>
+      hnt(1, { mint: Keypair.generate().publicKey.toBase58() })
+    );
+    const body = migrateRequest(
+      {
+        owner: Keypair.generate().publicKey.toBase58(),
+        overview: {
+          ...empty(),
+          tokens,
+          assets: Array.from({ length: 101 }, () => coreAsset()),
+        },
+        moveMints: new Set(tokens.map((t) => t.mint)),
+        shape: "tokens",
+      },
+      [],
+      Keypair.generate().publicKey
+    );
+    expect(body.tokens).to.have.length(100);
+    expect(body.coreAssets).to.have.length(100);
   });
 });

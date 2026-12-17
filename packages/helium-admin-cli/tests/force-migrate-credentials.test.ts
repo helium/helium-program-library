@@ -8,8 +8,8 @@ import {
 } from "../src/force-migrate/credentials";
 
 const serviceAccount = {
-  project_id: "helium-mobile",
-  client_email: "sa@helium-mobile.iam.gserviceaccount.com",
+  project_id: "example-project",
+  client_email: "sa@example-project.iam.gserviceaccount.com",
   private_key: "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n",
 };
 
@@ -35,7 +35,7 @@ describe("parseCommitCredentials", () => {
     expect(result.kind).to.equal("ok");
     if (result.kind !== "ok") return;
     expect(result.credentials.express.serviceAccount).to.deep.equal({
-      projectId: "helium-mobile",
+      projectId: "example-project",
       clientEmail: serviceAccount.client_email,
       privateKey: serviceAccount.private_key,
     });
