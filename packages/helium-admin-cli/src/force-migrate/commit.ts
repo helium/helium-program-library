@@ -243,7 +243,7 @@ export const dryRunReading = (
 };
 
 /** pendingWork, plus any movable happy-path token without a price. */
-const pending = (a: Assessment, minUsd: number, solMovable = true) =>
+export const pending = (a: Assessment, minUsd: number, solMovable = true) =>
   a.unpriced.length > 0 ||
   pendingWork(a.overview, a.classification, minUsd, solMovable);
 
@@ -318,7 +318,7 @@ const nothingToMove = (
     : { outcome: "already-migrated", destination };
 };
 
-type Decoded =
+export type Decoded =
   | {
       kind: "ok";
       txs: VersionedTransaction[];
@@ -342,7 +342,7 @@ const parseManualHotspots = (raw: unknown): ManualHotspot[] | null => {
 };
 
 /** Decodes a response and picks its route from the tip metadata. */
-const decode = (data: MigrateResponse): Decoded => {
+export const decode = (data: MigrateResponse): Decoded => {
   const warnings = Array.isArray(data.warnings)
     ? data.warnings.filter((w) => typeof w === "string")
     : [];

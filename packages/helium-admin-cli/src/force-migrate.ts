@@ -53,6 +53,17 @@ import {
   commitPreflight,
 } from "./force-migrate/commit";
 import { privyDestination } from "./force-migrate/destination";
+import {
+  REHEARSE_HEADER,
+  rehearseCsvLine,
+  RehearseDeps,
+  rehearseFlagsFault,
+  RehearseStop,
+  RehearseSummary,
+  rehearseWallet,
+  RehearseWallet,
+  rpcSimulate,
+} from "./force-migrate/rehearse";
 import { axiosHeaderHttp, ExpressClient } from "./force-migrate/express";
 import { RunLog } from "./force-migrate/runlog";
 import {
@@ -204,6 +215,32 @@ const livePriority = async (url: string): Promise<PriorityPrices> => {
   return { base, stress };
 };
 
+/** The live dependencies of --rehearse. Not one of them signs or sends. */
+const rehearseDeps = (a: {
+  connection: Connection;
+  feePayer: PublicKey;
+  apiUrl: CommitApiUrl;
+  minUsd: number;
+  zeroByteRentLamports: number;
+  callsPerHour: number;
+  maxCallsPerWallet: number;
+}): RehearseDeps => ({
+  feePayer: a.feePayer,
+  maxCallsPerWallet: a.maxCallsPerWallet,
+  minUsd: a.minUsd,
+  zeroByteRentLamports: a.zeroByteRentLamports,
+  standIn: () => Keypair.generate().publicKey,
+  entityKeys: (owner) => fetchEntityKeys(axiosHttp, a.apiUrl, owner),
+  lamports: (key) => a.connection.getBalance(key),
+  destinationMints: (destination) =>
+    worldWalletMints(a.connection, destination.toBase58()),
+  migrate: (body) => axiosHttp.post(`${a.apiUrl}/migration/migrate`, body),
+  lookupTable: (key) =>
+    a.connection.getAddressLookupTable(key).then((r) => r.value),
+  simulate: rpcSimulate(a.connection),
+  pacer: new Pacer(a.callsPerHour, Date.now, sleep),
+});
+
 export async function run(args: any = process.argv) {
   const yarg = yargs(args).options({
     url: {
@@ -252,7 +289,7 @@ export async function run(args: any = process.argv) {
     concurrency: {
       type: "number",
       describe:
-        "Magic wallets read in parallel; with --commit, emails migrated in parallel. Default 20, or 5 with --commit",
+        "Magic wallets read in parallel; with --rehearse, also rehearsed in parallel; with --commit, emails migrated in parallel. Default 20, or 5 with --commit",
     },
     calibrate: {
       type: "number",
@@ -262,7 +299,7 @@ export async function run(args: any = process.argv) {
     apiUrl: {
       type: "string",
       describe:
-        "blockchain-api base URL for --calibrate and --commit. --commit takes only the origin of the default",
+        "blockchain-api base URL for --calibrate, --rehearse and --commit. --rehearse and --commit take only the origin of the default",
       default: DEFAULT_API_URL,
     },
     commit: {
@@ -271,10 +308,16 @@ export async function run(args: any = process.argv) {
         "Migrate: sign each Magic wallet's migrate txs through Express and send them. Needs the credentials in the environment. Before the run, confirm that ORACLE_SIGNER and HPL_CRONS_TASK_QUEUE in the prod env of the endpoint are the values this CLI checks",
       default: false,
     },
+    rehearse: {
+      type: "boolean",
+      describe:
+        "After the read of each wallet that has work, ask the migrate endpoint for its transactions, run the checks of --commit on them and simulate them. Nothing is signed or sent, and Privy is only read. A wallet without a World wallet is rehearsed to a stand-in key. Needs --feePayer. Does not mix with --commit or --calibrate",
+      default: false,
+    },
     feePayer: {
       type: "string",
       describe:
-        "With --commit: the fee payer the migrate endpoint must use. A tx with any other fee payer is not signed",
+        "With --commit or --rehearse: the fee payer the migrate endpoint must use. With --commit, a tx with any other fee payer is not signed",
     },
     minFeePayerSol: {
       type: "number",
@@ -284,13 +327,13 @@ export async function run(args: any = process.argv) {
     callsPerHour: {
       type: "number",
       describe:
-        "With --commit: migrate calls an hour across all workers. Keep it below the endpoint's per-IP limit",
+        "With --commit or --rehearse: migrate calls an hour across all workers. Keep it below the endpoint's per-IP limit",
       default: 55,
     },
     maxCallsPerWallet: {
       type: "number",
       describe:
-        "With --commit: migrate calls per wallet per run. Keep it below the endpoint's per-pair limit of 30",
+        "With --commit or --rehearse: migrate calls per wallet per run. Keep it below the endpoint's per-pair limit of 30",
       default: 25,
     },
     jitoUrl: {
@@ -301,6 +344,11 @@ export async function run(args: any = process.argv) {
   });
   const argv = await yarg.argv;
 
+  const rehearseFault = rehearseFlagsFault(argv);
+  if (rehearseFault) {
+    console.error(rehearseFault);
+    process.exit(1);
+  }
   let credentials: CommitCredentials | null = null;
   let feePayer: PublicKey | null = null;
   let apiUrl: CommitApiUrl | null = null;
@@ -315,19 +363,23 @@ export async function run(args: any = process.argv) {
       process.exit(1);
     }
     credentials = parsedCredentials.credentials;
+  }
+  if (argv.commit || argv.rehearse) {
+    const flag = argv.commit ? "--commit" : "--rehearse";
     try {
       feePayer = new PublicKey(argv.feePayer ?? "");
     } catch {
       console.error(
-        "--commit needs --feePayer, the migrate endpoint's fee payer."
+        `${flag} needs --feePayer, the migrate endpoint's fee payer.`
       );
       process.exit(1);
     }
-    // The run signs what this host builds: no other origin.
+    // The run signs what this host builds: no other origin. A rehearsal
+    // takes the same lock, so it rehearses the host of the real run.
     apiUrl = commitApiUrl(argv.apiUrl);
     if (!apiUrl) {
       console.error(
-        `--commit takes only an --apiUrl on ${new URL(DEFAULT_API_URL).origin}.`
+        `${flag} takes only an --apiUrl on ${new URL(DEFAULT_API_URL).origin}.`
       );
       process.exit(1);
     }
@@ -490,6 +542,24 @@ export async function run(args: any = process.argv) {
       process.exit(1);
     }
   };
+  const rehearsal =
+    argv.rehearse && feePayer && apiUrl
+      ? {
+          deps: rehearseDeps({
+            connection: provider.connection,
+            feePayer,
+            apiUrl,
+            minUsd: argv.minUsd,
+            zeroByteRentLamports: rent(0),
+            callsPerHour: argv.callsPerHour,
+            maxCallsPerWallet: argv.maxCallsPerWallet,
+          }),
+          stop: new RehearseStop(),
+          summary: new RehearseSummary(),
+          out: fs.createWriteStream(path.join(outDir, "rehearse.csv")),
+        }
+      : null;
+  rehearsal?.out.write(REHEARSE_HEADER);
   let solUsd = 0;
   const summary = new RunSummary();
   const out = fs.createWriteStream(path.join(outDir, "wallets.jsonl"));
@@ -510,6 +580,7 @@ export async function run(args: any = process.argv) {
       reports.flatMap((r) => ("overview" in r ? mintsToPrice(r.overview) : []))
     );
     solUsd = known.get(SOL_MINT)?.usd ?? solUsd;
+    const toRehearse: RehearseWallet[] = [];
     for (const report of reports) {
       const privyResult = privyResults.get(report.email);
       const row: ReportRow =
@@ -552,6 +623,38 @@ export async function run(args: any = process.argv) {
         edgeCases.write(edgeCaseCsvLine(row));
       }
       out.write(JSON.stringify(row) + "\n");
+      if (
+        rehearsal &&
+        "overview" in report &&
+        "classification" in row &&
+        row.classification.status !== "already-migrated"
+      ) {
+        toRehearse.push({
+          line: report.line,
+          owner: new PublicKey(report.magicWallet),
+          // The wallet as the commit run assesses it.
+          assessment: {
+            overview: report.overview,
+            classification: classifyWallet(report.overview, known, {
+              minUsd: argv.minUsd,
+              edgeUsd: argv.edgeUsd,
+            }),
+            unpriced: unpricedMovable(report.overview, known),
+          },
+          privy: privyResult,
+        });
+      }
+    }
+    if (rehearsal) {
+      const rehearsed = await Promise.all(
+        toRehearse.map((w) =>
+          rehearseWallet(rehearsal.deps, rehearsal.stop, w)
+        )
+      );
+      for (const r of rehearsed) {
+        rehearsal.out.write(rehearseCsvLine(r));
+        rehearsal.summary.add(r);
+      }
     }
     done += reports.length;
     console.error(
@@ -559,7 +662,9 @@ export async function run(args: any = process.argv) {
     );
   }
   await Promise.all(
-    [out, edgeCases].map((s) => new Promise((resolve) => s.end(resolve)))
+    [out, edgeCases, ...(rehearsal ? [rehearsal.out] : [])].map(
+      (s) => new Promise((resolve) => s.end(resolve))
+    )
   );
   fs.writeFileSync(
     path.join(outDir, "summary.md"),
@@ -568,7 +673,7 @@ export async function run(args: any = process.argv) {
       minUsd: argv.minUsd,
       edgeUsd: argv.edgeUsd,
       minLiquidity: argv.minLiquidity,
-    })
+    }) + (rehearsal ? `\n${rehearsal.summary.render()}` : "")
   );
   fs.writeFileSync(
     path.join(outDir, "fees.md"),
@@ -590,6 +695,9 @@ export async function run(args: any = process.argv) {
     );
   }
 
+  if (rehearsal?.stop.reason) {
+    console.error(`The rehearsal stopped early: ${rehearsal.stop.reason}.`);
+  }
   console.log(
     `Read ${done} Magic wallets (${summary.errors} failed, ${summary.byStatus["edge-case"]} edge cases), rejected ${rejected.length} input rows. Report: ${outDir}`
   );
