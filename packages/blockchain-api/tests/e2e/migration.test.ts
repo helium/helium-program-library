@@ -1,23 +1,56 @@
+import { createServer } from "http";
+import type { AddressInfo } from "net";
 import {
   Connection,
   Keypair,
   LAMPORTS_PER_SOL,
   PublicKey,
+  sendAndConfirmTransaction,
+  SystemProgram,
+  Transaction,
+  VersionedTransaction,
 } from "@solana/web3.js";
 import {
   createAssociatedTokenAccountIdempotent,
+  createInitializeMintInstruction,
+  createInitializeTransferFeeConfigInstruction,
   createMint,
+  createSyncNativeInstruction,
+  ExtensionType,
   getAccount,
   getAssociatedTokenAddressSync,
+  getMintLen,
   mintTo,
   NATIVE_MINT,
+  TOKEN_2022_PROGRAM_ID,
   TOKEN_PROGRAM_ID,
+  transferChecked,
 } from "@solana/spl-token";
 import { AnchorProvider } from "@anchor-lang/core";
 import { init as initWelcomePack } from "@helium/welcome-pack-sdk";
+import {
+  cronJobKey,
+  cronJobNameMappingKey,
+  PROGRAM_ID as CRON_PROGRAM_ID,
+} from "@helium/cron-sdk";
+import {
+  entityCronAuthorityKey,
+  PROGRAM_ID as HPL_CRONS_PROGRAM_ID,
+} from "@helium/hpl-crons-sdk";
+import { PROGRAM_ID as LAZY_DISTRIBUTOR_PROGRAM_ID } from "@helium/lazy-distributor-sdk";
+import {
+  createDelegateInstruction,
+  delegateInstructionDiscriminator,
+  PROGRAM_ID as BUBBLEGUM_PROGRAM_ID,
+  transferInstructionDiscriminator,
+} from "@metaplex-foundation/mpl-bubblegum";
+import {
+  SPL_ACCOUNT_COMPRESSION_PROGRAM_ID,
+  SPL_NOOP_PROGRAM_ID,
+} from "@solana/spl-account-compression";
 import { positionKey } from "@helium/voter-stake-registry-sdk";
 import { delegatedPositionKey } from "@helium/helium-sub-daos-sdk";
-import { MOBILE_MINT } from "@helium/spl-utils";
+import { MOBILE_MINT, proofArgsAndAccounts } from "@helium/spl-utils";
 import { expect } from "chai";
 import { after, before, describe, it } from "mocha";
 import { applyMinimalServerEnv } from "./helpers/env";
@@ -25,6 +58,7 @@ import { ensureServer, rpcUrl, stopServer } from "./helpers/server";
 import {
   ensureSurfpool,
   getSurfpoolRpcUrl,
+  setSurfnetAccount,
   stopSurfpool,
 } from "./helpers/surfpool";
 import {
@@ -34,6 +68,8 @@ import {
   setTokenAccount,
 } from "./helpers/wallet";
 import { TOKEN_MINTS } from "../../src/lib/constants/tokens";
+import { ENTITY_CLAIM_CRON_NAME } from "../../src/lib/utils/automation-helpers";
+import { MPL_CORE_PROGRAM_ID } from "../../src/server/api/routers/migration/procedures/helpers/core-asset-transfer";
 import { createORPCClient, createSafeClient } from "@orpc/client";
 import { RPCLink } from "@orpc/client/fetch";
 import type { appRouter } from "@/server/api";
@@ -41,6 +77,7 @@ import type { RouterClient } from "@orpc/server";
 import { ORPCError } from "@orpc/server";
 import {
   TEST_HOTSPOT_ENTITY_KEY,
+  TEST_HOTSPOT_ASSET_ID,
   TEST_HOTSPOT_2_ENTITY_KEY,
   TEST_HOTSPOT_2_ASSET_ID,
   HNT_LAZY_DISTRIBUTOR_ADDRESS,
@@ -53,11 +90,66 @@ import {
   getPrograms,
   getSeasonBoundedProxyExpirationTime,
 } from "./helpers/governance";
-import { signAndSubmitTransactionData } from "./helpers/tx";
+import {
+  sendAndConfirmInstructions,
+  signAndSubmitTransactionData,
+} from "./helpers/tx";
 import type { TestCtx } from "./helpers/context";
 import fs from "fs";
 import os from "os";
 import path from "path";
+
+/**
+ * A pass-through DAS endpoint that can name another leaf delegate for an asset.
+ * The API server reads the leaf delegate from DAS only, and DAS reports
+ * mainnet, so a leaf that a test changes on surfpool gets its delegate here.
+ */
+const startDasProxy = async (upstream: string) => {
+  const leafDelegates = new Map<string, string>();
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => (body += chunk));
+    req.on("end", async () => {
+      try {
+        const answer = await fetch(upstream, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body,
+        });
+        const request = JSON.parse(body);
+        const delegate =
+          request.method === "getAsset"
+            ? leafDelegates.get(request.params.id)
+            : undefined;
+        res.writeHead(answer.status, { "content-type": "application/json" });
+        if (!delegate) {
+          res.end(await answer.text());
+          return;
+        }
+        const { result, ...rest } = await answer.json();
+        res.end(
+          JSON.stringify({
+            ...rest,
+            result: {
+              ...result,
+              ownership: { ...result.ownership, delegated: true, delegate },
+            },
+          })
+        );
+      } catch (err) {
+        res.writeHead(502, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: String(err) }));
+      }
+    });
+  });
+
+  await new Promise<void>((resolve) =>
+    server.listen(0, "127.0.0.1", () => resolve())
+  );
+  const { port } = server.address() as AddressInfo;
+
+  return { leafDelegates, server, upstream, url: `http://127.0.0.1:${port}` };
+};
 
 describe("migration", () => {
   let payer: Keypair;
@@ -69,9 +161,21 @@ describe("migration", () => {
     typeof createSafeClient<RouterClient<typeof appRouter>>
   >;
   let ctx: TestCtx;
+  let das: Awaited<ReturnType<typeof startDasProxy>>;
   // Captured by the delegated/proxied-position test for the dust-attack test:
   // an existing account owned by the VSR program (the HNT registrar).
   let vsrRegistrar: PublicKey | undefined;
+
+  // The program of each top-level instruction, in order. A program id is
+  // always a static key, so no lookup table is read.
+  const programOrder = (serializedTransaction: string): string[] => {
+    const { message } = VersionedTransaction.deserialize(
+      Buffer.from(serializedTransaction, "base64")
+    );
+    return message.compiledInstructions.map((ix) =>
+      message.staticAccountKeys[ix.programIdIndex].toBase58()
+    );
+  };
 
   before(async () => {
     applyMinimalServerEnv();
@@ -94,6 +198,15 @@ describe("migration", () => {
     const keyPath = path.join(os.tmpdir(), "migration-test-fee-payer.json");
     fs.writeFileSync(keyPath, JSON.stringify(Array.from(feePayer.secretKey)));
     process.env.FEE_PAYER_WALLET_PATH = keyPath;
+
+    // The server reads DAS through the proxy. Set before ensureServer too.
+    if (!process.env.ASSET_ENDPOINT) {
+      throw new Error(
+        "ASSET_ENDPOINT is not set. You need to set it to a DAS capable mainnet endpoint."
+      );
+    }
+    das = await startDasProxy(process.env.ASSET_ENDPOINT);
+    process.env.ASSET_ENDPOINT = das.url;
 
     await ensureSurfpool();
     await ensureServer();
@@ -120,8 +233,29 @@ describe("migration", () => {
 
   after(async () => {
     await stopServer();
+    if (das) {
+      // The later test files read the real endpoint.
+      process.env.ASSET_ENDPOINT = das.upstream;
+      das.server.closeAllConnections?.();
+      das.server.close();
+    }
     await stopSurfpool();
   });
+
+  // Writes the recipient account only: the Merkle tree keeps its state.
+  const setRewardsDestination = async (rewardsDestination: string) =>
+    signAndSubmitTransactionData(
+      connection,
+      (
+        await client.hotspots.updateRewardsDestination({
+          walletAddress: payer.publicKey.toBase58(),
+          hotspotPubkey: TEST_HOTSPOT_ENTITY_KEY,
+          destination: rewardsDestination,
+          lazyDistributors: [HNT_LAZY_DISTRIBUTOR_ADDRESS],
+        })
+      ).transactionData,
+      payer
+    );
 
   it("allows a wallet not on any allowlist to migrate", async () => {
     const randomWallet = Keypair.generate();
@@ -300,6 +434,262 @@ describe("migration", () => {
     expect(result.warnings!.some((w) => w.includes("frozen"))).to.equal(true);
   });
 
+  // A Token-2022 mint with 6 decimals and a 4% transfer fee. The payer is its
+  // mint authority.
+  const createTransferFeeMint = async (): Promise<PublicKey> => {
+    const mint = Keypair.generate();
+    const space = getMintLen([ExtensionType.TransferFeeConfig]);
+    await sendAndConfirmTransaction(
+      connection,
+      new Transaction().add(
+        SystemProgram.createAccount({
+          fromPubkey: payer.publicKey,
+          newAccountPubkey: mint.publicKey,
+          space,
+          lamports: await connection.getMinimumBalanceForRentExemption(space),
+          programId: TOKEN_2022_PROGRAM_ID,
+        }),
+        createInitializeTransferFeeConfigInstruction(
+          mint.publicKey,
+          payer.publicKey,
+          payer.publicKey,
+          400,
+          BigInt(1_000_000_000),
+          TOKEN_2022_PROGRAM_ID
+        ),
+        createInitializeMintInstruction(
+          mint.publicKey,
+          6,
+          payer.publicKey,
+          null,
+          TOKEN_2022_PROGRAM_ID
+        )
+      ),
+      [payer, mint]
+    );
+    return mint.publicKey;
+  };
+
+  it("migrates a Token-2022 balance, less its transfer fee, and closes the source account", async () => {
+    const feeSource = Keypair.generate();
+    const feeDestination = Keypair.generate();
+    const mint = await createTransferFeeMint();
+    const sourceAta = await createAssociatedTokenAccountIdempotent(
+      connection,
+      payer,
+      mint,
+      feeSource.publicKey,
+      undefined,
+      TOKEN_2022_PROGRAM_ID
+    );
+    await mintTo(
+      connection,
+      payer,
+      mint,
+      sourceAta,
+      payer,
+      1_000_000,
+      [],
+      undefined,
+      TOKEN_2022_PROGRAM_ID
+    );
+
+    const result = await client.migration.migrate({
+      sourceWallet: feeSource.publicKey.toBase58(),
+      destinationWallet: feeDestination.publicKey.toBase58(),
+      hotspots: [],
+      tokens: [{ mint: mint.toBase58(), amount: "0" }],
+    });
+
+    await signAndSubmitTransactionData(
+      connection,
+      result.transactionData,
+      feeSource
+    );
+
+    // The mint keeps 4% of the 1,000,000 that the source sends.
+    const received = await getAccount(
+      connection,
+      getAssociatedTokenAddressSync(
+        mint,
+        feeDestination.publicKey,
+        true,
+        TOKEN_2022_PROGRAM_ID
+      ),
+      undefined,
+      TOKEN_2022_PROGRAM_ID
+    );
+    expect(received.amount).to.equal(BigInt(960_000));
+    expect(await connection.getAccountInfo(sourceAta)).to.equal(null);
+  });
+
+  it("harvests the withheld fees of a Token-2022 source account to the mint and closes it", async () => {
+    const withheldSource = Keypair.generate();
+    const withheldDestination = Keypair.generate();
+    const mint = await createTransferFeeMint();
+    const ataOf = (owner: PublicKey) =>
+      createAssociatedTokenAccountIdempotent(
+        connection,
+        payer,
+        mint,
+        owner,
+        undefined,
+        TOKEN_2022_PROGRAM_ID
+      );
+    const payerAta = await ataOf(payer.publicKey);
+    const sourceAta = await ataOf(withheldSource.publicKey);
+    await mintTo(
+      connection,
+      payer,
+      mint,
+      payerAta,
+      payer,
+      1_000_000,
+      [],
+      undefined,
+      TOKEN_2022_PROGRAM_ID
+    );
+    // A transfer into the source account: it gets 960,000 and the program
+    // withholds the 40,000 fee in it.
+    await transferChecked(
+      connection,
+      payer,
+      payerAta,
+      mint,
+      sourceAta,
+      payer,
+      1_000_000,
+      6,
+      [],
+      undefined,
+      TOKEN_2022_PROGRAM_ID
+    );
+
+    const result = await client.migration.migrate({
+      sourceWallet: withheldSource.publicKey.toBase58(),
+      destinationWallet: withheldDestination.publicKey.toBase58(),
+      hotspots: [],
+      tokens: [{ mint: mint.toBase58(), amount: "0" }],
+    });
+
+    await signAndSubmitTransactionData(
+      connection,
+      result.transactionData,
+      withheldSource
+    );
+
+    // The mint keeps 4% of the 960,000 that the source sends.
+    const received = await getAccount(
+      connection,
+      getAssociatedTokenAddressSync(
+        mint,
+        withheldDestination.publicKey,
+        true,
+        TOKEN_2022_PROGRAM_ID
+      ),
+      undefined,
+      TOKEN_2022_PROGRAM_ID
+    );
+    expect(received.amount).to.equal(BigInt(921_600));
+    expect(received.owner.equals(withheldDestination.publicKey)).to.equal(true);
+    expect(await connection.getAccountInfo(sourceAta)).to.equal(null);
+  });
+
+  it("migrates an MPL Core asset to the destination", async () => {
+    const assetSource = Keypair.generate();
+    const assetDestination = Keypair.generate();
+    const asset = Keypair.generate().publicKey;
+    const text = (value: string) => {
+      const length = Buffer.alloc(4);
+      length.writeUInt32LE(Buffer.byteLength(value));
+      return Buffer.concat([length, Buffer.from(value)]);
+    };
+    // An AssetV1 account as the program stores it, with no collection and no
+    // plugin: key, owner, update authority (an address), name, uri, and no
+    // sequence number.
+    const data = Buffer.concat([
+      Buffer.from([1]),
+      assetSource.publicKey.toBuffer(),
+      Buffer.from([1]),
+      payer.publicKey.toBuffer(),
+      text("Migration test asset"),
+      text("https://example.com/asset.json"),
+      Buffer.from([0]),
+    ]);
+    await setSurfnetAccount(asset, {
+      data,
+      owner: MPL_CORE_PROGRAM_ID,
+      lamports: await connection.getMinimumBalanceForRentExemption(data.length),
+    });
+
+    const result = await client.migration.migrate({
+      sourceWallet: assetSource.publicKey.toBase58(),
+      destinationWallet: assetDestination.publicKey.toBase58(),
+      hotspots: [],
+      tokens: [],
+      coreAssets: [asset.toBase58()],
+    });
+
+    expect(
+      result.transactionData.transactions.length,
+      (result.warnings ?? []).join("; ")
+    ).to.equal(1);
+
+    await signAndSubmitTransactionData(
+      connection,
+      result.transactionData,
+      assetSource
+    );
+
+    const moved = await connection.getAccountInfo(asset);
+    expect(new PublicKey(moved!.data.subarray(1, 33)).toBase58()).to.equal(
+      assetDestination.publicKey.toBase58()
+    );
+  });
+
+  it("unwraps the wrapped SOL of the source and moves it as SOL", async () => {
+    const wrappedSource = Keypair.generate();
+    const wrappedDestination = Keypair.generate();
+    await ensureFunds(wrappedSource.publicKey, 0.1 * LAMPORTS_PER_SOL);
+    const wrappedSolAta = await createAssociatedTokenAccountIdempotent(
+      connection,
+      payer,
+      NATIVE_MINT,
+      wrappedSource.publicKey
+    );
+    await sendAndConfirmInstructions(connection, payer, [
+      SystemProgram.transfer({
+        fromPubkey: payer.publicKey,
+        toPubkey: wrappedSolAta,
+        lamports: 5_000_000,
+      }),
+      createSyncNativeInstruction(wrappedSolAta),
+    ]);
+    const nativeLamports = await connection.getBalance(wrappedSource.publicKey);
+    // The wrapped 5,000,000 lamports and the rent of the token account.
+    const wrappedAccountLamports = await connection.getBalance(wrappedSolAta);
+    expect(wrappedAccountLamports).to.be.greaterThan(5_000_000);
+
+    const result = await client.migration.migrate({
+      sourceWallet: wrappedSource.publicKey.toBase58(),
+      destinationWallet: wrappedDestination.publicKey.toBase58(),
+      hotspots: [],
+      tokens: [{ mint: TOKEN_MINTS.WSOL, amount: String(nativeLamports) }],
+    });
+
+    await signAndSubmitTransactionData(
+      connection,
+      result.transactionData,
+      wrappedSource
+    );
+
+    expect(await connection.getAccountInfo(wrappedSolAta)).to.equal(null);
+    expect(await connection.getBalance(wrappedSource.publicKey)).to.equal(0);
+    expect(await connection.getBalance(wrappedDestination.publicKey)).to.equal(
+      nativeLamports + wrappedAccountLamports
+    );
+  });
+
   it("rate limits repeated migrations for the same wallet pair", async () => {
     const prev = process.env.MIGRATION_RATE_LIMIT_PER_PAIR;
     process.env.MIGRATION_RATE_LIMIT_PER_PAIR = "2";
@@ -409,8 +799,8 @@ describe("migration", () => {
   });
 
   it("skips an unsupported mint with a warning instead of failing", async () => {
-    // A pubkey with no account behind it makes getMint throw — the endpoint
-    // must skip it (same path as token-2022 mints), not 500.
+    // A pubkey with no account behind it is not a mint — the endpoint must
+    // skip it, not 500.
     const bogusMint = Keypair.generate().publicKey.toBase58();
 
     const result = await client.migration.migrate({
@@ -497,9 +887,8 @@ describe("migration", () => {
 
     // Snapshot PositionV0 state — the transfer must not alter it
     const { vsrProgram } = await getPrograms(ctx);
-    const positionBefore = await vsrProgram.account.positionV0.fetch(
-      positionPubkey
-    );
+    const positionBefore =
+      await vsrProgram.account.positionV0.fetch(positionPubkey);
 
     // No hotspots/tokens requested — positions are discovered server-side
     const result = await client.migration.migrate({
@@ -539,9 +928,8 @@ describe("migration", () => {
     expect(sourceClosed).to.equal(true);
 
     // PositionV0 account state is unchanged
-    const positionAfter = await vsrProgram.account.positionV0.fetch(
-      positionPubkey
-    );
+    const positionAfter =
+      await vsrProgram.account.positionV0.fetch(positionPubkey);
     expect(positionAfter.registrar.toBase58()).to.equal(
       positionBefore.registrar.toBase58()
     );
@@ -598,9 +986,8 @@ describe("migration", () => {
     );
 
     // Capture a real VSR-owned account for the dust-attack test below
-    const positionAcc = await vsrProgram.account.positionV0.fetch(
-      positionPubkey
-    );
+    const positionAcc =
+      await vsrProgram.account.positionV0.fetch(positionPubkey);
     vsrRegistrar = positionAcc.registrar;
 
     const result = await client.migration.migrate({
@@ -703,6 +1090,78 @@ describe("migration", () => {
     );
     const destBalance = (await getAccount(connection, destAta)).amount;
     expect(Number(destBalance)).to.equal(1_000_000);
+  });
+
+  it("closes the source wallet's claim cron and refunds the destination", async () => {
+    // Fresh wallets: the suite's destination also receives the Jito tips.
+    const source = Keypair.generate();
+    const cronDestination = Keypair.generate();
+    await ensureFunds(source.publicKey, 1 * LAMPORTS_PER_SOL);
+    const sourceWallet = source.publicKey.toBase58();
+
+    const setup = await client.hotspots.createWalletClaimAutomation({
+      walletAddress: sourceWallet,
+      schedule: "0 0 0 * * *",
+      duration: 5,
+    });
+    await signAndSubmitTransactionData(
+      connection,
+      setup.transactionData,
+      source
+    );
+
+    const cronAuthority = entityCronAuthorityKey(source.publicKey)[0];
+    const cronJob = cronJobKey(cronAuthority, 0)[0];
+    const cronJobLamports = await connection.getBalance(cronJob);
+    expect(cronJobLamports).to.be.greaterThan(0);
+    const nameMappingLamports = await connection.getBalance(
+      cronJobNameMappingKey(cronAuthority, ENTITY_CLAIM_CRON_NAME)[0]
+    );
+    // CronJobTransactionV0 holds the cron job after the discriminator and id.
+    const cronTxLamports = (
+      await connection.getProgramAccounts(CRON_PROGRAM_ID, {
+        filters: [{ memcmp: { offset: 8 + 4, bytes: cronJob.toBase58() } }],
+      })
+    ).reduce((sum, { account }) => sum + account.lamports, 0);
+    const destinationBefore = await connection.getBalance(
+      cronDestination.publicKey
+    );
+    const sourceBefore = await connection.getBalance(source.publicKey);
+
+    const result = await client.migration.migrate({
+      sourceWallet,
+      destinationWallet: cronDestination.publicKey.toBase58(),
+      hotspots: [],
+      tokens: [],
+    });
+
+    // The wallet holds nothing else, so the teardown is the only work.
+    const teardownTxs = result.transactionData.transactions.filter(
+      (t: any) => t.metadata?.type !== "jito_tip"
+    );
+    expect(teardownTxs.length).to.equal(1);
+    expect(teardownTxs[0].metadata?.signers).to.deep.equal(["source"]);
+    expect(programOrder(teardownTxs[0].serializedTransaction)).to.include(
+      HPL_CRONS_PROGRAM_ID.toBase58()
+    );
+    expect(result.hasMore).to.equal(false);
+
+    await signAndSubmitTransactionData(
+      connection,
+      result.transactionData,
+      source
+    );
+
+    // The cron is closed, and its rent and crank funding are at the
+    // destination wallet. The source only forwards the cron transaction rent.
+    expect(await connection.getAccountInfo(cronJob)).to.equal(null);
+    expect(
+      (await connection.getBalance(cronDestination.publicKey)) -
+        destinationBefore
+    ).to.equal(cronJobLamports + nameMappingLamports + cronTxLamports);
+    expect(await connection.getBalance(source.publicKey)).to.equal(
+      sourceBefore
+    );
   });
 
   it("migrates hotspot in welcome pack (closes pack and transfers)", async () => {
@@ -809,6 +1268,157 @@ describe("migration", () => {
     expect(txData.metadata?.signers).to.deep.equal(["source"]);
 
     // Don't submit — the next test creates a split then does the actual transfer
+  });
+
+  it("resets a rewards destination on the source wallet before the hotspot moves", async () => {
+    await ensureNoContract(ctx, TEST_HOTSPOT_ENTITY_KEY);
+    const walletAddress = payer.publicKey.toBase58();
+
+    await setRewardsDestination(walletAddress);
+    try {
+      const result = await client.migration.migrate({
+        sourceWallet: walletAddress,
+        destinationWallet: destination.publicKey.toBase58(),
+        hotspots: [TEST_HOTSPOT_ENTITY_KEY],
+        tokens: [],
+      });
+
+      // The reset is in the transfer's transaction and runs before it.
+      const transferTx = result.transactionData.transactions.find((t: any) =>
+        programOrder(t.serializedTransaction).includes(
+          BUBBLEGUM_PROGRAM_ID.toBase58()
+        )
+      );
+      expect(transferTx).to.not.equal(undefined);
+      const programs = programOrder(transferTx!.serializedTransaction);
+      const resetIndex = programs.indexOf(
+        LAZY_DISTRIBUTOR_PROGRAM_ID.toBase58()
+      );
+      expect(resetIndex).to.be.greaterThan(-1);
+      expect(resetIndex).to.be.lessThan(
+        programs.indexOf(BUBBLEGUM_PROGRAM_ID.toBase58())
+      );
+
+      // Don't submit: the next test needs the hotspot on the source wallet. A
+      // simulation runs the reset and the transfer without a state change.
+      const simulation = await connection.simulateTransaction(
+        VersionedTransaction.deserialize(
+          Buffer.from(transferTx!.serializedTransaction, "base64")
+        ),
+        { sigVerify: false }
+      );
+      expect(simulation.value.err).to.equal(null);
+    } finally {
+      // Put the default destination back for the next test.
+      await setRewardsDestination(PublicKey.default.toBase58());
+    }
+  });
+
+  it("makes the source wallet the leaf delegate before the reset when another wallet is the delegate", async () => {
+    await ensureNoContract(ctx, TEST_HOTSPOT_ENTITY_KEY);
+    const walletAddress = payer.publicKey.toBase58();
+    const foreignDelegate = Keypair.generate().publicKey;
+
+    const { args, accounts, remainingAccounts } = await proofArgsAndAccounts({
+      connection,
+      assetId: new PublicKey(TEST_HOTSPOT_ASSET_ID),
+      assetEndpoint: das.upstream,
+    });
+    // Each change is in the tree's change log, so the DAS root and proof stay
+    // valid for the next one.
+    const setLeafDelegate = (
+      previousLeafDelegate: PublicKey,
+      newLeafDelegate: PublicKey
+    ) =>
+      sendAndConfirmInstructions(connection, payer, [
+        createDelegateInstruction(
+          {
+            treeAuthority: PublicKey.findProgramAddressSync(
+              [accounts.merkleTree.toBuffer()],
+              BUBBLEGUM_PROGRAM_ID
+            )[0],
+            leafOwner: payer.publicKey,
+            previousLeafDelegate,
+            newLeafDelegate,
+            merkleTree: accounts.merkleTree,
+            logWrapper: SPL_NOOP_PROGRAM_ID,
+            compressionProgram: SPL_ACCOUNT_COMPRESSION_PROGRAM_ID,
+            anchorRemainingAccounts: remainingAccounts,
+          },
+          { ...args, nonce: args.index }
+        ),
+      ]);
+
+    // The lazy distributor takes this write while the source is the delegate.
+    await setRewardsDestination(walletAddress);
+    try {
+      await setLeafDelegate(payer.publicKey, foreignDelegate);
+      try {
+        das.leafDelegates.set(
+          TEST_HOTSPOT_ASSET_ID,
+          foreignDelegate.toBase58()
+        );
+
+        const result = await client.migration.migrate({
+          sourceWallet: walletAddress,
+          destinationWallet: destination.publicKey.toBase58(),
+          hotspots: [TEST_HOTSPOT_ENTITY_KEY],
+          tokens: [],
+        });
+
+        // The group fits one transaction, so the call leaves no hotspot out.
+        expect(result.manualHotspots).to.equal(undefined);
+
+        const transferTx = result.transactionData.transactions.find((t: any) =>
+          programOrder(t.serializedTransaction).includes(
+            BUBBLEGUM_PROGRAM_ID.toBase58()
+          )
+        );
+        expect(transferTx).to.not.equal(undefined);
+        const tx = VersionedTransaction.deserialize(
+          Buffer.from(transferTx!.serializedTransaction, "base64")
+        );
+
+        // The delegate change, the reset and the transfer are in one
+        // transaction, in that order.
+        const hotspotIxs = tx.message.compiledInstructions
+          .map((ix) => ({
+            program: tx.message.staticAccountKeys[ix.programIdIndex],
+            discriminator: Array.from(ix.data.subarray(0, 8)),
+          }))
+          .filter(
+            ({ program }) =>
+              program.equals(BUBBLEGUM_PROGRAM_ID) ||
+              program.equals(LAZY_DISTRIBUTOR_PROGRAM_ID)
+          );
+        expect(
+          hotspotIxs.map(({ program }) => program.toBase58())
+        ).to.deep.equal([
+          BUBBLEGUM_PROGRAM_ID.toBase58(),
+          LAZY_DISTRIBUTOR_PROGRAM_ID.toBase58(),
+          BUBBLEGUM_PROGRAM_ID.toBase58(),
+        ]);
+        expect(hotspotIxs[0].discriminator).to.deep.equal(
+          delegateInstructionDiscriminator
+        );
+        expect(hotspotIxs[2].discriminator).to.deep.equal(
+          transferInstructionDiscriminator
+        );
+
+        // Don't submit: the next test needs the hotspot on the source wallet.
+        // A simulation runs the three instructions on the changed leaf.
+        const simulation = await connection.simulateTransaction(tx, {
+          sigVerify: false,
+        });
+        expect(simulation.value.err).to.equal(null);
+      } finally {
+        das.leafDelegates.clear();
+        await setLeafDelegate(foreignDelegate, payer.publicKey);
+      }
+    } finally {
+      // Put the default destination back for the next test.
+      await setRewardsDestination(PublicKey.default.toBase58());
+    }
   });
 
   // IMPORTANT: This test must run LAST as it modifies Merkle tree state

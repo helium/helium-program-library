@@ -2,11 +2,26 @@ import { publicProcedure } from "../../../procedures";
 import { planSolTransfer } from "./helpers/plan-sol-transfer";
 import { carriedPreTask } from "./helpers/carried-pre-task";
 import { requireSourceSigner } from "./helpers/require-source-signer";
+import { rewardsDestinationReset } from "./helpers/rewards-destination-reset";
+import { bubblegumLeafInstructions } from "./helpers/bubblegum-leaf-instructions";
+import { planDelegateFirstGroup } from "./helpers/plan-delegate-first-group";
+import { fitsOneTransaction } from "./helpers/fits-one-transaction";
+import { walletClaimCronTeardown } from "./helpers/wallet-claim-cron-teardown";
 import {
   fanoutCloseCreatesTokenAccount,
   sourceCanPayFanoutCloseRent,
 } from "./helpers/fanout-close-token-account";
-import { tokenTransferGroup } from "./helpers/token-transfer-group";
+import { planCoreAssetTransfer } from "./helpers/core-asset-transfer";
+import { fetchMiniFanoutAt } from "./helpers/fetch-mini-fanout-at";
+import {
+  planTokenTransfer,
+  tokenProgramOf,
+} from "./helpers/plan-token-transfer";
+import {
+  solTransferGroup,
+  sourceCannotSendSol,
+  wrappedSolLamports,
+} from "./helpers/wrapped-sol-unwrap";
 import { env } from "@/lib/env";
 import { createSolanaConnection, getCluster, loadKeypair } from "@/lib/solana";
 import { connectToDb } from "@/lib/utils/db";
@@ -15,6 +30,7 @@ import {
   generateTransactionTag,
   TRANSACTION_TYPES,
 } from "@/lib/utils/transaction-tags";
+import { cronJobTransactions } from "@/lib/utils/cron-job-transactions";
 import { getJitoTipInstruction } from "@/lib/utils/jito";
 import {
   buildBundleTipDraft,
@@ -56,6 +72,12 @@ import {
   init as initHsd,
 } from "@helium/helium-sub-daos-sdk";
 import { init as initProxy, proxyAssignmentKey } from "@helium/nft-proxy-sdk";
+import { cronJobNameMappingKey, init as initCron } from "@helium/cron-sdk";
+import {
+  entityCronAuthorityKey,
+  init as initHplCrons,
+} from "@helium/hpl-crons-sdk";
+import { ENTITY_CLAIM_CRON_NAME } from "@/lib/utils/automation-helpers";
 import {
   fetchRegistrarsByKey,
   getPositionsForOwner,
@@ -64,6 +86,7 @@ import {
 import {
   batchInstructionsToTxsWithPriorityFee,
   chunks,
+  getAddressLookupTableAccounts,
   getAsset,
   getAssetProof,
   HNT_MINT,
@@ -72,25 +95,18 @@ import {
   type TransactionDraft,
   type TransactionSigning,
 } from "@helium/spl-utils";
+import { PROGRAM_ID as BUBBLEGUM_PROGRAM_ID } from "@metaplex-foundation/mpl-bubblegum";
 import {
-  PROGRAM_ID as BUBBLEGUM_PROGRAM_ID,
-  createTransferInstruction,
-} from "@metaplex-foundation/mpl-bubblegum";
-import {
-  SPL_ACCOUNT_COMPRESSION_PROGRAM_ID,
-  SPL_NOOP_PROGRAM_ID,
-} from "@solana/spl-account-compression";
-import {
+  AddressLookupTableAccount,
   PublicKey,
   SystemProgram,
   TransactionInstruction,
+  TransactionMessage,
   VersionedTransaction,
 } from "@solana/web3.js";
 import {
   createCloseAccountInstruction,
   getAssociatedTokenAddressSync,
-  getMint,
-  getAccount,
   unpackAccount,
   NATIVE_MINT,
 } from "@solana/spl-token";
@@ -112,22 +128,8 @@ const MIGRATION_SIGNING: TransactionSigning = {
   coSigners: ["wallet"],
 };
 
-// mpl-bubblegum's createTransferInstruction marks leafOwner with isSigner: false,
-// but the on-chain program requires the leaf owner or delegate to sign.
-// Without this fix, the compiled transaction won't include the leaf owner as a
-// required signer, so the client never asks the wallet to sign it.
-function markLeafOwnerAsSigner(
-  ix: TransactionInstruction,
-  leafOwner: PublicKey,
-): TransactionInstruction {
-  ix.keys = ix.keys.map((key) =>
-    key.pubkey.equals(leafOwner) ? { ...key, isSigner: true } : key,
-  );
-  return ix;
-}
-
 const MEMO_PROGRAM_ID = new PublicKey(
-  "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
+  "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr"
 );
 
 const RATE_LIMIT_WINDOW_MS = 60 * 60 * 1000;
@@ -142,18 +144,19 @@ const migrationIpRateLimiter = createRateLimiter({
 });
 
 async function getBubblegumAuthorityPDA(
-  merkleRollPubKey: PublicKey,
+  merkleRollPubKey: PublicKey
 ): Promise<PublicKey> {
   const [bubblegumAuthorityPDAKey] = await PublicKey.findProgramAddress(
     [merkleRollPubKey.toBuffer()],
-    BUBBLEGUM_PROGRAM_ID,
+    BUBBLEGUM_PROGRAM_ID
   );
   return bubblegumAuthorityPDAKey;
 }
 
 export const migrate = publicProcedure.migration.migrate.handler(
   async ({ input, errors, context }) => {
-    const { sourceWallet, destinationWallet, hotspots, tokens } = input;
+    const { sourceWallet, destinationWallet, hotspots, tokens, coreAssets } =
+      input;
 
     // Rate limit per wallet pair and per client IP. Pair is checked first; on a
     // trip we skip the IP check so a rejected request doesn't consume IP budget.
@@ -210,13 +213,26 @@ export const migrate = publicProcedure.migration.migrate.handler(
       });
     }
 
-    const { provider: sourceProvider, connection } =
-      createSolanaConnection(sourceWallet);
+    const { connection } = createSolanaConnection(sourceWallet);
     // Provider with fee payer as wallet — used for batching (feePayer = provider.wallet.publicKey)
     const { provider } = createSolanaConnection(feePayer.toBase58());
     const assetEndpoint = env.ASSET_ENDPOINT || connection.rpcEndpoint;
 
     const warnings: string[] = [];
+    // Hotspots this call leaves out on purpose, for manual migration.
+    const manualHotspots: { entityKey: string; reason: string }[] = [];
+    const leaveForManualMigration = (entityKey: string, reason: string) => {
+      manualHotspots.push({ entityKey, reason });
+      warnings.push(
+        `Hotspot ${entityKey}: ${reason} Left this hotspot out of this call. Migrate it manually.`
+      );
+    };
+    // Tokens and MPL Core assets this call skips and a retry cannot move.
+    const manualAssets: {
+      id: string;
+      kind: "token" | "core";
+      reason: string;
+    }[] = [];
 
     // Token transfers (first in the batch). Each token's create/transfer/close
     // instructions form one group so the batcher keeps them in a single tx — a
@@ -251,7 +267,12 @@ export const migrate = publicProcedure.migration.migrate.handler(
     // must keep back the HNT token account rent the source pays when a fanout
     // close creates that account.
     const sourceLamports = BigInt(await connection.getBalance(sourcePubkey));
-    let solWork: { token: TokenWork["token"]; index: number } | null = null;
+    let solWork: {
+      token: TokenWork["token"];
+      index: number;
+      /** What the close of the source's wrapped SOL account gives it. */
+      unwrapLamports: bigint;
+    } | null = null;
     const seenTokenMints = new Set<string>();
     for (const token of tokens) {
       // A duplicate mint would build a second transfer against the source ATA
@@ -262,72 +283,109 @@ export const migrate = publicProcedure.migration.migrate.handler(
       const isSol = token.mint === TOKEN_MINTS.WSOL;
 
       if (isSol) {
+        // Wrapped SOL moves as SOL: the source closes its wrapped SOL account
+        // to itself, and the transfer takes those lamports with it.
+        const unwrapLamports = wrappedSolLamports(
+          sourcePubkey,
+          await connection.getAccountInfo(
+            getAssociatedTokenAddressSync(NATIVE_MINT, sourcePubkey, true)
+          )
+        );
         const requested = BigInt(token.amount);
-        if (requested <= BigInt(0)) continue;
+        if (requested <= BigInt(0) && unwrapLamports === BigInt(0)) continue;
         // Planned after the hotspot loop, at this place in the token order.
-        solWork = { token, index: tokenWorkList.length };
+        solWork = { token, index: tokenWorkList.length, unwrapLamports };
       } else {
         const mintKey = new PublicKey(token.mint);
-        const sourceAta = getAssociatedTokenAddressSync(
-          mintKey,
-          sourcePubkey,
-          true,
-        );
-        const destAta = getAssociatedTokenAddressSync(
-          mintKey,
-          destPubkey,
-          true,
-        );
+        const mintAccount = await connection.getAccountInfo(mintKey);
+        const tokenProgram = tokenProgramOf(mintAccount);
+        if (!mintAccount || !tokenProgram) {
+          warnings.push(
+            `Skipping ${token.mint}: not a supported SPL token mint`
+          );
+          continue;
+        }
 
-        // The client-supplied amount is advisory for SPL tokens: we always move
-        // the full on-chain balance and unconditionally close the source ATA.
-        // Its rent refund makes the migration rent-neutral for the fee payer
-        // when the fee payer creates the dest ATA.
+        // The client-supplied amount is advisory for tokens: we always move
+        // the full on-chain balance and close the source ATA. Its rent refund
+        // makes the migration rent-neutral for the fee payer when the fee
+        // payer creates the dest ATA.
         // Fetch state BEFORE pushing any instruction — a frozen or empty account
         // must not leave the fee payer paying unrefunded dest-ATA rent.
-        const [mintInfo, sourceAtaInfo, destAtaInfo] = await Promise.all([
-          // getMint throws on non-SPL-token owners (e.g. token-2022 mints,
-          // which this endpoint doesn't support) — skip instead of 500ing.
-          getMint(connection, mintKey).catch(() => null),
-          getAccount(connection, sourceAta).catch(() => null),
-          getAccount(connection, destAta).catch(() => null),
-        ]);
-
-        if (!mintInfo) {
-          warnings.push(
-            `Skipping ${token.mint}: not a supported SPL token mint`,
+        const [sourceAccount, destinationAccount] =
+          await connection.getMultipleAccountsInfo(
+            [sourcePubkey, destPubkey].map((owner) =>
+              getAssociatedTokenAddressSync(mintKey, owner, true, tokenProgram)
+            )
           );
-          continue;
-        }
-
-        if (!sourceAtaInfo || sourceAtaInfo.amount <= BigInt(0)) {
-          warnings.push(`Skipping ${token.mint}: no balance to migrate`);
-          continue;
-        }
-
-        // Skip frozen token accounts (e.g. DC tokens are frozen by the data credits program)
-        if (sourceAtaInfo.isFrozen) {
-          warnings.push(
-            `Skipping ${token.mint}: token account is frozen and cannot be transferred`,
-          );
-          continue;
-        }
-
-        tokenWorkList.push({
-          token,
-          group: tokenTransferGroup({
-            feePayer,
-            source: sourcePubkey,
-            destination: destPubkey,
-            mint: mintKey,
-            amount: sourceAtaInfo.amount,
-            decimals: mintInfo.decimals,
-            destinationTokenAccount: destAtaInfo?.owner.equals(destPubkey)
-              ? "exists"
-              : "missing",
-          }),
+        const { group, warning, manualReason } = planTokenTransfer({
+          feePayer,
+          source: sourcePubkey,
+          destination: destPubkey,
+          mint: mintKey,
+          tokenProgram,
+          mintAccount,
+          sourceAccount,
+          destinationAccount,
         });
+        if (warning) warnings.push(warning);
+        if (manualReason) {
+          manualAssets.push({
+            id: token.mint,
+            kind: "token",
+            reason: manualReason,
+          });
+        }
+        if (group) tokenWorkList.push({ token, group });
       }
+    }
+
+    // 3c-1. MPL Core asset transfers. The program refuses the transfer of a
+    // frozen or plugin-locked asset, and one refused transfer fails its whole
+    // bundle. A simulation of each transfer alone finds those assets first.
+    interface CoreAssetWork {
+      asset: string;
+      group: TransactionInstruction[];
+    }
+    const coreAssetWorkList: CoreAssetWork[] = [];
+    const transferFails = async (instruction: TransactionInstruction) => {
+      const simulation = await connection.simulateTransaction(
+        new VersionedTransaction(
+          new TransactionMessage({
+            payerKey: feePayer,
+            recentBlockhash: PublicKey.default.toBase58(),
+            instructions: [instruction],
+          }).compileToV0Message()
+        ),
+        { sigVerify: false, replaceRecentBlockhash: true }
+      );
+      return simulation.value.err !== null;
+    };
+    const coreAssetKeys = [...new Set(coreAssets)];
+    const coreAssetAccounts = (
+      await Promise.all(
+        chunks(coreAssetKeys, 100).map((keys) =>
+          connection.getMultipleAccountsInfo(
+            keys.map((key) => new PublicKey(key))
+          )
+        )
+      )
+    ).flat();
+    for (const [index, asset] of coreAssetKeys.entries()) {
+      const { instruction, warning, manualReason } =
+        await planCoreAssetTransfer({
+          asset: new PublicKey(asset),
+          account: coreAssetAccounts[index],
+          feePayer,
+          source: sourcePubkey,
+          destination: destPubkey,
+          transferFails,
+        });
+      if (warning) warnings.push(warning);
+      if (manualReason) {
+        manualAssets.push({ id: asset, kind: "core", reason: manualReason });
+      }
+      if (instruction) coreAssetWorkList.push({ asset, group: [instruction] });
     }
 
     // 3c-2. Governance (VSR) position transfers. Enumerate every position the
@@ -341,10 +399,10 @@ export const migrate = publicProcedure.migration.migrate.handler(
       owner: sourcePubkey,
     });
     const sourceAtas = ownedPositions.map(({ mint }) =>
-      getAssociatedTokenAddressSync(mint, sourcePubkey, true),
+      getAssociatedTokenAddressSync(mint, sourcePubkey, true)
     );
     const destTokenAtas = ownedPositions.map(({ mint }) =>
-      getAssociatedTokenAddressSync(mint, destPubkey, true),
+      getAssociatedTokenAddressSync(mint, destPubkey, true)
     );
     // Enumeration can lag on-chain state (stale RPC index); confirm each source
     // ATA still holds the position NFT before building instructions, otherwise
@@ -356,8 +414,8 @@ export const migrate = publicProcedure.migration.migrate.handler(
     const ataInfos = (
       await Promise.all(
         chunks([...sourceAtas, ...destTokenAtas], 100).map((c) =>
-          connection.getMultipleAccountsInfo(c),
-        ),
+          connection.getMultipleAccountsInfo(c)
+        )
       )
     ).flat();
     const sourceAtaInfos = ataInfos.slice(0, sourceAtas.length);
@@ -413,12 +471,12 @@ export const migrate = publicProcedure.migration.migrate.handler(
       const hsdProgram = await initHsd(provider);
       const delegatedAccs =
         await hsdProgram.account.delegatedPositionV0.fetchMultiple(
-          migratingPositions.map((p) => delegatedPositionKey(p.position)[0]),
+          migratingPositions.map((p) => delegatedPositionKey(p.position)[0])
         );
       const delegatedCount = delegatedAccs.filter((acc) => acc !== null).length;
       if (delegatedCount > 0) {
         warnings.push(
-          `${delegatedCount} governance position(s) are delegated. Delegation follows the position to the new wallet, but any automated reward claiming set up from the old wallet will stop — claim or re-delegate from the new wallet.`,
+          `${delegatedCount} governance position(s) are delegated. Delegation follows the position to the new wallet, but any automated reward claiming set up from the old wallet will stop — claim or re-delegate from the new wallet.`
         );
       }
 
@@ -426,13 +484,13 @@ export const migrate = publicProcedure.migration.migrate.handler(
       // resolve its proxy config.
       const registrarByKey = await fetchRegistrarsByKey(
         vsrProgram,
-        migratingPositions,
+        migratingPositions
       );
 
       const assignmentKeys = migratingPositions
         .map(({ mint, account: acc }) => {
           const proxyConfig = registrarByKey.get(
-            acc.registrar.toBase58(),
+            acc.registrar.toBase58()
           )?.proxyConfig;
           return proxyConfig
             ? proxyAssignmentKey(proxyConfig, mint, PublicKey.default)[0]
@@ -443,14 +501,14 @@ export const migrate = publicProcedure.migration.migrate.handler(
         const proxyProgram = await initProxy(provider);
         const assignments =
           await proxyProgram.account.proxyAssignmentV0.fetchMultiple(
-            assignmentKeys,
+            assignmentKeys
           );
         const proxiedCount = assignments.filter(
-          (acc) => acc && !acc.nextVoter.equals(PublicKey.default),
+          (acc) => acc && !acc.nextVoter.equals(PublicKey.default)
         ).length;
         if (proxiedCount > 0) {
           warnings.push(
-            `${proxiedCount} governance position(s) have an active voting proxy that survives migration and keeps voting their weight until revoked. Revoke or reassign the proxy from the new wallet if this is not intended.`,
+            `${proxiedCount} governance position(s) have an active voting proxy that survives migration and keeps voting their weight until revoked. Revoke or reassign the proxy from the new wallet if this is not intended.`
           );
         }
       }
@@ -467,6 +525,12 @@ export const migrate = publicProcedure.migration.migrate.handler(
     // rent the source pays for them.
     const fanoutCloseMints = new Set<string>();
     let fanoutCloseRentLamports = BigInt(0);
+    // Read at most once, for the first group that needs a size check.
+    let lookupTables: AddressLookupTableAccount[] | undefined;
+    const sizeCheckLookupTables = async () =>
+      (lookupTables ??= await getAddressLookupTableAccounts(connection, [
+        getHeliumLookupTable(),
+      ]));
 
     for (const hotspotPubkey of hotspots) {
       const assetId = await getAssetIdFromPubkey(hotspotPubkey);
@@ -484,7 +548,7 @@ export const migrate = publicProcedure.migration.migrate.handler(
       let recipientAcc: any = null;
       const [recipientK] = recipientKey(
         new PublicKey(HNT_LAZY_DISTRIBUTOR_ADDRESS),
-        assetPubkey,
+        assetPubkey
       );
 
       if (env.NO_PG === "true") {
@@ -496,8 +560,11 @@ export const migrate = publicProcedure.migration.migrate.handler(
           !recipientAcc.destination.equals(PublicKey.default)
         ) {
           const destKey = recipientAcc.destination;
-          miniFanoutAccount =
-            await miniFanoutProgram.account.miniFanoutV0.fetchNullable(destKey);
+          miniFanoutAccount = await fetchMiniFanoutAt(
+            miniFanoutProgram,
+            connection,
+            destKey
+          );
           if (miniFanoutAccount) {
             miniFanoutKey = destKey;
           }
@@ -526,7 +593,7 @@ export const migrate = publicProcedure.migration.migrate.handler(
           miniFanoutKey = new PublicKey(assetOwner.recipient.split.address);
           miniFanoutAccount =
             await miniFanoutProgram.account.miniFanoutV0.fetchNullable(
-              miniFanoutKey,
+              miniFanoutKey
             );
         }
 
@@ -534,6 +601,24 @@ export const migrate = publicProcedure.migration.migrate.handler(
         if (!recipientAcc) {
           recipientAcc =
             await ldProgram.account.recipientV0.fetchNullable(recipientK);
+        }
+
+        // The database can lag the chain: a split it does not know of yet is
+        // still the recipient destination on chain.
+        if (
+          !assetOwner?.recipient?.split &&
+          recipientAcc &&
+          !recipientAcc.destination.equals(PublicKey.default)
+        ) {
+          const destKey = recipientAcc.destination;
+          miniFanoutAccount = await fetchMiniFanoutAt(
+            miniFanoutProgram,
+            connection,
+            destKey
+          );
+          if (miniFanoutAccount) {
+            miniFanoutKey = destKey;
+          }
         }
       }
 
@@ -575,7 +660,7 @@ export const migrate = publicProcedure.migration.migrate.handler(
         const [userWelcomePacksK] = userWelcomePacksKey(sourcePubkey);
         const userWelcomePacksAcc =
           await wpProgram.account.userWelcomePacksV0.fetchNullable(
-            userWelcomePacksK,
+            userWelcomePacksK
           );
 
         let foundWelcomePack = false;
@@ -614,9 +699,69 @@ export const migrate = publicProcedure.migration.migrate.handler(
       const effectiveLeafDelegate = welcomePackCloseIx
         ? sourcePubkey
         : leafDelegate;
+      const leafIxs = bubblegumLeafInstructions({
+        treeAuthority,
+        leafOwner: effectiveLeafOwner,
+        merkleTree,
+        proofAccounts: remainingAccounts,
+        args,
+      });
+      // Names the delegate that is on the leaf now.
+      const transferIx = () =>
+        leafIxs.transfer({
+          leafDelegate: effectiveLeafDelegate,
+          newLeafOwner: destPubkey,
+        });
+      // The group's instructions, or null when the hotspot is left for
+      // manual migration.
+      const delegateFirstGroup = async (
+        destinationUpdate: TransactionInstruction
+      ): Promise<TransactionInstruction[] | null> => {
+        const plan = planDelegateFirstGroup({
+          leaf: leafIxs,
+          leafDelegate: effectiveLeafDelegate,
+          source: sourcePubkey,
+          destinationUpdate,
+          newLeafOwner: destPubkey,
+          feePayer,
+          addressLookupTables: await sizeCheckLookupTables(),
+          signing: MIGRATION_SIGNING,
+        });
+        switch (plan.kind) {
+          case "manual":
+            leaveForManualMigration(hotspotPubkey, plan.reason);
+            return null;
+          case "emit":
+            return plan.instructions;
+        }
+      };
+      // The group, or null when it does not fit one transaction and the
+      // hotspot is left for manual migration.
+      const transferGroup = async (
+        instructions: TransactionInstruction[]
+      ): Promise<TransactionInstruction[] | null> => {
+        if (
+          fitsOneTransaction({
+            instructions,
+            feePayer,
+            addressLookupTables: await sizeCheckLookupTables(),
+            signing: MIGRATION_SIGNING,
+          })
+        ) {
+          return instructions;
+        }
+        leaveForManualMigration(
+          hotspotPubkey,
+          "the reset and transfer do not fit one transaction."
+        );
+        return null;
+      };
 
       if (miniFanoutAccount && miniFanoutKey) {
         const fanoutMint: PublicKey = miniFanoutAccount.mint;
+        // The rent this hotspot's close adds. The call reserves it only when
+        // the hotspot stays in the call.
+        let newCloseRentLamports: bigint | null = null;
         if (!fanoutCloseMints.has(fanoutMint.toBase58())) {
           const rentLamports = (await fanoutCloseCreatesTokenAccount(
             connection,
@@ -624,7 +769,7 @@ export const migrate = publicProcedure.migration.migrate.handler(
               mint: fanoutMint,
               owner: sourcePubkey,
               transferredMints: tokenWorkList.map((w) => w.token.mint),
-            },
+            }
           ))
             ? BigInt(await getRentLamports(connection, ATA_SPACE))
             : BigInt(0);
@@ -634,18 +779,17 @@ export const migrate = publicProcedure.migration.migrate.handler(
               reservedLamports: fanoutCloseRentLamports,
               rentLamports,
               minWalletLamports: BigInt(
-                await getMinWalletRentLamports(connection),
+                await getMinWalletRentLamports(connection)
               ),
               solTransfer: solWork ? "requested" : "none",
             })
           ) {
-            warnings.push(
-              `Source wallet needs ${fanoutCloseRentLamports + rentLamports} lamports to close the fanout for hotspot ${hotspotPubkey}. Skipped this hotspot. Add SOL to the source wallet and migrate it again.`,
-            );
+            const reason = `Source wallet needs ${fanoutCloseRentLamports + rentLamports} lamports to close the fanout for hotspot ${hotspotPubkey}. Skipped this hotspot. Add SOL to the source wallet and migrate it again.`;
+            warnings.push(reason);
+            manualHotspots.push({ entityKey: hotspotPubkey, reason });
             continue;
           }
-          fanoutCloseMints.add(fanoutMint.toBase58());
-          fanoutCloseRentLamports += rentLamports;
+          newCloseRentLamports = rentLamports;
         }
 
         // Hotspot WITH mini fanout — collect all 3 groups per-hotspot
@@ -660,13 +804,13 @@ export const migrate = publicProcedure.migration.migrate.handler(
         const task = miniFanoutAccount.nextTask.equals(miniFanoutKey)
           ? null
           : await tuktukProgram.account.taskV0.fetchNullable(
-              miniFanoutAccount.nextTask,
+              miniFanoutAccount.nextTask
             );
         const preTask =
           miniFanoutAccount.preTask &&
           !miniFanoutAccount.nextPreTask.equals(miniFanoutKey)
             ? await tuktukProgram.account.taskV0.fetchNullable(
-                miniFanoutAccount.nextPreTask,
+                miniFanoutAccount.nextPreTask
               )
             : null;
         closeGroup.push(
@@ -686,9 +830,9 @@ export const migrate = publicProcedure.migration.migrate.handler(
                       isSigner: false,
                     },
                   ]
-                : [],
+                : []
             )
-            .instruction(),
+            .instruction()
         );
         groups.push(closeGroup);
 
@@ -723,7 +867,7 @@ export const migrate = publicProcedure.migration.migrate.handler(
           taskQueueAcc!.taskBitmap,
           2,
           false,
-          taskQueueAcc!.capacity,
+          taskQueueAcc!.capacity
         );
         const scheduleIx = await (
           await miniFanoutProgram.methods
@@ -768,29 +912,18 @@ export const migrate = publicProcedure.migration.migrate.handler(
             assetEndpoint,
           })
         ).instruction();
-        groups.push([
-          setRecipientIx,
-          markLeafOwnerAsSigner(
-            createTransferInstruction(
-              {
-                treeAuthority,
-                leafOwner: effectiveLeafOwner,
-                leafDelegate: effectiveLeafDelegate,
-                newLeafOwner: destPubkey,
-                merkleTree,
-                logWrapper: SPL_NOOP_PROGRAM_ID,
-                compressionProgram: SPL_ACCOUNT_COMPRESSION_PROGRAM_ID,
-                anchorRemainingAccounts: remainingAccounts,
-              },
-              {
-                ...args,
-                nonce: args.index,
-              },
-            ),
-            effectiveLeafOwner,
-          ),
-        ]);
+        // The lazy distributor verifies the leaf with its owner as the
+        // delegate, so a source that is not the delegate first takes the role.
+        const destinationGroup = effectiveLeafDelegate.equals(sourcePubkey)
+          ? await transferGroup([setRecipientIx, transferIx()])
+          : await delegateFirstGroup(setRecipientIx);
+        if (!destinationGroup) continue;
+        groups.push(destinationGroup);
 
+        if (newCloseRentLamports !== null) {
+          fanoutCloseMints.add(fanoutMint.toBase58());
+          fanoutCloseRentLamports += newCloseRentLamports;
+        }
         splitHotspotWorkList.push({ hotspotPubkey, groups });
       } else {
         // Simple hotspot transfer (close welcome pack first if needed, then transfer)
@@ -798,52 +931,77 @@ export const migrate = publicProcedure.migration.migrate.handler(
         if (welcomePackCloseIx) {
           ixs.push(welcomePackCloseIx);
         }
-        const transferIx = markLeafOwnerAsSigner(
-          createTransferInstruction(
-            {
-              treeAuthority,
-              leafOwner: effectiveLeafOwner,
-              leafDelegate: effectiveLeafDelegate,
-              newLeafOwner: destPubkey,
-              merkleTree,
-              logWrapper: SPL_NOOP_PROGRAM_ID,
-              compressionProgram: SPL_ACCOUNT_COMPRESSION_PROGRAM_ID,
-              anchorRemainingAccounts: remainingAccounts,
-            },
-            {
-              ...args,
-              nonce: args.index,
-            },
-          ),
-          effectiveLeafOwner,
-        );
-
-        // Simple transfers only need source signing
-        ixs.push(transferIx);
+        const resetIx = () =>
+          ldProgram.methods
+            .updateCompressionDestinationV0({ ...args })
+            .accountsPartial({
+              ...accounts,
+              owner: effectiveLeafOwner,
+              recipient: recipientK,
+              destination: PublicKey.default,
+            })
+            .remainingAccounts(remainingAccounts)
+            .instruction();
+        // The source signs the reset, so it runs before the leaf leaves the
+        // source. A welcome-pack close sets the default destination itself.
+        switch (
+          rewardsDestinationReset({
+            destination: welcomePackCloseIx
+              ? PublicKey.default
+              : (recipientAcc?.destination ?? null),
+            source: sourcePubkey,
+            leafDelegate: effectiveLeafDelegate,
+          })
+        ) {
+          case "reset": {
+            const group = await transferGroup([await resetIx(), transferIx()]);
+            if (!group) continue;
+            ixs.push(...group);
+            break;
+          }
+          case "delegate-then-reset": {
+            const group = await delegateFirstGroup(await resetIx());
+            if (!group) continue;
+            ixs.push(...group);
+            break;
+          }
+          case "keep":
+            ixs.push(transferIx());
+            break;
+        }
         simpleHotspotWorkList.push({ hotspotPubkey, instructions: ixs });
       }
     }
 
     // SOL transfer: planned after the hotspot loop so it keeps back the token
     // account rent of the fanout closes in this call.
-    if (solWork) {
+    if (
+      solWork &&
+      sourceCannotSendSol(await connection.getAccountInfo(sourcePubkey))
+    ) {
+      warnings.push(
+        "Skipping SOL transfer: the source wallet account carries data (for example, it is a nonce account), so the system program refuses a transfer from it"
+      );
+    } else if (solWork) {
       const { lamports, warning } = planSolTransfer(
-        BigInt(solWork.token.amount),
-        sourceLamports,
+        BigInt(solWork.token.amount) + solWork.unwrapLamports,
+        sourceLamports + solWork.unwrapLamports,
         fanoutCloseRentLamports,
-        BigInt(await getMinWalletRentLamports(connection)),
+        BigInt(await getMinWalletRentLamports(connection))
       );
       if (warning) warnings.push(warning);
       if (lamports !== null) {
         tokenWorkList.splice(solWork.index, 0, {
           token: solWork.token,
-          group: [
-            SystemProgram.transfer({
-              fromPubkey: sourcePubkey,
-              toPubkey: destPubkey,
-              lamports,
-            }),
-          ],
+          group: solTransferGroup({
+            source: sourcePubkey,
+            destination: destPubkey,
+            lamports,
+            unwrap:
+              solWork.unwrapLamports > BigInt(0)
+                ? "wrapped-sol-account"
+                : "none",
+          }),
         });
       }
     }
@@ -874,19 +1032,91 @@ export const migrate = publicProcedure.migration.migrate.handler(
 
       // Filter to splits where source wallet is a recipient but NOT the asset owner
       const nonOwnerRecipientSplits = nonOwnerSplits.filter(
-        (ho) => ho.assetOwner !== sourceWallet,
+        (ho) => ho.assetOwner !== sourceWallet
       );
 
       if (nonOwnerRecipientSplits.length > 0) {
         warnings.push(
-          `You are a recipient of reward splits on hotspots you don't own. Contact your Deployer to update the split to send to your new wallet ${destinationWallet}. Come back after they've done that.`,
+          `You are a recipient of reward splits on hotspots you don't own. Contact your Deployer to update the split to send to your new wallet ${destinationWallet}. Come back after they've done that.`
         );
       }
     }
 
-    // 3f. Incremental batching + Jito tip + Sign
-    const lut =
-      getHeliumLookupTable();
+    // 3f. Wallet-claim cron teardown. A claim by wallet pays nothing after the
+    // move, so the source closes its cron. The rent and the crank funding of
+    // the closed accounts go to the destination wallet. The cron program makes
+    // rent_refund sign when it removes a cron transaction, and the destination
+    // never signs: that rent goes to the source, which sends the same lamports
+    // on to the destination in the same transaction.
+    const cronTeardownGroups: TransactionInstruction[][] = [];
+    const cronProgram = await initCron(provider);
+    const cronAuthority = entityCronAuthorityKey(sourcePubkey)[0];
+    const cronJobNameMapping = cronJobNameMappingKey(
+      cronAuthority,
+      ENTITY_CLAIM_CRON_NAME
+    )[0];
+    const cronJobNameMappingAcc =
+      await cronProgram.account.cronJobNameMappingV0.fetchNullable(
+        cronJobNameMapping
+      );
+    if (cronJobNameMappingAcc) {
+      const cronJob = cronJobNameMappingAcc.cronJob;
+      const cronTxs = await cronJobTransactions(
+        connection,
+        cronProgram,
+        cronJob
+      );
+      const cronTxById = new Map(
+        cronTxs.map((cronTx) => [cronTx.tx.id, cronTx])
+      );
+      const teardown = walletClaimCronTeardown(
+        cronTxs.map(({ tx }) => ({
+          id: tx.id,
+          url: tx.transaction.remoteV0?.url ?? null,
+        }))
+      );
+      if (teardown) {
+        const hplCronsProgram = await initHplCrons(provider);
+        const removeIxs = async (id: number) => {
+          const cronTx = cronTxById.get(id)!;
+          return [
+            await hplCronsProgram.methods
+              .removeEntityFromCronV0({ index: id })
+              .accounts({
+                cronJob,
+                rentRefund: sourcePubkey,
+                userAuthority: sourcePubkey,
+                cronJobTransaction: cronTx.pubkey,
+              })
+              .instruction(),
+            SystemProgram.transfer({
+              fromPubkey: sourcePubkey,
+              toPubkey: destPubkey,
+              lamports: cronTx.lamports,
+            }),
+          ];
+        };
+        for (const id of teardown.removeFirst) {
+          cronTeardownGroups.push(await removeIxs(id));
+        }
+        cronTeardownGroups.push([
+          ...(await removeIxs(teardown.removeWithClose)),
+          await hplCronsProgram.methods
+            .closeEntityClaimCronV0()
+            .accounts({
+              payer: feePayer,
+              cronJob,
+              rentRefund: destPubkey,
+              userAuthority: sourcePubkey,
+              cronJobNameMapping,
+            })
+            .instruction(),
+        ]);
+      }
+    }
+
+    // 3g. Incremental batching + Jito tip + Sign
+    const lut = getHeliumLookupTable();
     const cluster = getCluster();
     const packBudget = maxPackedTxs(cluster);
 
@@ -916,14 +1146,14 @@ export const migrate = publicProcedure.migration.migrate.handler(
     // create/close pairs), so exclusion is all-or-nothing per group.
     const fitGroupsWithinLimit = async (
       groups: TransactionInstruction[][],
-      maxTxs: number,
+      maxTxs: number
     ): Promise<{ drafts: TransactionDraft[]; includedCount: number }> => {
       if (groups.length === 0 || maxTxs <= 0)
         return { drafts: [], includedCount: 0 };
       const batched = await batchInstructionsToTxsWithPriorityFee(
         provider,
         groups,
-        batchOpts,
+        batchOpts
       );
       if (batched.length <= maxTxs) {
         return { drafts: batched, includedCount: groups.length };
@@ -939,7 +1169,7 @@ export const migrate = publicProcedure.migration.migrate.handler(
         const candidate = await batchInstructionsToTxsWithPriorityFee(
           provider,
           groups.slice(0, mid),
-          batchOpts,
+          batchOpts
         );
         if (candidate.length <= maxTxs) {
           lo = mid;
@@ -956,9 +1186,18 @@ export const migrate = publicProcedure.migration.migrate.handler(
     const { drafts: tokenDrafts, includedCount: includedTokenCount } =
       await fitGroupsWithinLimit(
         tokenWorkList.map((w) => w.group),
-        packBudget,
+        packBudget
       );
     addDrafts(tokenDrafts, "Migration: transfers");
+
+    // Step 1a: Batch MPL Core asset transfers, respecting the bundle limit.
+    // Assets that don't fit are echoed back via nextParams.coreAssets.
+    const { drafts: coreAssetDrafts, includedCount: includedCoreAssetCount } =
+      await fitGroupsWithinLimit(
+        coreAssetWorkList.map((w) => w.group),
+        packBudget - allDrafts.length
+      );
+    addDrafts(coreAssetDrafts, "Migration: transfers");
 
     // Step 1b: Batch governance position transfers (before hotspots),
     // respecting the bundle limit. Positions that don't fit only need hasMore
@@ -967,7 +1206,7 @@ export const migrate = publicProcedure.migration.migrate.handler(
     const { drafts: positionDrafts, includedCount: includedPositionCount } =
       await fitGroupsWithinLimit(
         positionTransferGroups,
-        packBudget - allDrafts.length,
+        packBudget - allDrafts.length
       );
     addDrafts(positionDrafts, "Migration: transfers");
     const hasMorePositions =
@@ -979,7 +1218,7 @@ export const migrate = publicProcedure.migration.migrate.handler(
     const { drafts: simpleHotspotDrafts, includedCount: includedSimpleCount } =
       await fitGroupsWithinLimit(
         simpleHotspotWorkList.map((w) => w.instructions),
-        packBudget - allDrafts.length,
+        packBudget - allDrafts.length
       );
     addDrafts(simpleHotspotDrafts, "Migration: transfers");
 
@@ -990,7 +1229,7 @@ export const migrate = publicProcedure.migration.migrate.handler(
       const hotspotDrafts = await batchInstructionsToTxsWithPriorityFee(
         provider,
         work.groups,
-        batchOpts,
+        batchOpts
       );
 
       if (allDrafts.length + hotspotDrafts.length > packBudget) {
@@ -1001,12 +1240,26 @@ export const migrate = publicProcedure.migration.migrate.handler(
       addDrafts(hotspotDrafts, "Migration: hotspot splits");
     }
 
-    // Compute nextParams from remaining tokens + simple + split hotspots.
-    // Remaining positions don't appear in nextParams (they're auto-enumerated)
-    // but still require a follow-up call.
+    // Step 3b: Batch the cron teardown, respecting the bundle limit. Removals
+    // that don't fit only need hasMore set: the next call reads the cron again.
+    const { drafts: cronDrafts, includedCount: includedCronCount } =
+      await fitGroupsWithinLimit(
+        cronTeardownGroups,
+        packBudget - allDrafts.length
+      );
+    addDrafts(cronDrafts, "Migration: claim automation");
+    const hasMoreCronTeardown = includedCronCount < cronTeardownGroups.length;
+
+    // Compute nextParams from remaining tokens + Core assets + simple + split
+    // hotspots.
+    // Remaining positions and cron removals don't appear in nextParams
+    // (they're auto-enumerated) but still require a follow-up call.
     const remainingTokens = tokenWorkList
       .slice(includedTokenCount)
       .map((w) => w.token);
+    const remainingCoreAssets = coreAssetWorkList
+      .slice(includedCoreAssetCount)
+      .map((w) => w.asset);
     const remainingSimpleHotspots = simpleHotspotWorkList
       .slice(includedSimpleCount)
       .map((w) => w.hotspotPubkey);
@@ -1020,12 +1273,15 @@ export const migrate = publicProcedure.migration.migrate.handler(
     const nextParams =
       remainingHotspots.length > 0 ||
       remainingTokens.length > 0 ||
-      hasMorePositions
+      remainingCoreAssets.length > 0 ||
+      hasMorePositions ||
+      hasMoreCronTeardown
         ? {
             sourceWallet,
             destinationWallet,
             hotspots: remainingHotspots,
             tokens: remainingTokens,
+            coreAssets: remainingCoreAssets,
           }
         : undefined;
     const hasMore = nextParams !== undefined;
@@ -1039,19 +1295,19 @@ export const migrate = publicProcedure.migration.migrate.handler(
           signer: sourcePubkey,
           feePayer,
           template: allDrafts[0],
-        }),
+        })
       );
       txMetadata.push(JITO_TIP_METADATA);
     }
 
     // Step 5: Convert drafts to VersionedTransactions and sign with fee payer
     const allTxs = await Promise.all(
-      allDrafts.map((draft) => toVersionedTx(draft)),
+      allDrafts.map((draft) => toVersionedTx(draft))
     );
 
     // Determine which client wallets are required signers on a transaction
     function getRequiredClientSigners(
-      tx: VersionedTransaction,
+      tx: VersionedTransaction
     ): ("source" | "destination")[] {
       const numRequired = tx.message.header.numRequiredSignatures;
       const requiredKeys = tx.message.staticAccountKeys
@@ -1097,11 +1353,13 @@ export const migrate = publicProcedure.migration.migrate.handler(
       },
       estimatedSolFee: await toTokenAmountOutput(
         new BN(txFees),
-        NATIVE_MINT.toBase58(),
+        NATIVE_MINT.toBase58()
       ),
       warnings: warnings.length > 0 ? warnings : undefined,
+      manualHotspots: manualHotspots.length > 0 ? manualHotspots : undefined,
+      manualAssets: manualAssets.length > 0 ? manualAssets : undefined,
       hasMore,
       nextParams,
     };
-  },
+  }
 );
