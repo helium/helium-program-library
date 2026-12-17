@@ -245,7 +245,7 @@ const getMultipleAccountsInfo = async (
     )
   ).flat();
 
-const fetchTokens = async (
+export const fetchTokens = async (
   connection: Connection,
   owner: PublicKey
 ): Promise<TokenHolding[]> => {

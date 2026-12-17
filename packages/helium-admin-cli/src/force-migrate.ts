@@ -8,11 +8,6 @@ import { chunks, HNT_MINT, sleep } from "@helium/spl-utils";
 import { init as initVsr } from "@helium/voter-stake-registry-sdk";
 import { init as initWelcomePack } from "@helium/welcome-pack-sdk";
 import {
-  getAssociatedTokenAddressSync,
-  TOKEN_2022_PROGRAM_ID,
-  TOKEN_PROGRAM_ID,
-} from "@solana/spl-token";
-import {
   Connection,
   Keypair,
   LAMPORTS_PER_SOL,
@@ -23,6 +18,7 @@ import path from "path";
 import yargs from "yargs/yargs";
 import {
   Classification,
+  ClassifyOptions,
   classifyWallet,
   mintsToPrice,
 } from "./force-migrate/classify";
@@ -34,6 +30,7 @@ import {
   fetchEntityKeys,
 } from "./force-migrate/endpoint";
 import {
+  Assessment,
   CommitDeps,
   dryRunReading,
   Pacer,
@@ -70,6 +67,7 @@ import {
 } from "./force-migrate/credentials";
 import { isInsideGitWorkTree } from "./force-migrate/out-dir";
 import {
+  fetchTokens,
   fetchWalletOverview,
   OverviewContext,
   WalletOverview,
@@ -120,34 +118,44 @@ const reportWallet = async (
   }
 };
 
-/** Mints of the SPL Token and Token-2022 accounts a World wallet holds. */
+/**
+ * Mints of the SPL Token and Token-2022 accounts a World wallet holds. Only
+ * the derived ATA is the destination; another account of the mint is not.
+ */
 const worldWalletMints = async (
   connection: Connection,
-  wallet: string
-): Promise<string[]> => {
-  const owner = new PublicKey(wallet);
-  const held = await Promise.all(
-    [TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID].map(async (programId) => {
-      const { value } = await connection.getParsedTokenAccountsByOwner(owner, {
-        programId,
-      });
-      // Only the derived ATA is the destination; another account of the mint
-      // is not.
-      return value
-        .map(({ pubkey, account }) => ({
-          pubkey,
-          mint: new PublicKey(account.data.parsed.info.mint),
-        }))
-        .filter(({ pubkey, mint }) =>
-          pubkey.equals(
-            getAssociatedTokenAddressSync(mint, owner, true, programId)
-          )
-        )
-        .map(({ mint }) => mint.toBase58());
-    })
-  );
-  return held.flat();
-};
+  wallet: PublicKey
+): Promise<string[]> =>
+  (await fetchTokens(connection, wallet))
+    .filter((t) => t.associated)
+    .map((t) => t.mint);
+
+/** A wallet as the commit run assesses it. */
+const assessmentOf = (
+  overview: WalletOverview,
+  known: Prices,
+  options: ClassifyOptions
+): Assessment => ({
+  overview,
+  classification: classifyWallet(overview, known, options),
+  unpriced: unpricedMovable(overview, known),
+});
+
+/** The endpoint and chain reads that --rehearse and --commit share. */
+const endpointDeps = (
+  connection: Connection,
+  apiUrl: CommitApiUrl,
+  callsPerHour: number
+) => ({
+  entityKeys: (owner: string) => fetchEntityKeys(axiosHttp, apiUrl, owner),
+  destinationMints: (destination: PublicKey) =>
+    worldWalletMints(connection, destination),
+  migrate: (body: unknown) =>
+    axiosHttp.post(`${apiUrl}/migration/migrate`, body),
+  lookupTable: (key: PublicKey) =>
+    connection.getAddressLookupTable(key).then((r) => r.value),
+  pacer: new Pacer(callsPerHour, Date.now, sleep),
+});
 
 /** The live dependencies of --rehearse. Not one of them signs or sends. */
 const rehearseDeps = (a: {
@@ -164,15 +172,9 @@ const rehearseDeps = (a: {
   minUsd: a.minUsd,
   zeroByteRentLamports: a.zeroByteRentLamports,
   standIn: () => Keypair.generate().publicKey,
-  entityKeys: (owner) => fetchEntityKeys(axiosHttp, a.apiUrl, owner),
   lamports: (key) => a.connection.getBalance(key),
-  destinationMints: (destination) =>
-    worldWalletMints(a.connection, destination.toBase58()),
-  migrate: (body) => axiosHttp.post(`${a.apiUrl}/migration/migrate`, body),
-  lookupTable: (key) =>
-    a.connection.getAddressLookupTable(key).then((r) => r.value),
   simulate: rpcSimulate(a.connection),
-  pacer: new Pacer(a.callsPerHour, Date.now, sleep),
+  ...endpointDeps(a.connection, a.apiUrl, a.callsPerHour),
 });
 
 export async function run(args: any = process.argv) {
@@ -423,10 +425,7 @@ export async function run(args: any = process.argv) {
         { minUsd: argv.minUsd, edgeUsd: argv.edgeUsd },
         solBelowRent
       );
-      return {
-        classification: reading.classification,
-        leftovers: reading.leftovers ?? undefined,
-      };
+      return { ...reading, leftovers: reading.leftovers ?? undefined };
     } catch (e) {
       console.error(e instanceof Error ? e.message : String(e));
       process.exit(1);
@@ -508,14 +507,10 @@ export async function run(args: any = process.argv) {
           line: report.line,
           owner: new PublicKey(report.magicWallet),
           // The wallet as the commit run assesses it.
-          assessment: {
-            overview: report.overview,
-            classification: classifyWallet(report.overview, known, {
-              minUsd: argv.minUsd,
-              edgeUsd: argv.edgeUsd,
-            }),
-            unpriced: unpricedMovable(report.overview, known),
-          },
+          assessment: assessmentOf(report.overview, known, {
+            minUsd: argv.minUsd,
+            edgeUsd: argv.edgeUsd,
+          }),
           privy: privyResult,
         });
       }
@@ -609,29 +604,19 @@ const commit = async (a: CommitArgs): Promise<void> => {
     assess: async (owner) => {
       const overview = await fetchWalletOverview(a.ctx, owner);
       const known = await a.prices.load(mintsToPrice(overview));
-      return {
-        overview,
-        classification: classifyWallet(overview, known, {
-          minUsd: a.minUsd,
-          edgeUsd: a.edgeUsd,
-        }),
-        unpriced: unpricedMovable(overview, known),
-      };
+      return assessmentOf(overview, known, {
+        minUsd: a.minUsd,
+        edgeUsd: a.edgeUsd,
+      });
     },
     destination: privyDestination(a.credentials.privy, axiosHeaderHttp),
     express: {
       session: (email, expected) => express.session(email, expected),
       signTx: (session, tx) => express.signTx(session, tx),
     },
-    entityKeys: (owner) => fetchEntityKeys(axiosHttp, a.apiUrl, owner),
-    destinationMints: (destination) =>
-      worldWalletMints(a.ctx.connection, destination.toBase58()),
-    migrate: (body) => axiosHttp.post(`${a.apiUrl}/migration/migrate`, body),
-    lookupTable: (key) =>
-      a.ctx.connection.getAddressLookupTable(key).then((r) => r.value),
+    ...endpointDeps(a.ctx.connection, a.apiUrl, a.callsPerHour),
     chain,
     sendOptions: DEFAULT_SEND_OPTIONS,
-    pacer: new Pacer(a.callsPerHour, Date.now, sleep),
     log,
     manual: (m) =>
       fs.appendFileSync(
