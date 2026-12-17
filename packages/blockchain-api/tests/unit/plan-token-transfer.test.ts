@@ -25,11 +25,15 @@ const mint = Keypair.generate().publicKey;
 const TRANSFER_CHECKED = 12;
 const CLOSE_ACCOUNT = 9;
 const CREATE_IDEMPOTENT = 1;
+const TRANSFER_FEE_EXTENSION = 26;
+const HARVEST_WITHHELD_TO_MINT = 4;
 
 // Token-2022 extension numbers and account types, from the program's layout.
 const TRANSFER_FEE_AMOUNT = 2;
+const DEFAULT_ACCOUNT_STATE = 6;
 const NON_TRANSFERABLE = 9;
 const TRANSFER_HOOK = 14;
+const PAUSABLE_CONFIG = 26;
 const MINT_TYPE = 1;
 const ACCOUNT_TYPE = 2;
 
@@ -199,7 +203,7 @@ describe("planTokenTransfer", () => {
     expect(warning).to.eq(undefined);
   });
 
-  it("keeps a source account with withheld transfer fees open, with a warning", () => {
+  it("harvests the withheld transfer fees of the source account to the mint, then closes it", () => {
     const { group, warning } = plan({
       sourceAccount: account(
         TOKEN_2022_PROGRAM_ID,
@@ -209,10 +213,15 @@ describe("planTokenTransfer", () => {
       ),
     });
 
-    expect(kinds(group)).to.deep.eq([CREATE_IDEMPOTENT, TRANSFER_CHECKED]);
-    expect(warning).to.eq(
-      `Left the source token account of ${mint.toBase58()} open: it holds withheld transfer fees and cannot be closed`
-    );
+    expect(kinds(group)).to.deep.eq([
+      CREATE_IDEMPOTENT,
+      TRANSFER_CHECKED,
+      TRANSFER_FEE_EXTENSION,
+      CLOSE_ACCOUNT,
+    ]);
+    expect(group![2].data[1]).to.eq(HARVEST_WITHHELD_TO_MINT);
+    expect(group![3].keys[1].pubkey.equals(feePayer)).to.eq(true);
+    expect(warning).to.eq(undefined);
   });
 
   it("skips a frozen source account", () => {
@@ -320,5 +329,96 @@ describe("planTokenTransfer", () => {
 
     expect(kinds(group)).to.deep.eq([TRANSFER_CHECKED, CLOSE_ACCOUNT]);
     expect(group![1].keys[1].pubkey.equals(destination)).to.eq(true);
+  });
+
+  it("treats a destination token account that another key owns as missing", () => {
+    const { group } = plan({
+      destinationAccount: account(
+        TOKEN_2022_PROGRAM_ID,
+        extended(
+          tokenAccountData(Keypair.generate().publicKey, BigInt(0)),
+          ACCOUNT_TYPE,
+          []
+        )
+      ),
+    });
+
+    expect(kinds(group)).to.deep.eq([
+      CREATE_IDEMPOTENT,
+      TRANSFER_CHECKED,
+      CLOSE_ACCOUNT,
+    ]);
+    expect(group![2].keys[1].pubkey.equals(feePayer)).to.eq(true);
+  });
+
+  it("skips a token whose destination token account is frozen, for a manual migration", () => {
+    const { group, warning, manualReason } = plan({
+      destinationAccount: account(
+        TOKEN_2022_PROGRAM_ID,
+        extended(
+          tokenAccountData(destination, BigInt(0), AccountState.Frozen),
+          ACCOUNT_TYPE,
+          []
+        )
+      ),
+    });
+
+    expect(group).to.eq(null);
+    expect(manualReason).to.eq(
+      "the destination token account is frozen and cannot receive it"
+    );
+    expect(warning).to.eq(`Skipping ${mint.toBase58()}: ${manualReason}`);
+  });
+
+  it("skips a token whose mint creates frozen accounts when the destination has none", () => {
+    const { group, manualReason } = plan({
+      mintAccount: account(
+        TOKEN_2022_PROGRAM_ID,
+        extended(mintData(), MINT_TYPE, [
+          extension(DEFAULT_ACCOUNT_STATE, Buffer.from([AccountState.Frozen])),
+        ])
+      ),
+      destinationAccount: null,
+    });
+
+    expect(group).to.eq(null);
+    expect(manualReason).to.eq(
+      "the mint creates frozen token accounts, so the destination cannot receive it"
+    );
+  });
+
+  it("skips a token whose mint is paused", () => {
+    const paused = Buffer.concat([
+      Keypair.generate().publicKey.toBuffer(),
+      Buffer.from([1]),
+    ]);
+    const { group, manualReason } = plan({
+      mintAccount: account(
+        TOKEN_2022_PROGRAM_ID,
+        extended(mintData(), MINT_TYPE, [extension(PAUSABLE_CONFIG, paused)])
+      ),
+    });
+
+    expect(group).to.eq(null);
+    expect(manualReason).to.eq("the mint is paused and cannot be transferred");
+  });
+
+  it("moves a token whose mint has a pause config that is not paused", () => {
+    const resumed = Buffer.concat([
+      Keypair.generate().publicKey.toBuffer(),
+      Buffer.from([0]),
+    ]);
+    const { group } = plan({
+      mintAccount: account(
+        TOKEN_2022_PROGRAM_ID,
+        extended(mintData(), MINT_TYPE, [extension(PAUSABLE_CONFIG, resumed)])
+      ),
+    });
+
+    expect(kinds(group)).to.deep.eq([
+      CREATE_IDEMPOTENT,
+      TRANSFER_CHECKED,
+      CLOSE_ACCOUNT,
+    ]);
   });
 });

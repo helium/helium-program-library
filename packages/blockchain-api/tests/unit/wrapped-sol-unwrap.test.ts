@@ -11,6 +11,7 @@ import { expect } from "chai";
 import { describe, it } from "mocha";
 import {
   solTransferGroup,
+  sourceCannotSendSol,
   wrappedSolLamports,
 } from "../../src/server/api/routers/migration/procedures/helpers/wrapped-sol-unwrap";
 
@@ -113,5 +114,23 @@ describe("solTransferGroup", () => {
 
     expect(group).to.have.length(1);
     expect(group[0].data.readUInt32LE(0)).to.eq(SYSTEM_TRANSFER);
+  });
+});
+
+describe("sourceCannotSendSol", () => {
+  const systemAccount = (data: Buffer): AccountInfo<Buffer> => ({
+    owner: PublicKey.default,
+    data,
+    lamports: 5_000_000,
+    executable: false,
+  });
+
+  it("is true for a source that is a nonce account", () => {
+    expect(sourceCannotSendSol(systemAccount(Buffer.alloc(80)))).to.eq(true);
+  });
+
+  it("is false for a plain wallet or a missing account", () => {
+    expect(sourceCannotSendSol(systemAccount(Buffer.alloc(0)))).to.eq(false);
+    expect(sourceCannotSendSol(null)).to.eq(false);
   });
 });

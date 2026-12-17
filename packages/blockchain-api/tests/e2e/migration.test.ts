@@ -20,7 +20,6 @@ import {
   getAccount,
   getAssociatedTokenAddressSync,
   getMintLen,
-  getTransferFeeAmount,
   mintTo,
   NATIVE_MINT,
   TOKEN_2022_PROGRAM_ID,
@@ -524,7 +523,7 @@ describe("migration", () => {
     expect(await connection.getAccountInfo(sourceAta)).to.equal(null);
   });
 
-  it("leaves a Token-2022 source account that holds withheld fees open, with a warning", async () => {
+  it("harvests the withheld fees of a Token-2022 source account to the mint and closes it", async () => {
     const withheldSource = Keypair.generate();
     const withheldDestination = Keypair.generate();
     const mint = await createTransferFeeMint();
@@ -573,10 +572,6 @@ describe("migration", () => {
       tokens: [{ mint: mint.toBase58(), amount: "0" }],
     });
 
-    expect(
-      result.warnings!.some((w) => w.includes("withheld transfer fees"))
-    ).to.equal(true);
-
     await signAndSubmitTransactionData(
       connection,
       result.transactionData,
@@ -596,14 +591,8 @@ describe("migration", () => {
       TOKEN_2022_PROGRAM_ID
     );
     expect(received.amount).to.equal(BigInt(921_600));
-    const left = await getAccount(
-      connection,
-      sourceAta,
-      undefined,
-      TOKEN_2022_PROGRAM_ID
-    );
-    expect(left.amount).to.equal(BigInt(0));
-    expect(getTransferFeeAmount(left)?.withheldAmount).to.equal(BigInt(40_000));
+    expect(received.owner.equals(withheldDestination.publicKey)).to.equal(true);
+    expect(await connection.getAccountInfo(sourceAta)).to.equal(null);
   });
 
   it("migrates an MPL Core asset to the destination", async () => {
