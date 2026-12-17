@@ -1659,7 +1659,6 @@ describe("wrapped SOL", () => {
         owner: Keypair.generate().publicKey.toBase58(),
         overview,
         moveMints: new Set([SOL_MINT, HNT]),
-        shape: "tokens",
       },
       [],
       Keypair.generate().publicKey
@@ -1673,7 +1672,6 @@ describe("wrapped SOL", () => {
         owner: Keypair.generate().publicKey.toBase58(),
         overview: { ...empty(), tokens: [wsol(1_000_000)] },
         moveMints: new Set([SOL_MINT, HNT]),
-        shape: "tokens",
       },
       [],
       Keypair.generate().publicKey
@@ -2147,7 +2145,6 @@ describe("SOL in a nonce account", () => {
         owner: Keypair.generate().publicKey.toBase58(),
         overview: { ...locked(), tokens: [hnt(10)] },
         moveMints: new Set([SOL_MINT, HNT]),
-        shape: "tokens",
       },
       [],
       Keypair.generate().publicKey
@@ -2170,7 +2167,6 @@ describe("migrateRequest entry cap", () => {
           assets: Array.from({ length: 101 }, () => coreAsset()),
         },
         moveMints: new Set(tokens.map((t) => t.mint)),
-        shape: "tokens",
       },
       [],
       Keypair.generate().publicKey
@@ -2192,7 +2188,6 @@ describe("migrateRequest entry cap", () => {
           tokens,
         },
         moveMints: new Set(tokens.map((t) => t.mint)),
-        shape: "tokens",
       },
       [],
       Keypair.generate().publicKey
@@ -2209,7 +2204,6 @@ describe("migrateRequest entry cap", () => {
         owner: Keypair.generate().publicKey.toBase58(),
         overview: { ...empty(), assets: [listed, other] },
         moveMints: new Set(),
-        shape: "tokens",
       },
       [],
       Keypair.generate().publicKey,

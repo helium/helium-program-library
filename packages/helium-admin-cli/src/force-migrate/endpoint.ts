@@ -1,4 +1,4 @@
-import { PublicKey, VersionedTransaction } from "@solana/web3.js";
+import { PublicKey } from "@solana/web3.js";
 import axios from "axios";
 import { SOL_MINT } from "./classify";
 import {
@@ -59,36 +59,6 @@ export const axiosHttp: Http = {
   },
 };
 
-const COMPUTE_BUDGET = "ComputeBudget111111111111111111111111111111";
-
-export type DecodedTx = {
-  signatures: number;
-  computeUnitLimit: number | null;
-  /** Micro-lamports per CU. */
-  computeUnitPrice: number | null;
-};
-
-/** Reads the signer count and ComputeBudget settings of one transaction. */
-export const decodeTx = (base64: string): DecodedTx => {
-  const tx = VersionedTransaction.deserialize(Buffer.from(base64, "base64"));
-  const keys = tx.message.staticAccountKeys;
-  let computeUnitLimit: number | null = null;
-  let computeUnitPrice: number | null = null;
-  for (const ix of tx.message.compiledInstructions) {
-    if (keys[ix.programIdIndex]?.toBase58() !== COMPUTE_BUDGET) continue;
-    const data = Buffer.from(ix.data);
-    if (data[0] === 2 && data.length >= 5)
-      computeUnitLimit = data.readUInt32LE(1);
-    if (data[0] === 3 && data.length >= 9)
-      computeUnitPrice = Number(data.readBigUInt64LE(1));
-  }
-  return {
-    signatures: tx.message.header.numRequiredSignatures,
-    computeUnitLimit,
-    computeUnitPrice,
-  };
-};
-
 export type MigrateResponse = {
   transactionData: {
     transactions: {
@@ -98,11 +68,11 @@ export type MigrateResponse = {
   };
   estimatedSolFee: { amount: string };
   warnings?: string[];
-  /** Hotspots left for a manual migration. Parsed by the commit run. */
+  /** Hotspots left for a manual migration. Parsed by commit and rehearse. */
   manualHotspots?: unknown;
   /**
    * Tokens and MPL Core assets the endpoint skipped and a retry cannot move.
-   * Parsed by the commit run.
+   * Parsed by commit and rehearse.
    */
   manualAssets?: unknown;
   hasMore?: boolean;

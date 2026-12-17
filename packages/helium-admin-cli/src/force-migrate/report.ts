@@ -121,9 +121,9 @@ export class RunSummary {
   destinationsSelf = 0;
   destinationsOther = 0;
   walletCrons = 0;
-  /** claim_payer lamports per wallet that strands some. In no fee or SOL total. */
+  /** claim_payer lamports per wallet that strands some. In no SOL total. */
   private readonly claimPayerStranded: Lamports[] = [];
-  /** claim_payer lamports per wallet with no cron. In no fee or SOL total. */
+  /** claim_payer lamports per wallet with no cron. In no SOL total. */
   private readonly claimPayerOrphaned: Lamports[] = [];
   delegationBots = 0;
   /** Worst status per email; an email with a failed wallet is in errorEmails. */

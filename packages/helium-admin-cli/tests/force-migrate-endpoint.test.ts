@@ -1,47 +1,75 @@
-import {
-  ComputeBudgetProgram,
-  Keypair,
-  PublicKey,
-  SystemProgram,
-  TransactionMessage,
-  VersionedTransaction,
-} from "@solana/web3.js";
 import { expect } from "chai";
 import {
   commitApiUrl,
-  decodeTx,
   DEFAULT_API_URL,
+  fetchEntityKeys,
+  Http,
+  HttpResponse,
+  RateLimited,
 } from "../src/force-migrate/endpoint";
 
-/** A v0 transaction with two signers and the given ComputeBudget settings. */
-const tx = (limit: number, price: number): string => {
-  const payer = Keypair.generate().publicKey;
-  const source = Keypair.generate().publicKey;
-  const message = new TransactionMessage({
-    payerKey: payer,
-    recentBlockhash: PublicKey.default.toBase58(),
-    instructions: [
-      ComputeBudgetProgram.setComputeUnitLimit({ units: limit }),
-      ComputeBudgetProgram.setComputeUnitPrice({ microLamports: price }),
-      SystemProgram.transfer({
-        fromPubkey: source,
-        toPubkey: payer,
-        lamports: 1,
-      }),
-    ],
-  }).compileToV0Message();
-  return Buffer.from(new VersionedTransaction(message).serialize()).toString(
-    "base64"
-  );
+/** An Http that answers every GET with `res` and records the URLs. */
+const fakeHttp = (res: HttpResponse) => {
+  const urls: string[] = [];
+  const http: Http = {
+    get: async (url) => {
+      urls.push(url);
+      return res;
+    },
+    post: async () => {
+      throw new Error("no POST expected");
+    },
+  };
+  return { http, urls };
 };
 
-describe("decodeTx", () => {
-  it("reads signers, CU limit and CU price", () => {
-    expect(decodeTx(tx(200_000, 1_234))).to.deep.equal({
-      signatures: 2,
-      computeUnitLimit: 200_000,
-      computeUnitPrice: 1_234,
+describe("fetchEntityKeys", () => {
+  const api = "https://blockchain-api.web.helium.io/api/v1";
+
+  it("GETs the hotspots route and returns the entity keys", async () => {
+    const { http, urls } = fakeHttp({
+      status: 200,
+      data: { hotspots: [{ entityKey: "a" }, { entityKey: "b" }] },
     });
+    expect(await fetchEntityKeys(http, api, "own er")).to.deep.equal([
+      "a",
+      "b",
+    ]);
+    expect(urls).to.deep.equal([
+      `${api}/migration/hotspots?walletAddress=own%20er`,
+    ]);
+  });
+
+  it("throws RateLimited on 429 and on a RATE_LIMITED code", async () => {
+    for (const res of [
+      { status: 429, data: {} },
+      { status: 400, data: { code: "RATE_LIMITED" } },
+    ]) {
+      let err: unknown;
+      try {
+        await fetchEntityKeys(fakeHttp(res).http, api, "o");
+      } catch (e) {
+        err = e;
+      }
+      expect(err).to.be.instanceOf(RateLimited);
+    }
+  });
+
+  it("returns the endpoint error for any other non-200", async () => {
+    expect(
+      await fetchEntityKeys(
+        fakeHttp({ status: 500, data: { code: "BOOM", message: "x" } }).http,
+        api,
+        "o"
+      )
+    ).to.deep.equal({ status: 500, code: "BOOM", message: "x" });
+    expect(
+      await fetchEntityKeys(
+        fakeHttp({ status: 502, data: null }).http,
+        api,
+        "o"
+      )
+    ).to.deep.equal({ status: 502, code: "HTTP_502", message: "" });
   });
 });
 
