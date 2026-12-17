@@ -141,16 +141,22 @@ const newFanout = (key: PublicKey, ctx: Context) =>
 
 const SYSTEM_TRANSFER = 2;
 
+const systemType = (data: Buffer) =>
+  data.length >= 4 ? data.readUInt32LE(0) : null;
+
+/** A system transfer with its from and to keys. */
+const isSystemTransfer = ({ keys, data }: Instruction) =>
+  systemType(data) === SYSTEM_TRANSFER && keys.length >= 2;
+
 /**
  * Only a transfer. The tip transfer of the endpoint has the source as a third
  * key, so more keys than two are not a fault.
  */
-const system: Rule = ({ keys, data }, ctx) => {
-  const type = data.length >= 4 ? data.readUInt32LE(0) : null;
-  if (type !== SYSTEM_TRANSFER || keys.length < 2)
-    return { why: `system instruction ${type} is not allowed` };
+const system: Rule = (ix, ctx) => {
+  if (!isSystemTransfer(ix))
+    return { why: `system instruction ${systemType(ix.data)} is not allowed` };
   const instruction = "system transfer";
-  const [from, to] = keys;
+  const [from, to] = ix.keys;
   if (from.equals(ctx.source))
     return to.equals(ctx.destination)
       ? null
@@ -580,6 +586,14 @@ const scheduleTask: Known = {
 // stores and returns the hotspot to the owner.
 const boundOnChain: Known = { accounts: 0, check: () => null };
 
+const REMOVE_ENTITY_FROM_CRON = "remove_entity_from_cron_v0";
+const CLOSE_ENTITY_CLAIM_CRON = "close_entity_claim_cron_v0";
+const UPDATE_COMPRESSION_DESTINATION = "update_compression_destination_v0";
+const BUBBLEGUM_TRANSFER = "transfer";
+const CLOSE_WELCOME_PACK = "close_welcome_pack_v0";
+// Accounts of close_welcome_pack_v0: 10 recipient.
+const WELCOME_PACK_RECIPIENT = 10;
+
 const RULES: [PublicKey, Rule][] = [
   [ComputeBudgetProgram.programId, allowed],
   [MEMO_PROGRAM_ID, allowed],
@@ -597,21 +611,21 @@ const RULES: [PublicKey, Rule][] = [
   [
     BUBBLEGUM_PROGRAM_ID,
     anchorProgram("bubblegum", {
-      transfer: bubblegumTransfer,
+      [BUBBLEGUM_TRANSFER]: bubblegumTransfer,
       [BUBBLEGUM_DELEGATE]: bubblegumDelegate,
     }),
   ],
   [
     LAZY_DISTRIBUTOR_PROGRAM_ID,
     anchorProgram("lazy-distributor", {
-      update_compression_destination_v0: updateCompressionDestination,
+      [UPDATE_COMPRESSION_DESTINATION]: updateCompressionDestination,
     }),
   ],
   [
     HPL_CRONS_PROGRAM_ID,
     anchorProgram("hpl-crons", {
-      remove_entity_from_cron_v0: removeEntityFromCron,
-      close_entity_claim_cron_v0: closeEntityClaimCron,
+      [REMOVE_ENTITY_FROM_CRON]: removeEntityFromCron,
+      [CLOSE_ENTITY_CLAIM_CRON]: closeEntityClaimCron,
     }),
   ],
   [
@@ -624,7 +638,7 @@ const RULES: [PublicKey, Rule][] = [
   ],
   [
     WELCOME_PACK_PROGRAM_ID,
-    anchorProgram("welcome-pack", { close_welcome_pack_v0: boundOnChain }),
+    anchorProgram("welcome-pack", { [CLOSE_WELCOME_PACK]: boundOnChain }),
   ],
 ];
 
@@ -650,13 +664,29 @@ const instructionsOf = (
   }
 };
 
+// Accounts of close_mini_fanout_v0: 1 mini_fanout.
+const isCloseMiniFanout = (ix: Instruction) =>
+  isKnown(ix, MINI_FANOUT_PROGRAM_ID, CLOSE_MINI_FANOUT, { accounts: 2 });
+
+const isRemoveEntityFromCron = (ix: Instruction) =>
+  isKnown(
+    ix,
+    HPL_CRONS_PROGRAM_ID,
+    REMOVE_ENTITY_FROM_CRON,
+    removeEntityFromCron
+  );
+
+const isUpdateCompressionDestination = (ix: Instruction) =>
+  isKnown(
+    ix,
+    LAZY_DISTRIBUTOR_PROGRAM_ID,
+    UPDATE_COMPRESSION_DESTINATION,
+    updateCompressionDestination
+  );
+
 /** The mini fanouts the response closes. Accounts: 1 mini_fanout. */
 const closedFanouts = (all: Instruction[]): PublicKey[] =>
-  all
-    .filter((ix) =>
-      isKnown(ix, MINI_FANOUT_PROGRAM_ID, CLOSE_MINI_FANOUT, { accounts: 2 })
-    )
-    .map((ix) => ix.keys[1]);
+  all.filter(isCloseMiniFanout).map((ix) => ix.keys[1]);
 
 /**
  * The mini fanouts the response creates for the destination with the fee
@@ -796,14 +826,6 @@ export const checkRecipients = (
   return setFault(resolved, ctx);
 };
 
-const REMOVE_ENTITY_FROM_CRON = "remove_entity_from_cron_v0";
-const CLOSE_ENTITY_CLAIM_CRON = "close_entity_claim_cron_v0";
-const UPDATE_COMPRESSION_DESTINATION = "update_compression_destination_v0";
-const BUBBLEGUM_TRANSFER = "transfer";
-const CLOSE_WELCOME_PACK = "close_welcome_pack_v0";
-// Accounts of close_welcome_pack_v0: 10 recipient.
-const WELCOME_PACK_RECIPIENT = 10;
-
 /**
  * A response that passed checkRecipients takes down claim automation of the
  * source: it removes a claim from the cron, or it closes the cron.
@@ -815,12 +837,7 @@ export const carriesCronTeardown = (
   txs.some((tx) =>
     instructionsOf(tx, tables)?.some(
       (ix) =>
-        isKnown(
-          ix,
-          HPL_CRONS_PROGRAM_ID,
-          REMOVE_ENTITY_FROM_CRON,
-          removeEntityFromCron
-        ) ||
+        isRemoveEntityFromCron(ix) ||
         isKnown(
           ix,
           HPL_CRONS_PROGRAM_ID,
@@ -834,9 +851,7 @@ export const carriesCronTeardown = (
 const isSourceToDestination = (ix: Instruction | undefined, ctx: Context) =>
   !!ix &&
   ix.program.equals(SystemProgram.programId) &&
-  ix.data.length >= 4 &&
-  ix.data.readUInt32LE(0) === SYSTEM_TRANSFER &&
-  ix.keys.length >= 2 &&
+  isSystemTransfer(ix) &&
   ix.keys[0].equals(ctx.source) &&
   ix.keys[1].equals(ctx.destination);
 
@@ -872,12 +887,7 @@ const setFault = (
     for (const [i, ix] of instructions.entries()) {
       const at = `tx ${t + 1} ix ${i + 1}`;
       if (
-        isKnown(
-          ix,
-          HPL_CRONS_PROGRAM_ID,
-          REMOVE_ENTITY_FROM_CRON,
-          removeEntityFromCron
-        ) &&
+        isRemoveEntityFromCron(ix) &&
         !isSourceToDestination(instructions[i + 1], ctx)
       )
         return refused(
@@ -899,12 +909,7 @@ const setFault = (
         // builds no other reset for a hotspot in a pack.
         const reset = all.some(
           (u) =>
-            (isKnown(
-              u,
-              LAZY_DISTRIBUTOR_PROGRAM_ID,
-              UPDATE_COMPRESSION_DESTINATION,
-              updateCompressionDestination
-            ) &&
+            (isUpdateCompressionDestination(u) &&
               u.keys[0].equals(recipient)) ||
             (isKnown(u, WELCOME_PACK_PROGRAM_ID, CLOSE_WELCOME_PACK, {
               accounts: WELCOME_PACK_RECIPIENT + 1,
@@ -916,10 +921,7 @@ const setFault = (
             `${at} bubblegum ${BUBBLEGUM_TRANSFER}: the hotspot's rewards destination is not reset`
           );
       }
-      if (
-        !isKnown(ix, MINI_FANOUT_PROGRAM_ID, CLOSE_MINI_FANOUT, { accounts: 2 })
-      )
-        continue;
+      if (!isCloseMiniFanout(ix)) continue;
       const label = `${at} mini-fanout ${CLOSE_MINI_FANOUT}`;
       const split = ctx.splits.find((s) =>
         ix.keys[1].equals(new PublicKey(s.fanout))
@@ -939,12 +941,7 @@ const setFault = (
         !!replacement &&
         all.some(
           (u) =>
-            isKnown(
-              u,
-              LAZY_DISTRIBUTOR_PROGRAM_ID,
-              UPDATE_COMPRESSION_DESTINATION,
-              updateCompressionDestination
-            ) &&
+            isUpdateCompressionDestination(u) &&
             u.keys[0].equals(recipient) &&
             u.keys[2].equals(replacement.key)
         );
