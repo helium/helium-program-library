@@ -387,13 +387,18 @@ const fetchWelcomePacks = async (
     { length: user.nextId },
     (_, i) => welcomePackKey(owner, i)[0]
   );
-  const [packs, infos] = await Promise.all([
-    welcomePackProgram.account.welcomePackV0.fetchMultiple(keys),
-    getMultipleAccountsInfo(connection, keys),
-  ]);
+  type WelcomePack = Awaited<
+    ReturnType<typeof welcomePackProgram.account.welcomePackV0.fetch>
+  >;
+  const infos = await getMultipleAccountsInfo(connection, keys);
   return keys.flatMap((key, i) => {
-    const pack = packs[i];
     const info = infos[i];
+    const pack = info
+      ? welcomePackProgram.coder.accounts.decode<WelcomePack>(
+          "welcomePackV0",
+          info.data
+        )
+      : null;
     return pack && info
       ? [
           {
@@ -416,18 +421,11 @@ export const splitShare = (
   wallet: PublicKey,
   share: MiniFanout["shares"][number]["share"]
 ): SplitShare => {
+  const base = { wallet: wallet.toBase58() };
   if (share.fixed)
-    return {
-      wallet: wallet.toBase58(),
-      kind: "fixed",
-      amount: share.fixed.amount.toString(),
-    };
+    return { ...base, kind: "fixed", amount: share.fixed.amount.toString() };
   if (share.share)
-    return {
-      wallet: wallet.toBase58(),
-      kind: "share",
-      amount: String(share.share.amount),
-    };
+    return { ...base, kind: "share", amount: String(share.share.amount) };
   throw new Error(`the share of ${wallet.toBase58()} has no amount`);
 };
 
@@ -501,7 +499,7 @@ const fetchRecipients = async (
 };
 
 /** What a claim URL claims, from its path. */
-export const claimKind = (url: string): ClaimKind =>
+const claimKind = (url: string): ClaimKind =>
   url.includes("/v1/tuktuk/wallet/")
     ? "wallet"
     : url.includes("/v1/tuktuk/kta/")
@@ -525,13 +523,24 @@ const fetchAutomation = async (
     Buffer.from("claim_payer"),
     owner.toBuffer(),
   ])[0];
-  const [mapping, [mappingInfo, claimPayerInfo]] = await Promise.all([
-    cronProgram.account.cronJobNameMappingV0.fetchNullable(nameMapping),
-    getMultipleAccountsInfo(connection, [nameMapping, claimPayer]),
-  ]);
+  type CronJobNameMapping = Awaited<
+    ReturnType<typeof cronProgram.account.cronJobNameMappingV0.fetch>
+  >;
+  type CronJob = Awaited<
+    ReturnType<typeof cronProgram.account.cronJobV0.fetch>
+  >;
+  const [mappingInfo, claimPayerInfo] = await getMultipleAccountsInfo(
+    connection,
+    [nameMapping, claimPayer]
+  );
   const claimPayerLamports = lamports(claimPayerInfo?.lamports ?? 0);
-  if (!mapping || !mappingInfo) return { cron: null, claimPayerLamports };
-  const cronJob = mapping.cronJob;
+  // As fetchNullable: no account, or an empty one, is none.
+  if (!mappingInfo || mappingInfo.data.length === 0)
+    return { cron: null, claimPayerLamports };
+  const { cronJob } = cronProgram.coder.accounts.decode<CronJobNameMapping>(
+    "cronJobNameMappingV0",
+    mappingInfo.data
+  );
   const taskReturnKeys = ["task_return_account_1", "task_return_account_2"].map(
     (seed) =>
       PublicKey.findProgramAddressSync(
@@ -544,8 +553,7 @@ const fetchAutomation = async (
   >;
   // One read of every transaction of the cron. The transaction count is not
   // read from the cron job: an attacker sets it.
-  const [job, [cronInfo, ...taskReturnInfos], txAccounts] = await Promise.all([
-    cronProgram.account.cronJobV0.fetchNullable(cronJob),
+  const [[cronInfo, ...taskReturnInfos], txAccounts] = await Promise.all([
     getMultipleAccountsInfo(connection, [cronJob, ...taskReturnKeys]),
     connection.getProgramAccounts(cronProgram.programId, {
       filters: [
@@ -559,7 +567,12 @@ const fetchAutomation = async (
       ],
     }),
   ]);
-  if (!job || !cronInfo) return { cron: null, claimPayerLamports };
+  if (!cronInfo || cronInfo.data.length === 0)
+    return { cron: null, claimPayerLamports };
+  const job = cronProgram.coder.accounts.decode<CronJob>(
+    "cronJobV0",
+    cronInfo.data
+  );
   const claims: Record<ClaimKind, number> = { wallet: 0, entity: 0, other: 0 };
   // The name mapping always refunds.
   let refund = cronInfo.lamports + mappingInfo.lamports;
