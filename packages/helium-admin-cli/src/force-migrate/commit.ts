@@ -154,10 +154,12 @@ export const pendingWork = (
   c: Classification,
   minUsd: number,
   /** False when the SOL would leave the destination below rent. */
-  solMovable = true
+  solMovableArg = true
 ): boolean => {
   if (c.walletCron || c.hotspots > 0 || c.positions > 0 || c.welcomePacks > 0)
     return true;
+  // The system program refuses a transfer from an account that carries data.
+  const solMovable = solMovableArg && !overview.solLocked;
   if (solMovable && ofValue(c.usd.sol, minUsd)) return true;
   if (movableCoreAssets(overview).length > 0) return true;
   const wsol = wrappedSolAccount(overview);
@@ -250,6 +252,41 @@ export const pending = (a: Assessment, minUsd: number, solMovable = true) =>
 /** A hotspot the endpoint left out of its calls, for a manual migration. */
 export type ManualHotspot = { entityKey: string; reason: string };
 
+/**
+ * A token (by mint) or an MPL Core asset (by asset address) the endpoint
+ * skipped and that a retry cannot move.
+ */
+export type ManualAsset = {
+  id: string;
+  kind: "token" | "core";
+  reason: string;
+};
+
+/**
+ * The assessment without the tokens and Core assets the endpoint listed in
+ * manualAssets: they are not work for this run.
+ */
+const withoutListed = (
+  a: Assessment,
+  listed: ReadonlyMap<string, ManualAsset>
+): Assessment =>
+  listed.size === 0
+    ? a
+    : {
+        overview: {
+          ...a.overview,
+          tokens: a.overview.tokens.filter((t) => !listed.has(t.mint)),
+          assets: a.overview.assets.filter((x) => !listed.has(x.id)),
+        },
+        classification: {
+          ...a.classification,
+          signals: a.classification.signals.filter(
+            (s) => !listed.has(s.kind === "nft" ? s.id : s.mint)
+          ),
+        },
+        unpriced: a.unpriced.filter((m) => !listed.has(m)),
+      };
+
 /** Edge-case signals and holdings the migrate endpoint leaves behind. */
 export const leftovers = (
   overview: WalletOverview,
@@ -276,7 +313,8 @@ export const leftovers = (
     )
       add("happy-not-movable");
   }
-  if (solBelowRent && overview.lamports > 0) add("sol-below-rent");
+  if (overview.solLocked && overview.lamports > 0) add("sol-in-nonce-account");
+  else if (solBelowRent && overview.lamports > 0) add("sol-below-rent");
   const movedAssets = new Set(movableCoreAssets(overview).map((a) => a.id));
   for (const s of c.signals) {
     const kind =
@@ -325,6 +363,7 @@ export type Decoded =
       route: Route | null;
       warnings: string[];
       manualHotspots: ManualHotspot[];
+      manualAssets: ManualAsset[];
     }
   | { kind: "bad"; reason: string };
 
@@ -341,6 +380,23 @@ const parseManualHotspots = (raw: unknown): ManualHotspot[] | null => {
   return hotspots;
 };
 
+/** The manualAssets of a response. None when absent, null when malformed. */
+const parseManualAssets = (raw: unknown): ManualAsset[] | null => {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) return null;
+  const assets: ManualAsset[] = [];
+  for (const a of raw) {
+    if (
+      typeof a?.id !== "string" ||
+      (a.kind !== "token" && a.kind !== "core") ||
+      typeof a.reason !== "string"
+    )
+      return null;
+    assets.push({ id: a.id, kind: a.kind, reason: a.reason });
+  }
+  return assets;
+};
+
 /** Decodes a response and picks its route from the tip metadata. */
 export const decode = (data: MigrateResponse): Decoded => {
   const warnings = Array.isArray(data.warnings)
@@ -348,9 +404,18 @@ export const decode = (data: MigrateResponse): Decoded => {
     : [];
   const manualHotspots = parseManualHotspots(data.manualHotspots);
   if (!manualHotspots) return { kind: "bad", reason: "manualHotspots" };
+  const manualAssets = parseManualAssets(data.manualAssets);
+  if (!manualAssets) return { kind: "bad", reason: "manualAssets" };
   const list = data.transactionData?.transactions ?? [];
   if (list.length === 0)
-    return { kind: "ok", txs: [], route: null, warnings, manualHotspots };
+    return {
+      kind: "ok",
+      txs: [],
+      route: null,
+      warnings,
+      manualHotspots,
+      manualAssets,
+    };
   const tips = list.filter((t) => t.metadata?.type === "jito_tip").length;
   if (tips > 1) return { kind: "bad", reason: "several tips" };
   if (tips === 1 && list.length === 1)
@@ -368,6 +433,7 @@ export const decode = (data: MigrateResponse): Decoded => {
       route: tips === 1 ? "bundle" : "rpc",
       warnings,
       manualHotspots,
+      manualAssets,
     };
   } catch {
     return { kind: "bad", reason: "undecodable tx" };
@@ -443,9 +509,16 @@ export const migrateWallet = async (
   if (destination.equals(owner)) return manual("destination is the source");
   const destStr = destination.toBase58();
 
+  // A landed call took down claim automation of the source. The endpoint
+  // takes down all of it, also for the hotspots it leaves on the source.
+  let cronTeardown = false;
+  const withTeardownNote = (rest: string) =>
+    cronTeardown
+      ? `${rest}; auto-claim removed for hotspots left on the source`
+      : rest;
   const fail = (reason: string): Result => ({
     outcome: "failed",
-    reason,
+    reason: withTeardownNote(reason),
     destination: destStr,
   });
   const skip = (reason: string): Result => ({
@@ -462,8 +535,7 @@ export const migrateWallet = async (
     return fail(`destination balance: ${short(e)}`);
   }
   const solMovable = (a: Assessment) =>
-    destLamports + movableSolLamports(a.overview) >=
-    deps.zeroByteRentLamports;
+    destLamports + movableSolLamports(a.overview) >= deps.zeroByteRentLamports;
   if (!pending(first, deps.minUsd, solMovable(first))) {
     const rest = leftovers(
       first.overview,
@@ -492,16 +564,21 @@ export const migrateWallet = async (
     return Array.isArray(fetched) ? fetched : fail(`hotspots ${fetched.code}`);
   };
   // What the endpoint said over all calls for the wallet: the hotspots it
-  // left for a manual migration, by entity key, and its warnings.
+  // left for a manual migration, by entity key, the tokens and Core assets it
+  // skipped, by mint or asset address, and its warnings.
   const manualHotspots = new Map<string, string>();
+  const manualAssets = new Map<string, ManualAsset>();
   const warnings = new Set<string>();
-  // A landed call took down claim automation of the source. The endpoint
-  // takes down all of it, also for the hotspots it leaves on the source.
-  let cronTeardown = false;
-  const withTeardownNote = (rest: string) =>
-    cronTeardown
-      ? `${rest}; auto-claim removed for hotspots left on the source`
-      : rest;
+  /** The hotspots and assets the endpoint listed, for a manual row. */
+  const listedEntries = (hotspotKeys?: string[]): ManualHotspot[] => [
+    ...[...manualHotspots]
+      .filter(([entityKey]) => !hotspotKeys || hotspotKeys.includes(entityKey))
+      .map(([entityKey, reason]) => ({ entityKey, reason })),
+    ...[...manualAssets.values()].map((a) => ({
+      entityKey: a.id,
+      reason: a.reason,
+    })),
+  ];
 
   // Round 2 picks up value that reached the source after round 1 built its
   // calls, such as rent refunded by a fanout close. It starts from a fresh
@@ -536,7 +613,9 @@ export const migrateWallet = async (
           },
           keys,
           destination,
-          solMovable(current)
+          solMovable(current),
+          // The endpoint skips these again: do not ask for them twice.
+          new Set(manualAssets.keys())
         );
       }
 
@@ -560,6 +639,7 @@ export const migrateWallet = async (
       const hasMore = data.hasMore === true && data.nextParams !== undefined;
       for (const h of decoded.manualHotspots)
         manualHotspots.set(h.entityKey, h.reason);
+      for (const a of decoded.manualAssets) manualAssets.set(a.id, a);
       for (const w of decoded.warnings) warnings.add(w);
       if (decoded.warnings.length > 0)
         deps.log.append({
@@ -726,18 +806,17 @@ export const migrateWallet = async (
           // Only hotspots for a manual migration are left: with no other
           // work, the wallet is as far as the endpoint takes it. More reads
           // do not change that, so the check runs on every read.
-          const { overview, classification } = after;
+          const unlistedWork = withoutListed(after, manualAssets);
+          const { overview, classification } = unlistedWork;
           const rest = leftovers(
             overview,
             classification,
             !solMovable(after),
-            [...manualHotspots]
-              .filter(([entityKey]) => left.includes(entityKey))
-              .map(([entityKey, reason]) => ({ entityKey, reason }))
+            listedEntries(left)
           );
           const others = pending(
             {
-              ...after,
+              ...unlistedWork,
               classification: {
                 ...classification,
                 hotspots: 0,
@@ -752,20 +831,32 @@ export const migrateWallet = async (
       }
       if (read >= deps.settleReads) {
         if (round >= 2) {
-          const listed = [...manualHotspots].map(
-            ([entityKey, reason]) => `${entityKey}: ${reason}`
-          );
+          const entries = listedEntries();
+          const listed = entries.map((e) => `${e.entityKey}: ${e.reason}`);
+          // Only listed hotspots and listed assets are left: a hotspot the
+          // endpoint did not list failed above.
+          const unlistedWork = withoutListed(after, manualAssets);
           const rest =
-            manualHotspots.size > 0 &&
+            entries.length > 0 &&
             leftovers(
-              after.overview,
-              after.classification,
+              unlistedWork.overview,
+              unlistedWork.classification,
               !solMovable(after),
-              [...manualHotspots].map(([entityKey, reason]) => ({
-                entityKey,
-                reason,
-              }))
+              entries
             );
+          const others = pending(
+            {
+              ...unlistedWork,
+              classification: {
+                ...unlistedWork.classification,
+                hotspots: 0,
+                welcomePacks: 0,
+              },
+            },
+            deps.minUsd,
+            solMovable(after)
+          );
+          if (rest && !others) return manual(withTeardownNote(rest), destStr);
           if (rest)
             deps.manual({
               line: row.line,

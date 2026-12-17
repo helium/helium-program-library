@@ -14,6 +14,7 @@ import {
   ASSOCIATED_TOKEN_PROGRAM_ID,
   getAssociatedTokenAddressSync,
   NATIVE_MINT,
+  NATIVE_MINT_2022,
   TOKEN_2022_PROGRAM_ID,
   TOKEN_PROGRAM_ID,
 } from "@solana/spl-token";
@@ -181,16 +182,42 @@ const NOT_FEE_PAYER = "the payer is not the fee payer";
 
 const TOKEN_CLOSE_ACCOUNT = 9;
 const TOKEN_TRANSFER_CHECKED = 12;
+const TRANSFER_FEE_EXTENSION = 26;
+const HARVEST_WITHHELD_TOKENS_TO_MINT = 4;
 
 /**
  * Only transferChecked, which names the mint, and closeAccount, for SPL Token
  * or Token-2022. The destination's token account is the one of the same
  * program. A close can pay the source for one account only: its wrapped SOL
- * account, which the endpoint closes so that the SOL moves as SOL.
+ * account, which the endpoint closes so that the SOL moves as SOL. Token-2022
+ * also takes harvestWithheldTokensToMint, which the endpoint puts before the
+ * close of a source account that holds withheld fees. Keys: 0 mint, then the
+ * source accounts. Each source account must be the source's own.
  */
 const token =
   (name: "token" | "token-2022", tokenProgram: PublicKey): Rule =>
   ({ keys, data }, ctx) => {
+    if (
+      tokenProgram.equals(TOKEN_2022_PROGRAM_ID) &&
+      data.length === 2 &&
+      data[0] === TRANSFER_FEE_EXTENSION &&
+      data[1] === HARVEST_WITHHELD_TOKENS_TO_MINT &&
+      keys.length >= 2
+    ) {
+      const [mint, ...accounts] = keys;
+      const sourceAta = getAssociatedTokenAddressSync(
+        mint,
+        ctx.source,
+        true,
+        TOKEN_2022_PROGRAM_ID
+      );
+      return accounts.every((a) => a.equals(sourceAta))
+        ? null
+        : {
+            instruction: `${name} harvestWithheldTokensToMint`,
+            why: "an account is not the source's token account for the mint",
+          };
+    }
     if (data[0] === TOKEN_TRANSFER_CHECKED && keys.length >= 4) {
       const [, mint, to] = keys;
       return to.equals(destinationAta(mint, ctx, tokenProgram))
@@ -714,7 +741,9 @@ const feePayerRefunds = (
           ? [{ mint: ix.keys[2], tokenProgram: TOKEN_PROGRAM_ID }]
           : []
     )
-    .filter(({ mint }) => !mint.equals(NATIVE_MINT))
+    .filter(
+      ({ mint }) => !mint.equals(NATIVE_MINT) && !mint.equals(NATIVE_MINT_2022)
+    )
     .map(({ mint, tokenProgram }) =>
       getAssociatedTokenAddressSync(mint, ctx.source, true, tokenProgram)
     );

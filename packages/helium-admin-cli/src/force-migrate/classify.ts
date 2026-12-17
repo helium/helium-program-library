@@ -174,6 +174,8 @@ export const classifyWallet = (
   const unpricedMints = new Set<string>();
   const dustMints = new Set<string>();
   let movableTokenOfValue = false;
+  // A movable happy-path token of any value: the commit run sums them.
+  let movableHappy = false;
 
   for (const token of overview.tokens) {
     if (token.amount === "0") continue;
@@ -202,14 +204,11 @@ export const classifyWallet = (
         usd: value,
       });
     }
+    if (happy && token.associated && !token.frozen) movableHappy = true;
     // The movableTokens predicate (fees.ts), and wrapped SOL, which moves
     // with the SOL entry: a non-happy-path token of value is a signal above,
     // so its mint is listed.
-    if (
-      token.associated &&
-      !token.frozen &&
-      ofValue(value, minUsd)
-    )
+    if (token.associated && !token.frozen && ofValue(value, minUsd))
       movableTokenOfValue = true;
   }
   usd.total = usd.sol + usd.happyPath + usd.other;
@@ -245,16 +244,18 @@ export const classifyWallet = (
     walletCron ||
     ofValue(usd.sol, minUsd) ||
     movableTokenOfValue ||
+    (movableHappy && ofValue(usd.happyPath, minUsd)) ||
     hotspots > 0 ||
     overview.positions.length > 0 ||
     overview.welcomePacks.length > 0;
 
   return {
-    status: signals.length > 0
-      ? "edge-case"
-      : hasValue
-        ? "happy-path"
-        : "already-migrated",
+    status:
+      signals.length > 0
+        ? "edge-case"
+        : hasValue
+          ? "happy-path"
+          : "already-migrated",
     usd,
     hotspots,
     positions: overview.positions.length,

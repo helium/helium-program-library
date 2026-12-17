@@ -206,6 +206,11 @@ export type WalletOverview = {
   rewardDestinations: RewardDestination[];
   automation: AutomationHolding;
   delegationBots: DelegationBotHolding[];
+  /**
+   * The wallet account carries data, as a nonce account does. The system
+   * program refuses a transfer from it, so its SOL cannot move.
+   */
+  solLocked?: boolean;
 };
 
 export type OverviewContext = {
@@ -320,7 +325,7 @@ const fetchPositions = async (
 };
 
 /** Every NFT the owner holds: compressed, legacy, programmable and Core. */
-const fetchAssets = async (
+export const fetchAssets = async (
   { dasUrl, hotspotCreator }: OverviewContext,
   owner: PublicKey
 ): Promise<DasAssetHolding[]> => {
@@ -340,7 +345,9 @@ const fetchAssets = async (
       })
     );
     if (data.error) throw new Error(`DAS: ${data.error.message}`);
-    const items: any[] = data.result?.items ?? [];
+    if (!Array.isArray(data.result?.items))
+      throw new Error("DAS: no result.items");
+    const items: any[] = data.result.items;
     for (const item of items) {
       if (item.burnt) continue;
       const collection = item.grouping?.find(
@@ -623,9 +630,9 @@ export const fetchWalletOverview = async (
   ctx: OverviewContext,
   owner: PublicKey
 ): Promise<WalletOverview> => {
-  const [balance, tokens, assets, welcomePacks, automation] = await Promise.all(
+  const [account, tokens, assets, welcomePacks, automation] = await Promise.all(
     [
-      ctx.connection.getBalance(owner),
+      ctx.connection.getAccountInfo(owner),
       fetchTokens(ctx.connection, owner),
       fetchAssets(ctx, owner),
       fetchWelcomePacks(ctx, owner),
@@ -641,7 +648,8 @@ export const fetchWalletOverview = async (
   ]);
   const delegationBots = await fetchDelegationBots(ctx, positions);
   return {
-    lamports: lamports(balance),
+    lamports: lamports(account?.lamports ?? 0),
+    solLocked: (account?.data.length ?? 0) > 0,
     tokens,
     assets,
     positions,

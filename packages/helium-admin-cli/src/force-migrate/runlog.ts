@@ -82,7 +82,7 @@ export class RunLog {
   constructor(
     path: string,
     run: string,
-    write: Write = fs.appendFileSync,
+    write: Write = (p, data) => fs.appendFileSync(p, data, { mode: 0o600 }),
     now: () => Date = () => new Date()
   ) {
     this.path = path;

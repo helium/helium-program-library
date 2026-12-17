@@ -61,7 +61,8 @@ export const jupiterPriceFetcher =
         })
       );
       for (const [mint, entry] of Object.entries<any>(data ?? {})) {
-        if (typeof entry?.usdPrice !== "number") continue;
+        if (typeof entry?.usdPrice !== "number" || !(entry.usdPrice > 0))
+          continue;
         prices.set(mint, {
           usd: entry.usdPrice,
           liquidity: Number(entry.liquidity ?? 0),

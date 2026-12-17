@@ -201,6 +201,11 @@ export type MigrateResponse = {
   warnings?: string[];
   /** Hotspots left for a manual migration. Parsed by the commit run. */
   manualHotspots?: unknown;
+  /**
+   * Tokens and MPL Core assets the endpoint skipped and a retry cannot move.
+   * Parsed by the commit run.
+   */
+  manualAssets?: unknown;
   hasMore?: boolean;
   nextParams?: { hotspots?: unknown[]; tokens?: unknown[] } & Record<
     string,
@@ -279,25 +284,43 @@ export const fetchEntityKeys = async (
   return hotspots.map((h) => h.entityKey);
 };
 
-/** The migrate request the force migration would send for a wallet. */
+/** The most tokens and the most Core assets the endpoint takes in one call. */
+export const MAX_REQUEST_ENTRIES = 100;
+
+/**
+ * The migrate request the force migration would send for a wallet. It sends
+ * at most MAX_REQUEST_ENTRIES tokens and Core assets: the rest stay pending
+ * and go on a later call. SOL in an account that carries data (a nonce
+ * account) cannot move. `skip` holds the mints and asset addresses the
+ * endpoint listed as manual.
+ */
 export const migrateRequest = (
   c: Candidate,
   entityKeys: string[],
   destination: PublicKey,
-  sol = true
+  sol = true,
+  skip: ReadonlySet<string> = new Set()
 ) => {
-  const tokens = movableTokens(c.overview, c.moveMints).map((tk) => ({
-    mint: tk.mint,
-    amount: tk.amount,
-  }));
-  if (sol && movableSolLamports(c.overview) > 0)
+  const solEntry =
+    sol && !c.overview.solLocked && movableSolLamports(c.overview) > 0;
+  const tokens = movableTokens(c.overview, c.moveMints)
+    .filter((tk) => !skip.has(tk.mint))
+    .slice(0, MAX_REQUEST_ENTRIES - (solEntry ? 1 : 0))
+    .map((tk) => ({
+      mint: tk.mint,
+      amount: tk.amount,
+    }));
+  if (solEntry)
     tokens.push({ mint: SOL_MINT, amount: String(c.overview.lamports) });
   return {
     sourceWallet: c.owner,
     destinationWallet: destination.toBase58(),
     hotspots: entityKeys,
     tokens,
-    coreAssets: movableCoreAssets(c.overview).map((a) => a.id),
+    coreAssets: movableCoreAssets(c.overview)
+      .map((a) => a.id)
+      .filter((id) => !skip.has(id))
+      .slice(0, MAX_REQUEST_ENTRIES),
   };
 };
 

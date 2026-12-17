@@ -35,26 +35,36 @@ const toPublicKey = (value: string): PublicKey | null => {
 export const parseMagicWalletCsv = (
   text: string
 ): { rows: MagicWalletRow[]; rejected: RejectedRow[] } => {
-  const records: { record: Record<string, string>; info: { lines: number } }[] =
-    parse(text, {
-      columns: (header: string[]) => {
-        for (const required of [EMAIL_COLUMN, WALLETS_COLUMN]) {
-          if (!header.includes(required)) {
-            throw new Error(`Input has no "${required}" column`);
-          }
+  const records: {
+    record: Record<string, string>;
+    info: { lines: number; invalid_field_length: number };
+  }[] = parse(text, {
+    columns: (header: string[]) => {
+      for (const required of [EMAIL_COLUMN, WALLETS_COLUMN]) {
+        if (!header.includes(required)) {
+          throw new Error(`Input has no "${required}" column`);
         }
-        return header;
-      },
-      skip_empty_lines: true,
-      trim: true,
-      info: true,
-    });
+      }
+      return header;
+    },
+    skip_empty_lines: true,
+    trim: true,
+    info: true,
+    relax_column_count: true,
+  });
 
   const candidates: MagicWalletRow[] = [];
   const rejected: RejectedRow[] = [];
+  // csv-parse counts ragged records across the file, so a rise marks one.
+  let raggedSoFar = 0;
   records.forEach(({ record, info }) => {
     // The file line, blank lines included.
     const line = info.lines;
+    if (info.invalid_field_length > raggedSoFar) {
+      raggedSoFar = info.invalid_field_length;
+      rejected.push({ line, reason: "column-count" });
+      return;
+    }
     const {
       [EMAIL_COLUMN]: rawEmail,
       [WALLETS_COLUMN]: rawWallets,

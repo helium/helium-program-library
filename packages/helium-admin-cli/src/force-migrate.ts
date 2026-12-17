@@ -342,6 +342,16 @@ export async function run(args: any = process.argv) {
       default: DEFAULT_JITO_URL,
     },
   });
+  yarg.check((a) => {
+    const positive = (v: unknown) => Number.isInteger(v) && (v as number) >= 1;
+    if (a.concurrency !== undefined && !positive(a.concurrency)) {
+      throw new Error("--concurrency takes a whole number of 1 or more.");
+    }
+    if (a.limit !== undefined && !positive(a.limit)) {
+      throw new Error("--limit takes a whole number of 1 or more.");
+    }
+    return true;
+  });
   const argv = await yarg.argv;
 
   const rehearseFault = rehearseFlagsFault(argv);
@@ -419,7 +429,7 @@ export async function run(args: any = process.argv) {
     );
     process.exit(1);
   }
-  fs.mkdirSync(outDir, { recursive: true });
+  fs.mkdirSync(outDir, { recursive: true, mode: 0o700 });
 
   const parsed = parseMagicWalletCsv(fs.readFileSync(argv.input, "utf8"));
   const rejected = parsed.rejected;
@@ -428,7 +438,8 @@ export async function run(args: any = process.argv) {
   fs.writeFileSync(
     path.join(outDir, "rejected.csv"),
     csvLine(["line", "reason"]) +
-      rejected.map((r) => csvLine([r.line, r.reason])).join("")
+      rejected.map((r) => csvLine([r.line, r.reason])).join(""),
+    { mode: 0o600 }
   );
 
   // Reads only: the provider's wallet never signs.
@@ -556,14 +567,20 @@ export async function run(args: any = process.argv) {
           }),
           stop: new RehearseStop(),
           summary: new RehearseSummary(),
-          out: fs.createWriteStream(path.join(outDir, "rehearse.csv")),
+          out: fs.createWriteStream(path.join(outDir, "rehearse.csv"), {
+            mode: 0o600,
+          }),
         }
       : null;
   rehearsal?.out.write(REHEARSE_HEADER);
   let solUsd = 0;
   const summary = new RunSummary();
-  const out = fs.createWriteStream(path.join(outDir, "wallets.jsonl"));
-  const edgeCases = fs.createWriteStream(path.join(outDir, "edge-cases.csv"));
+  const out = fs.createWriteStream(path.join(outDir, "wallets.jsonl"), {
+    mode: 0o600,
+  });
+  const edgeCases = fs.createWriteStream(path.join(outDir, "edge-cases.csv"), {
+    mode: 0o600,
+  });
   edgeCases.write(EDGE_CASES_HEADER);
   let done = 0;
   for (const batch of chunks(rows, concurrency)) {
@@ -647,9 +664,7 @@ export async function run(args: any = process.argv) {
     }
     if (rehearsal) {
       const rehearsed = await Promise.all(
-        toRehearse.map((w) =>
-          rehearseWallet(rehearsal.deps, rehearsal.stop, w)
-        )
+        toRehearse.map((w) => rehearseWallet(rehearsal.deps, rehearsal.stop, w))
       );
       for (const r of rehearsed) {
         rehearsal.out.write(rehearseCsvLine(r));
@@ -673,7 +688,8 @@ export async function run(args: any = process.argv) {
       minUsd: argv.minUsd,
       edgeUsd: argv.edgeUsd,
       minLiquidity: argv.minLiquidity,
-    }) + (rehearsal ? `\n${rehearsal.summary.render()}` : "")
+    }) + (rehearsal ? `\n${rehearsal.summary.render()}` : ""),
+    { mode: 0o600 }
   );
   fs.writeFileSync(
     path.join(outDir, "fees.md"),
@@ -681,7 +697,8 @@ export async function run(args: any = process.argv) {
       priority,
       solUsd,
       limited: argv.limit !== undefined,
-    })
+    }),
+    { mode: 0o600 }
   );
 
   if (argv.calibrate > 0) {
@@ -753,11 +770,13 @@ const calibrate = async (
   }
   fs.writeFileSync(
     path.join(outDir, "calibration.jsonl"),
-    rows.map((r) => JSON.stringify(r) + "\n").join("")
+    rows.map((r) => JSON.stringify(r) + "\n").join(""),
+    { mode: 0o600 }
   );
   fs.writeFileSync(
     path.join(outDir, "calibration.md"),
-    renderCalibration({ rows, rateLimited, requested, apiUrl, basePrice })
+    renderCalibration({ rows, rateLimited, requested, apiUrl, basePrice }),
+    { mode: 0o600 }
   );
 };
 
@@ -786,11 +805,7 @@ type CommitArgs = {
  */
 const commit = async (a: CommitArgs): Promise<void> => {
   const chain = rpcChain(a.ctx.connection, a.jitoUrl);
-  const fault = await commitPreflight(
-    chain,
-    a.feePayer,
-    a.minFeePayerLamports
-  );
+  const fault = await commitPreflight(chain, a.feePayer, a.minFeePayerLamports);
   if (fault) {
     console.error(fault);
     process.exit(1);
@@ -802,7 +817,8 @@ const commit = async (a: CommitArgs): Promise<void> => {
   if (!fs.existsSync(manualPath))
     fs.writeFileSync(
       manualPath,
-      csvLine(["run", "line", "magic_wallet", "reason"])
+      csvLine(["run", "line", "magic_wallet", "reason"]),
+      { mode: 0o600 }
     );
 
   const express = new ExpressClient(a.credentials.express, axiosHeaderHttp);
@@ -843,7 +859,8 @@ const commit = async (a: CommitArgs): Promise<void> => {
     manual: (m) =>
       fs.appendFileSync(
         manualPath,
-        csvLine([runId, m.line, m.owner, m.reason])
+        csvLine([runId, m.line, m.owner, m.reason]),
+        { mode: 0o600 }
       ),
     settleMs: 5_000,
     settleReads: 3,

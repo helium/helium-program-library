@@ -1,3 +1,4 @@
+import { sleep } from "@helium/spl-utils";
 import axios from "axios";
 import bs58 from "bs58";
 import { Connection, PublicKey, VersionedTransaction } from "@solana/web3.js";
@@ -54,7 +55,7 @@ export const DEFAULT_SEND_OPTIONS: SendOptions = {
   pollMs: 2_000,
   maxPollErrors: 5,
   resendEvery: 5,
-  sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+  sleep,
 };
 
 const MESSAGE_MAX = 200;

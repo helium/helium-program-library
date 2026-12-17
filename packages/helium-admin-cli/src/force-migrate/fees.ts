@@ -95,6 +95,12 @@ const DEFAULT_KEY = "11111111111111111111111111111111";
 /** ATA size in bytes. */
 export const ATA_SPACE = 165;
 
+/**
+ * Token-2022 destination ATA size in bytes: the base account, the account
+ * type byte and the TransferFeeAmount extension. An estimate.
+ */
+export const TOKEN_2022_ATA_SPACE = 182;
+
 const TUKTUK_TASK_BASE_SPACE = 8 + 216 + 4 + 28 + 60;
 
 /** Port of blockchain-api balance-validation miniFanoutSpace. */
@@ -403,6 +409,7 @@ export const walletPlan = (
   const t = emptyTally();
   t.wallets = 1;
   const ataRent = rent(ATA_SPACE);
+  const token2022AtaRent = rent(TOKEN_2022_ATA_SPACE);
   const hnt = HNT_MINT.toBase58();
 
   const tokens = movableTokens(overview, moveMints);
@@ -413,7 +420,7 @@ export const walletPlan = (
     if (!destinationAtas.has(tk.mint)) {
       destinationAtas.add(tk.mint);
       t.firstTokenGroups++;
-      t.rentCreated += ataRent;
+      t.rentCreated += tk.program === "token-2022" ? token2022AtaRent : ataRent;
       t.rentRefunded += tk.lamports;
       tokenCu += COMPUTE_UNITS.ataCreate;
     }
@@ -897,7 +904,8 @@ other destination is assumed new. Destinations are shared per email, so only
 the first wallet per email and mint creates the destination ATA and gets the
 source rent back. Later closes refund the destination wallet. Only happy-path
 and edge-case wallets count; edge cases count their Helium holdings and
-classic SPL tokens of value.
+SPL Token and Token-2022 tokens of value. A Token-2022 destination ATA is
+priced at 182 bytes, an estimate.
 
 ${totalsSection(this.run)}
 ## Old rent to third parties (top 10)
