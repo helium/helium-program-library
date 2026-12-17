@@ -6,6 +6,8 @@ import {
   endpointView,
   EndpointView,
   FeeInputs,
+  movableCoreAssets,
+  movableSolLamports,
   movableTokens,
 } from "./fees";
 import { WalletOverview } from "./overview";
@@ -288,13 +290,14 @@ export const migrateRequest = (
     mint: tk.mint,
     amount: tk.amount,
   }));
-  if (sol && c.overview.lamports > 0)
+  if (sol && movableSolLamports(c.overview) > 0)
     tokens.push({ mint: SOL_MINT, amount: String(c.overview.lamports) });
   return {
     sourceWallet: c.owner,
     destinationWallet: destination.toBase58(),
     hotspots: entityKeys,
     tokens,
+    coreAssets: movableCoreAssets(c.overview).map((a) => a.id),
   };
 };
 

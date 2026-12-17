@@ -66,6 +66,7 @@ import {
   FeeRun,
   linearRent,
   mintsToMove,
+  movableSolLamports,
   PriorityPrices,
   Rent,
 } from "./force-migrate/fees";
@@ -512,7 +513,7 @@ export async function run(args: any = process.argv) {
                 report.overview,
                 known,
                 privyResult?.kind !== "existing" &&
-                  report.overview.lamports < rent(0)
+                  movableSolLamports(report.overview) < rent(0)
               ),
             }
           : { ...report, privy: privyResult };

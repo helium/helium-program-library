@@ -375,14 +375,24 @@ describe("walletCost", () => {
     expect(second.tokenGroups).to.equal(1);
   });
 
-  it("moves only classic, associated, unfrozen, nonzero, listed tokens", () => {
+  it("moves a Token-2022 token account as a classic one", () => {
+    const t = walletCost(
+      key(),
+      wallet({ tokens: [token(IOT, { program: "token-2022" })] }),
+      moveAll,
+      new Set(),
+      inputs
+    );
+    expect(t.tokenGroups).to.equal(1);
+  });
+
+  it("moves only associated, unfrozen, nonzero, listed tokens", () => {
     const t = walletCost(
       key(),
       wallet({
         tokens: [
           token(HNT, { frozen: true }),
           token(HNT, { associated: false }),
-          token(IOT, { program: "token-2022" }),
           token(IOT, { amount: "0" }),
           token(key()),
         ],
@@ -593,7 +603,7 @@ describe("addTally", () => {
 });
 
 describe("mintsToMove", () => {
-  it("lists happy-path mints and valued classic SPL tokens only", () => {
+  it("lists happy-path mints and valued tokens only", () => {
     const mints = mintsToMove(classification());
     expect(mints.has(HNT_MINT.toBase58())).to.equal(true);
     expect(mints.has("goosB1rE3VAPERQXC5AChjCsQrmYyga42M799xPMPT4")).to.equal(

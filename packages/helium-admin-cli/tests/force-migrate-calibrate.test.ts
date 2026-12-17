@@ -308,6 +308,7 @@ describe("calibrateWallet", () => {
         { mint: HNT, amount: "100" },
         { mint: SOL_MINT, amount: "500000" },
       ],
+      coreAssets: [],
     });
     expect(row.endpoint).to.deep.equal({
       txs: 2,

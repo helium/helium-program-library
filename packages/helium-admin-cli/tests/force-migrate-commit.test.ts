@@ -98,6 +98,16 @@ const hotspot = (over: Partial<DasAssetHolding> = {}): DasAssetHolding => ({
   ...over,
 });
 
+/** An MPL Core asset as DAS lists it, in the Wingnauts collection. */
+const coreAsset = (over: Partial<DasAssetHolding> = {}): DasAssetHolding =>
+  hotspot({
+    interface: "MplCoreAsset",
+    compressed: false,
+    hotspot: false,
+    collection: "8Rkh8zZDprVkt652krE5C2iJUCxarEU49WZbwZj1YtEM",
+    ...over,
+  });
+
 const funded = (): WalletOverview => ({
   ...empty(),
   lamports: LAMPORTS_PER_SOL as Lamports,
@@ -778,7 +788,7 @@ describe("runCommit", () => {
     expect(counts.migrated).to.equal(2);
   });
 
-  it("lists Token-2022 leftovers without a migrate call", async () => {
+  it("sends a Token-2022 token of value in the migrate call", async () => {
     const world = new World();
     const t22 = Keypair.generate().publicKey.toBase58();
     prices.set(t22, { usd: 5, liquidity: 1e6 });
@@ -788,11 +798,40 @@ describe("runCommit", () => {
         hnt(0, { mint: t22, program: "token-2022", amount: "100000000" }),
       ],
     });
+    world.replies(row.magicWallet, () =>
+      response([endpointTx(row.magicWallet)])
+    );
     const { counts } = await run(world, [row]);
-    expect(counts.manual).to.equal(1);
-    expect(world.manual[0].reason).to.equal("leftovers: 1 token-2022");
-    expect(world.bodies).to.deep.equal([]);
     prices.delete(t22);
+    expect(counts.migrated).to.equal(1);
+    expect(world.manual).to.deep.equal([]);
+    expect(world.bodies[0].tokens).to.deep.equal([
+      { mint: t22, amount: "100000000" },
+    ]);
+  });
+
+  it("lists a Token-2022 account that is not the wallet's ATA as a leftover", async () => {
+    const world = new World();
+    const t22 = Keypair.generate().publicKey.toBase58();
+    prices.set(t22, { usd: 5, liquidity: 1e6 });
+    const row = world.add({
+      ...empty(),
+      tokens: [
+        hnt(0, {
+          mint: t22,
+          program: "token-2022",
+          amount: "100000000",
+          associated: false,
+        }),
+      ],
+    });
+    const { counts } = await run(world, [row]);
+    prices.delete(t22);
+    expect(counts.manual).to.equal(1);
+    expect(world.manual[0].reason).to.equal(
+      "leftovers: 1 token-2022-not-movable"
+    );
+    expect(world.bodies).to.deep.equal([]);
   });
 
   it("ignores a dust Token-2022 token: no leftover, no manual row", async () => {
@@ -811,6 +850,34 @@ describe("runCommit", () => {
     expect(world.manual).to.deep.equal([]);
     expect(world.bodies).to.deep.equal([]);
     prices.delete(t22);
+  });
+
+  it("sends a Core asset that is not a Helium one in the migrate call", async () => {
+    const world = new World();
+    const asset = coreAsset();
+    const row = world.add({ ...empty(), assets: [asset] });
+    world.replies(row.magicWallet, () =>
+      response([endpointTx(row.magicWallet)])
+    );
+    const { counts } = await run(world, [row]);
+    expect(counts.migrated).to.equal(1);
+    expect(world.manual).to.deep.equal([]);
+    expect(world.bodies[0].coreAssets).to.deep.equal([asset.id]);
+  });
+
+  it("lists a frozen Core asset and an NFT of another standard as leftovers", async () => {
+    const world = new World();
+    const row = world.add({
+      ...empty(),
+      assets: [
+        coreAsset({ frozen: true }),
+        coreAsset({ interface: "ProgrammableNFT" }),
+      ],
+    });
+    const { counts } = await run(world, [row]);
+    expect(counts.manual).to.equal(1);
+    expect(world.manual[0].reason).to.equal("leftovers: 2 nft");
+    expect(world.bodies).to.deep.equal([]);
   });
 
   it("puts an Express wallet mismatch on the manual list", async () => {
@@ -1548,43 +1615,63 @@ describe("wrapped SOL", () => {
     expect(body.tokens).to.deep.equal([{ mint: SOL_MINT, amount: "50000000" }]);
   });
 
-  it("counts WSOL as a leftover, not as pending work", async () => {
-    const world = new World();
-    const row = world.add({ ...empty(), tokens: [wsol(5 * LAMPORTS_PER_SOL)] });
-    const { counts } = await run(world, [row]);
-    expect(counts.manual).to.equal(1);
-    expect(world.manual[0].reason).to.equal("leftovers: 1 wsol");
-    expect(world.bodies).to.deep.equal([]);
+  it("sends a SOL entry of zero for a wallet that holds only wrapped SOL", () => {
+    const body = migrateRequest(
+      {
+        owner: Keypair.generate().publicKey.toBase58(),
+        overview: { ...empty(), tokens: [wsol(1_000_000)] },
+        moveMints: new Set([SOL_MINT, HNT]),
+        shape: "tokens",
+      },
+      [],
+      Keypair.generate().publicKey
+    );
+    expect(body.tokens).to.deep.equal([{ mint: SOL_MINT, amount: "0" }]);
   });
 
-  it("reads a WSOL-only wallet as manual in the dry run and in commit", async () => {
+  it("moves a wallet that holds only wrapped SOL", async () => {
+    const world = new World();
+    const row = world.add({ ...empty(), tokens: [wsol(5 * LAMPORTS_PER_SOL)] });
+    world.replies(row.magicWallet, () =>
+      response([endpointTx(row.magicWallet)])
+    );
+    const { counts } = await run(world, [row]);
+    expect(counts.migrated).to.equal(1);
+    expect(world.manual).to.deep.equal([]);
+    expect(world.bodies[0].tokens).to.deep.equal([
+      { mint: SOL_MINT, amount: "0" },
+    ]);
+  });
+
+  it("reads a wallet that holds only wrapped SOL as happy-path in the dry run", () => {
     const overview = { ...empty(), tokens: [wsol(5 * LAMPORTS_PER_SOL)] };
     const options = { minUsd: 0, edgeUsd: 1 };
     expect(classifyWallet(overview, prices, options).status).to.equal(
-      "already-migrated"
+      "happy-path"
     );
     const dry = dryRunReading(overview, prices, options);
-    expect(dry.classification.status).to.equal("manual");
-    expect(dry.leftovers).to.equal("leftovers: 1 wsol");
+    expect(dry.classification.status).to.equal("happy-path");
+    expect(dry.leftovers).to.equal(null);
+  });
 
+  it("cannot value wrapped SOL without a SOL price", () => {
+    const overview = { ...empty(), tokens: [wsol(5 * LAMPORTS_PER_SOL)] };
+    expect(() => unpricedMovable(overview, new Map())).to.throw(
+      "no SOL price"
+    );
+  });
+
+  it("lists a wrapped SOL account that is not the wallet's ATA as a leftover", async () => {
     const world = new World();
-    const row = world.add(overview);
-    let sessions = 0;
-    const deps = world.deps({ minUsd: 0 });
-    const { counts } = await run(world, [row], {
-      minUsd: 0,
-      express: {
-        ...deps.express,
-        session: (email: string, expected: PublicKey) => {
-          sessions += 1;
-          return deps.express.session(email, expected);
-        },
-      },
+    const row = world.add({
+      ...empty(),
+      tokens: [wsol(5 * LAMPORTS_PER_SOL), wsol(LAMPORTS_PER_SOL)].map(
+        (t) => ({ ...t, associated: false })
+      ),
     });
+    const { counts } = await run(world, [row]);
     expect(counts.manual).to.equal(1);
-    expect(world.manual.map((m) => m.reason)).to.deep.equal([dry.leftovers]);
-    expect(sessions).to.equal(0);
-    expect(world.destinationCalls).to.deep.equal([]);
+    expect(world.manual[0].reason).to.equal("leftovers: 2 happy-not-movable");
     expect(world.bodies).to.deep.equal([]);
   });
 });
@@ -1612,6 +1699,23 @@ describe("SOL below the destination's rent", () => {
     await run(world, [row], freshDestination(world));
     expect(world.bodies[0].tokens).to.deep.equal([
       { mint: HNT, amount: String(10 * 1e8) },
+    ]);
+  });
+
+  it("counts the lamports of the wrapped SOL account toward the rent", async () => {
+    const world = new World();
+    const row = world.add({
+      ...empty(),
+      lamports: 5000 as Lamports,
+      tokens: [wsol(1000)],
+    });
+    world.replies(row.magicWallet, () =>
+      response([endpointTx(row.magicWallet)])
+    );
+    const { counts } = await run(world, [row], freshDestination(world));
+    expect(counts.migrated).to.equal(1);
+    expect(world.bodies[0].tokens).to.deep.equal([
+      { mint: SOL_MINT, amount: "5000" },
     ]);
   });
 

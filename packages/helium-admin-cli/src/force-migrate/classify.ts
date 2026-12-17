@@ -16,7 +16,7 @@ export const SOL_MINT = NATIVE_MINT.toBase58();
 
 /**
  * Fungible mints on the Helium happy path. Wrapped SOL is listed so it gets a
- * price, but no migrate call moves it: it stays behind as a leftover.
+ * price. A migrate call unwraps it, so it moves as SOL.
  */
 export const HAPPY_PATH_MINTS: ReadonlySet<string> = new Set([
   SOL_MINT,
@@ -202,13 +202,12 @@ export const classifyWallet = (
         usd: value,
       });
     }
-    // The movableTokens predicate (fees.ts): a non-happy-path token of value
-    // is a signal above, so its mint is listed.
+    // The movableTokens predicate (fees.ts), and wrapped SOL, which moves
+    // with the SOL entry: a non-happy-path token of value is a signal above,
+    // so its mint is listed.
     if (
-      token.program === "spl-token" &&
       token.associated &&
       !token.frozen &&
-      token.mint !== SOL_MINT &&
       ofValue(value, minUsd)
     )
       movableTokenOfValue = true;

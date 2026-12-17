@@ -24,7 +24,13 @@ import {
 } from "./classify";
 import { Destination } from "./destination";
 import { ExpressSession, SessionResult, SignFailure, vetTx } from "./express";
-import { mintsToMove, movableTokens } from "./fees";
+import {
+  mintsToMove,
+  movableCoreAssets,
+  movableSolLamports,
+  movableTokens,
+  wrappedSolAccount,
+} from "./fees";
 import { MagicWalletRow } from "./input";
 import { WalletOverview } from "./overview";
 import { Prices } from "./prices";
@@ -139,8 +145,9 @@ export class Pacer {
 
 /**
  * True when a migrate request for the wallet would move something of value.
- * Edge-case leftovers that the endpoint cannot move (Token-2022, NFTs) do not
- * count: they go to the manual list.
+ * Edge-case leftovers that the endpoint cannot move (NFTs that are not
+ * MPL Core assets, token accounts that are frozen or not the wallet's ATA) do
+ * not count: they go to the manual list.
  */
 export const pendingWork = (
   overview: WalletOverview,
@@ -152,12 +159,15 @@ export const pendingWork = (
   if (c.walletCron || c.hotspots > 0 || c.positions > 0 || c.welcomePacks > 0)
     return true;
   if (solMovable && ofValue(c.usd.sol, minUsd)) return true;
-  const movable = movableTokens(overview, mintsToMove(c));
+  if (movableCoreAssets(overview).length > 0) return true;
+  const wsol = wrappedSolAccount(overview);
+  const movable = [
+    ...movableTokens(overview, mintsToMove(c)),
+    ...(solMovable && wsol && wsol.amount !== "0" ? [wsol] : []),
+  ];
   if (movable.length === 0) return false;
   const valued = new Set(
-    c.signals.flatMap((s) =>
-      s.kind === "token" && s.program === "spl-token" ? [s.mint] : []
-    )
+    c.signals.flatMap((s) => (s.kind === "token" ? [s.mint] : []))
   );
   return (
     movable.some((t) => valued.has(t.mint)) ||
@@ -176,7 +186,7 @@ export const unpricedMovable = (
   overview: WalletOverview,
   prices: Prices
 ): string[] => {
-  if (overview.lamports > 0 && !prices.has(SOL_MINT))
+  if (movableSolLamports(overview) > 0 && !prices.has(SOL_MINT))
     throw new Error("no SOL price");
   return movableTokens(overview, HAPPY_PATH_MINTS)
     .filter((t) => !prices.has(t.mint))
@@ -251,12 +261,15 @@ export const leftovers = (
   const moved = new Set(movable.map((t) => t.mint));
   const counts = new Map<string, number>();
   const add = (kind: string) => counts.set(kind, (counts.get(kind) ?? 0) + 1);
-  const movedAccounts = new Set(movable.map((t) => t.address));
+  const wsol = wrappedSolAccount(overview);
+  const movedAccounts = new Set([
+    ...movable.map((t) => t.address),
+    ...(wsol ? [wsol.address] : []),
+  ]);
   const positionMints = new Set(overview.positions.map((p) => p.mint));
   for (const t of overview.tokens) {
     if (t.amount === "0" || positionMints.has(t.mint)) continue;
-    if (t.mint === SOL_MINT) add("wsol");
-    else if (
+    if (
       HAPPY_PATH_MINTS.has(t.mint) &&
       t.mint !== DC_MINT.toBase58() &&
       !movedAccounts.has(t.address)
@@ -264,15 +277,18 @@ export const leftovers = (
       add("happy-not-movable");
   }
   if (solBelowRent && overview.lamports > 0) add("sol-below-rent");
+  const movedAssets = new Set(movableCoreAssets(overview).map((a) => a.id));
   for (const s of c.signals) {
     const kind =
       s.kind === "nft"
-        ? "nft"
-        : s.program !== "spl-token"
-          ? "token-2022"
-          : moved.has(s.mint)
-            ? null
-            : "spl-not-movable";
+        ? movedAssets.has(s.id)
+          ? null
+          : "nft"
+        : moved.has(s.mint)
+          ? null
+          : s.program === "spl-token"
+            ? "spl-not-movable"
+            : "token-2022-not-movable";
     if (kind) add(kind);
   }
   if (endpointManual.length > 0)
@@ -446,7 +462,8 @@ export const migrateWallet = async (
     return fail(`destination balance: ${short(e)}`);
   }
   const solMovable = (a: Assessment) =>
-    destLamports + a.overview.lamports >= deps.zeroByteRentLamports;
+    destLamports + movableSolLamports(a.overview) >=
+    deps.zeroByteRentLamports;
   if (!pending(first, deps.minUsd, solMovable(first))) {
     const rest = leftovers(
       first.overview,
