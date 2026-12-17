@@ -1201,6 +1201,21 @@ describe("runCommit", () => {
       });
     });
 
+    it("ends a wallet with a listed hotspot and a listed token left as manual, with no new call", async () => {
+      const world = new World();
+      const row = withHotspots(world, ["ek1"], { tokens: [hnt(10)] });
+      world.replies(row.magicWallet, () =>
+        response([endpointTx(row.magicWallet)], {
+          manualHotspots: [{ entityKey: "ek1", reason: tooLarge }],
+          manualAssets: [{ id: HNT, kind: "token", reason: "transfer hook" }],
+        })
+      );
+      const { counts } = await run(world, [row]);
+      expect(counts.manual).to.equal(1);
+      expect(counts.failed).to.equal(0);
+      expect(world.bodies).to.have.length(1);
+    });
+
     // The endpoint's last cron teardown group with a transfer of SOL:
     // close_entity_claim_cron_v0 with the fee payer as payer, the destination
     // as rent_refund and the source as user_authority.
@@ -2162,5 +2177,45 @@ describe("migrateRequest entry cap", () => {
     );
     expect(body.tokens).to.have.length(100);
     expect(body.coreAssets).to.have.length(100);
+  });
+
+  it("counts the SOL entry within the 100 token entries", () => {
+    const tokens = Array.from({ length: 100 }, () =>
+      hnt(1, { mint: Keypair.generate().publicKey.toBase58() })
+    );
+    const body = migrateRequest(
+      {
+        owner: Keypair.generate().publicKey.toBase58(),
+        overview: {
+          ...empty(),
+          lamports: LAMPORTS_PER_SOL as Lamports,
+          tokens,
+        },
+        moveMints: new Set(tokens.map((t) => t.mint)),
+        shape: "tokens",
+      },
+      [],
+      Keypair.generate().publicKey
+    );
+    expect(body.tokens.map((t) => t.mint)).to.include(SOL_MINT);
+    expect(body.tokens.length).to.be.at.most(100);
+  });
+
+  it("does not send a listed Core asset again", () => {
+    const listed = coreAsset();
+    const other = coreAsset();
+    const body = migrateRequest(
+      {
+        owner: Keypair.generate().publicKey.toBase58(),
+        overview: { ...empty(), assets: [listed, other] },
+        moveMints: new Set(),
+        shape: "tokens",
+      },
+      [],
+      Keypair.generate().publicKey,
+      true,
+      new Set([listed.id])
+    );
+    expect(body.coreAssets).to.deep.equal([other.id]);
   });
 });

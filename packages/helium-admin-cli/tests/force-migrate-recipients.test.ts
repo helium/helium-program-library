@@ -18,6 +18,7 @@ import {
   NATIVE_MINT,
   NATIVE_MINT_2022,
   TOKEN_2022_PROGRAM_ID,
+  TOKEN_PROGRAM_ID,
 } from "@solana/spl-token";
 import {
   AddressLookupTableAccount,
@@ -923,6 +924,34 @@ describe("checkRecipients", () => {
           ]),
           "tx 1 ix 1 token-2022 harvestWithheldTokensToMint: an account is not the source's token account for the mint"
         );
+    });
+
+    it("refuses a harvest under the SPL Token program or with another sub-instruction", () => {
+      const harvest = createHarvestWithheldTokensToMintInstruction(
+        mint,
+        [sourceAta],
+        TOKEN_2022_PROGRAM_ID
+      );
+      refused(
+        check([
+          new TransactionInstruction({
+            programId: TOKEN_PROGRAM_ID,
+            keys: harvest.keys,
+            data: harvest.data,
+          }),
+        ]),
+        "tx 1 ix 1: token instruction 26 is not allowed"
+      );
+      refused(
+        check([
+          new TransactionInstruction({
+            programId: TOKEN_2022_PROGRAM_ID,
+            keys: harvest.keys,
+            data: Buffer.from([26, 3]),
+          }),
+        ]),
+        "tx 1 ix 1: token-2022 instruction 26 is not allowed"
+      );
     });
 
     it("refuses a Token-2022 wrapped SOL close that refunds the fee payer", () => {
