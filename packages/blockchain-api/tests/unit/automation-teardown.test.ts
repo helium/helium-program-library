@@ -14,6 +14,7 @@ import {
 import { Keypair, PublicKey, SystemProgram } from "@solana/web3.js";
 import { expect } from "chai";
 import { after, before, describe, it } from "mocha";
+import { cronJobTransactions } from "../../src/lib/utils/cron-job-transactions";
 import { forgetServerModules } from "../e2e/helpers/server";
 import {
   CRON_JOB_TRANSACTION_DISCRIMINATOR,
@@ -102,9 +103,12 @@ describe("entity-claim cron teardown", () => {
     );
 
     const instructions = await helpers.buildTeardownInstructions(
-      connection,
       hplCronsProgram,
-      new Program(cronIdl, provider) as never,
+      await cronJobTransactions(
+        connection,
+        new Program(cronIdl, provider) as never,
+        cronJob
+      ),
       cronJob,
       authority,
       wallet
@@ -136,7 +140,7 @@ describe("entity-claim cron teardown", () => {
   });
 
   it("counts the lamports of the live claims, the name mapping and the cron's task return accounts", async () => {
-    const { connection } = cronChain(
+    const { connection, programAccountReads } = cronChain(
       [
         cronTx(0, cronJob, 100),
         cronTx(5, cronJob, 200),
@@ -154,13 +158,21 @@ describe("entity-claim cron teardown", () => {
       ]
     );
 
+    const cronTxs = await cronJobTransactions(
+      connection,
+      new Program(cronIdl, { connection } as Provider) as never,
+      cronJob
+    );
+
     expect(
       await helpers.teardownAccountsRefundLamports(
         connection,
-        new Program(cronIdl, { connection } as Provider) as never,
+        cronTxs,
         cronJob,
         authority
       )
     ).to.eq(337);
+    // The count uses the caller's read: it does not read the cron again.
+    expect(programAccountReads).to.have.length(1);
   });
 });

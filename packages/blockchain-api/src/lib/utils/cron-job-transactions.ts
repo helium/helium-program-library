@@ -1,10 +1,16 @@
 import { init as initCron } from "@helium/cron-sdk";
 import { Connection, PublicKey } from "@solana/web3.js";
 
-type CronProgram = Awaited<ReturnType<typeof initCron>>;
+export type CronProgram = Awaited<ReturnType<typeof initCron>>;
 type CronJobTransaction = Awaited<
   ReturnType<CronProgram["account"]["cronJobTransactionV0"]["fetch"]>
 >;
+/** The transaction accounts of one cron job, as `cronJobTransactions` reads them. */
+export type CronJobTransactions = {
+  pubkey: PublicKey;
+  lamports: number;
+  tx: CronJobTransaction;
+}[];
 
 // CronJobTransactionV0: 8-byte discriminator, then id (u32), then cron_job.
 const CRON_JOB_TRANSACTION_CRON_JOB_OFFSET = 8 + 4;
@@ -18,7 +24,7 @@ export const cronJobTransactions = async (
   connection: Connection,
   cronProgram: CronProgram,
   cronJob: PublicKey
-): Promise<{ pubkey: PublicKey; lamports: number; tx: CronJobTransaction }[]> =>
+): Promise<CronJobTransactions> =>
   (
     await connection.getProgramAccounts(cronProgram.programId, {
       filters: [

@@ -39,18 +39,18 @@ import {
 import { getAssociatedTokenAddressSync } from "@solana/spl-token";
 import { HNT_MINT } from "@helium/spl-utils";
 import { TASK_QUEUE_ID } from "@/lib/constants/tuktuk";
-import { cronJobTransactions } from "@/lib/utils/cron-job-transactions";
+import { CronJobTransactions } from "@/lib/utils/cron-job-transactions";
 
 /**
  * Lamports a teardown refunds to the wallet besides the cron job's own: each
- * live cron transaction, the name mapping (remove_entity_from_cron_v0,
- * close_entity_claim_cron_v0), and task_return_account_1 and
- * task_return_account_2, which close_cron_job_v0 drains only while the cron
- * program owns them. Missing accounts count 0.
+ * live cron transaction (`cronTxs`, the caller's read of them), the name
+ * mapping (remove_entity_from_cron_v0, close_entity_claim_cron_v0), and
+ * task_return_account_1 and task_return_account_2, which close_cron_job_v0
+ * drains only while the cron program owns them. Missing accounts count 0.
  */
 export async function teardownAccountsRefundLamports(
   connection: Connection,
-  cronProgram: Awaited<ReturnType<typeof initCron>>,
+  cronTxs: CronJobTransactions,
   cronJob: PublicKey,
   authority: PublicKey
 ): Promise<number> {
@@ -64,16 +64,14 @@ export async function teardownAccountsRefundLamports(
         PROGRAM_ID
       )[0]
   );
-  const [cronTxs, [nameMapping, ...taskReturnInfos]] = await Promise.all([
-    cronJobTransactions(connection, cronProgram, cronJob),
-    connection.getMultipleAccountsInfo(
+  const [nameMapping, ...taskReturnInfos] =
+    await connection.getMultipleAccountsInfo(
       [
         cronJobNameMappingKey(authority, ENTITY_CLAIM_CRON_NAME)[0],
         ...taskReturnAccounts,
       ],
       { dataSlice: { offset: 0, length: 0 } }
-    ),
-  ]);
+    );
   return teardownRefundLamports({
     closedAccounts: [
       ...cronTxs.map(({ lamports }) => ({ lamports, owner: PROGRAM_ID })),
@@ -87,20 +85,18 @@ export async function teardownAccountsRefundLamports(
 /**
  * Build the instructions that tear down a wallet's entity-claim cron: remove
  * every live claim, then close the cron and its name mapping. The live claims
- * come from one read of the cron's transaction accounts, not from the cron
- * job's nextTransactionId counter: the cron's owner sets it. All freed rent is
- * refunded to `rentRefund`.
+ * are `cronTxs`, the caller's read of the cron's transaction accounts. The
+ * cron job's nextTransactionId counter is not used to find them: it gives no
+ * list of the live claims. fetchAutomationData uses that counter only to
+ * price a claim. All freed rent is refunded to `rentRefund`.
  */
 export async function buildTeardownInstructions(
-  connection: Connection,
   hplCronsProgram: Awaited<ReturnType<typeof initHplCrons>>,
-  cronProgram: Awaited<ReturnType<typeof initCron>>,
+  cronTxs: CronJobTransactions,
   cronJob: PublicKey,
   authority: PublicKey,
   rentRefund: PublicKey
 ): Promise<TransactionInstruction[]> {
-  const cronTxs = await cronJobTransactions(connection, cronProgram, cronJob);
-
   return [
     ...(await Promise.all(
       cronTxs.map(({ pubkey, tx }) =>

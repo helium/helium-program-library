@@ -26,6 +26,7 @@ import {
 } from "@/lib/utils/balance-validation";
 import { toTokenAmountOutput } from "@/lib/utils/token-math";
 import { getHeliumLookupTable } from "@/lib/utils/build-transaction";
+import { cronJobTransactions } from "@/lib/utils/cron-job-transactions";
 import { NATIVE_MINT } from "@solana/spl-token";
 import BN from "bn.js";
 
@@ -79,9 +80,8 @@ export const closeAutomation = publicProcedure.hotspots.closeAutomation.handler(
 
     // Remove all entities and close the cron job.
     const instructions = await buildTeardownInstructions(
-      provider.connection,
       hplCronsProgram,
-      cronProgram,
+      await cronJobTransactions(provider.connection, cronProgram, cronJob),
       cronJob,
       authority,
       wallet

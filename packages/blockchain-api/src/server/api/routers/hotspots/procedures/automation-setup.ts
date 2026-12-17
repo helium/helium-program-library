@@ -46,6 +46,7 @@ import {
 } from "@/lib/utils/balance-validation";
 import { toTokenAmountOutput } from "@/lib/utils/token-math";
 import { getHeliumLookupTable } from "@/lib/utils/build-transaction";
+import { cronJobTransactions } from "@/lib/utils/cron-job-transactions";
 import { NATIVE_MINT } from "@solana/spl-token";
 import BN from "bn.js";
 import {
@@ -238,15 +239,19 @@ export const buildAutomationSetup = async ({
     (!!cronJobAccount.schedule &&
       scheduleChanged(cronJobAccount.schedule, schedule));
   const requeuesCronJob = requeuesCronJobFor(cronJobAccount, recreatesCronJob);
+  // One read of the old cron's transactions serves the teardown and the
+  // count of the lamports it refunds.
+  const oldCronTxs =
+    cronJobAccount && recreatesCronJob
+      ? await cronJobTransactions(provider.connection, cronProgram, cronJob)
+      : [];
   if (recreatesCronJob) {
-    // If it exists but schedule changed, remove it first. Skip holes left
-    // by individually-removed claims (nextTransactionId is monotonic).
+    // If it exists but schedule changed, remove it first.
     if (cronJobAccount) {
       instructions.push(
         ...(await buildTeardownInstructions(
-          provider.connection,
           hplCronsProgram,
-          cronProgram,
+          oldCronTxs,
           cronJob,
           authority,
           wallet
@@ -444,7 +449,7 @@ export const buildAutomationSetup = async ({
       ? cronJobBalanceLamports +
         (await teardownAccountsRefundLamports(
           provider.connection,
-          cronProgram,
+          oldCronTxs,
           cronJob,
           authority
         ))
