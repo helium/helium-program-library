@@ -789,6 +789,23 @@ export const tipAccountsFault = async (
       )}. CLI only: ${list(cliOnly)}.`;
 };
 
+/**
+ * Why a --commit run must not start, in words for the operator. Null when the
+ * tip accounts match and the fee payer holds the floor. It reads no wallet.
+ */
+export const commitPreflight = async (
+  chain: Chain,
+  feePayer: PublicKey,
+  minFeePayerLamports: number
+): Promise<string | null> => {
+  const tipFault = await tipAccountsFault(chain);
+  if (tipFault)
+    return `${tipFault} The run does not start: a tip to an account that is not in the CLI's list sends the wallet to the manual list.`;
+  if (!(await feePayerFunded(chain, feePayer, minFeePayerLamports)))
+    return `Fee payer ${feePayer.toBase58()} holds less than the floor. Fund it first.`;
+  return null;
+};
+
 /** Groups rows by email, in input order. */
 export const groupByEmail = (rows: MagicWalletRow[]): MagicWalletRow[][] => {
   const groups = new Map<string, MagicWalletRow[]>();

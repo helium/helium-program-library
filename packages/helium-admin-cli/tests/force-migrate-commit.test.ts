@@ -36,6 +36,7 @@ import {
   unpricedMovable,
   runCommit,
   StopFlag,
+  commitPreflight,
   tipAccountsFault,
 } from "../src/force-migrate/commit";
 import { Destination } from "../src/force-migrate/destination";
@@ -1843,6 +1844,40 @@ describe("tipAccountsFault", () => {
     world.tipAccounts = liveTipAccounts.slice(0, 7);
     expect(await tipAccountsFault(world.chain())).to.equal(
       "Jito tip accounts differ from the CLI's list. Jito only: none. CLI only: 96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5."
+    );
+  });
+});
+
+describe("commitPreflight", () => {
+  it("lets a run start when the tip accounts match and the fee payer holds the floor", async () => {
+    const world = new World();
+    expect(
+      await commitPreflight(world.chain(), feePayer.publicKey, world.balance)
+    ).to.equal(null);
+  });
+
+  it("stops the run on a tip-account mismatch, before a wallet is touched", async () => {
+    const world = new World();
+    world.tipAccounts = liveTipAccounts.slice(0, 7);
+    expect(
+      await commitPreflight(world.chain(), feePayer.publicKey, 0)
+    ).to.equal(
+      "Jito tip accounts differ from the CLI's list. Jito only: none. CLI only: 96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5. The run does not start: a tip to an account that is not in the CLI's list sends the wallet to the manual list."
+    );
+    expect(world.bodies).to.deep.equal([]);
+    expect(world.sent).to.deep.equal([]);
+  });
+
+  it("stops the run when the fee payer holds less than the floor", async () => {
+    const world = new World();
+    expect(
+      await commitPreflight(
+        world.chain(),
+        feePayer.publicKey,
+        world.balance + 1
+      )
+    ).to.equal(
+      `Fee payer ${feePayer.publicKey.toBase58()} holds less than the floor. Fund it first.`
     );
   });
 });

@@ -49,7 +49,7 @@ import {
   unpricedMovable,
   runCommit,
   StopFlag,
-  tipAccountsFault,
+  commitPreflight,
 } from "./force-migrate/commit";
 import { privyDestination } from "./force-migrate/destination";
 import { axiosHeaderHttp, ExpressClient } from "./force-migrate/express";
@@ -57,7 +57,6 @@ import { RunLog } from "./force-migrate/runlog";
 import {
   DEFAULT_JITO_URL,
   DEFAULT_SEND_OPTIONS,
-  feePayerFunded,
   rpcChain,
 } from "./force-migrate/send";
 import {
@@ -669,17 +668,13 @@ type CommitArgs = {
  */
 const commit = async (a: CommitArgs): Promise<void> => {
   const chain = rpcChain(a.ctx.connection, a.jitoUrl);
-  const tipFault = await tipAccountsFault(chain);
-  if (tipFault) {
-    console.error(
-      `${tipFault} The run does not start: a tip to an account that is not in the CLI's list sends the wallet to the manual list.`
-    );
-    process.exit(1);
-  }
-  if (!(await feePayerFunded(chain, a.feePayer, a.minFeePayerLamports))) {
-    console.error(
-      `Fee payer ${a.feePayer.toBase58()} holds less than the floor. Fund it first.`
-    );
+  const fault = await commitPreflight(
+    chain,
+    a.feePayer,
+    a.minFeePayerLamports
+  );
+  if (fault) {
+    console.error(fault);
     process.exit(1);
   }
 
