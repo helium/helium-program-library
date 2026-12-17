@@ -222,7 +222,7 @@ export async function run(args: any = process.argv) {
     edgeUsd: {
       type: "number",
       describe:
-        "An off-path token below this USD value still moves, but does not make the wallet an edge case",
+        "An off-path token below this USD value, or without a price, is dust: it is ignored and stays in the Magic wallet",
       default: 1,
     },
     minLiquidity: {

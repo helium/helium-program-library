@@ -795,6 +795,24 @@ describe("runCommit", () => {
     prices.delete(t22);
   });
 
+  it("ignores a dust Token-2022 token: no leftover, no manual row", async () => {
+    const world = new World();
+    const t22 = Keypair.generate().publicKey.toBase58();
+    prices.set(t22, { usd: 5, liquidity: 1e6 });
+    const overview = {
+      ...empty(),
+      tokens: [hnt(0, { mint: t22, program: "token-2022", amount: "1000000" })],
+    };
+    const dry = dryRunReading(overview, prices, { minUsd: 0, edgeUsd: 1 });
+    expect(dry.classification.status).to.equal("already-migrated");
+    expect(dry.leftovers).to.equal(null);
+    const { counts } = await run(world, [world.add(overview)]);
+    expect(counts["already-migrated"]).to.equal(1);
+    expect(world.manual).to.deep.equal([]);
+    expect(world.bodies).to.deep.equal([]);
+    prices.delete(t22);
+  });
+
   it("puts an Express wallet mismatch on the manual list", async () => {
     const world = new World();
     world.sessionResult = () => "wallet-mismatch";

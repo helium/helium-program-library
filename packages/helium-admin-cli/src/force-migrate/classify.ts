@@ -104,14 +104,20 @@ export type Classification = {
   signals: EdgeCaseSignal[];
   /** Mints off the happy path that the wallet holds but that have no price. */
   unpricedMints: string[];
+  /**
+   * Mints off the happy path that are ignored: worth less than edgeUsd, or
+   * without a price (the unpricedMints). Not a signal, not moved, not a
+   * leftover.
+   */
+  dustMints: string[];
 };
 
 export type ClassifyOptions = {
   /** A holding below this USD value has no value. */
   minUsd: number;
   /**
-   * An off-path token below this USD value still moves, but does not make
-   * the wallet an edge case. Defaults to minUsd.
+   * An off-path token below this USD value is dust: it is ignored. Defaults
+   * to minUsd.
    */
   edgeUsd?: number;
 };
@@ -142,11 +148,12 @@ export const mintsToPrice = (overview: WalletOverview): string[] => {
 /**
  * Sorts one Magic wallet into already migrated, happy path or edge case.
  *
- * Signals: a token off the happy path worth `minUsd` or more, and an
- * uncompressed NFT that is neither a hotspot nor a voting position.
+ * Signals: a token off the happy path worth `minUsd` and `edgeUsd` or more,
+ * and an uncompressed NFT that is neither a hotspot nor a voting position.
  * Compressed non-hotspot NFTs are airdrop spam in practice, so they are only
- * counted. A wallet is an edge case when it has an NFT signal or a token
- * signal worth `edgeUsd` or more. Smaller token signals still move.
+ * counted. A wallet is an edge case when it has a signal. A smaller or
+ * unpriced token off the happy path is dust: it is ignored, and a wallet
+ * that holds nothing else is already migrated.
  */
 export const classifyWallet = (
   overview: WalletOverview,
@@ -165,6 +172,7 @@ export const classifyWallet = (
   };
   const signals: EdgeCaseSignal[] = [];
   const unpricedMints = new Set<string>();
+  const dustMints = new Set<string>();
   let movableTokenOfValue = false;
 
   for (const token of overview.tokens) {
@@ -173,21 +181,26 @@ export const classifyWallet = (
     const value = tokenUsd(token, prices);
     const happy = HAPPY_PATH_MINTS.has(token.mint);
     if (value === undefined) {
-      if (!happy) unpricedMints.add(token.mint);
+      if (!happy) {
+        unpricedMints.add(token.mint);
+        dustMints.add(token.mint);
+      }
       continue;
     }
     if (happy) {
       if (!token.frozen) usd.happyPath += value;
     } else {
       usd.other += value;
-      if (ofValue(value, minUsd)) {
-        signals.push({
-          kind: "token",
-          mint: token.mint,
-          program: token.program,
-          usd: value,
-        });
+      if (!ofValue(value, minUsd) || !ofValue(value, edgeUsd)) {
+        dustMints.add(token.mint);
+        continue;
       }
+      signals.push({
+        kind: "token",
+        mint: token.mint,
+        program: token.program,
+        usd: value,
+      });
     }
     // The movableTokens predicate (fees.ts): a non-happy-path token of value
     // is a signal above, so its mint is listed.
@@ -238,7 +251,7 @@ export const classifyWallet = (
     overview.welcomePacks.length > 0;
 
   return {
-    status: signals.some((s) => s.kind === "nft" || ofValue(s.usd, edgeUsd))
+    status: signals.length > 0
       ? "edge-case"
       : hasValue
         ? "happy-path"
@@ -265,5 +278,6 @@ export const classifyWallet = (
     delegationBots: overview.delegationBots.length,
     signals,
     unpricedMints: [...unpricedMints],
+    dustMints: [...dustMints],
   };
 };

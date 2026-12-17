@@ -286,13 +286,17 @@ export const leftovers = (
 
 type Result = { outcome: WalletOutcome; reason?: string; destination?: string };
 
-/** Nothing to move. A wallet that holds only dust is skipped and says why. */
+/**
+ * Nothing to move. A wallet that holds only SOL and happy-path dust is
+ * skipped and says why. Ignored dust off the happy path does not count.
+ */
 const nothingToMove = (
   a: Assessment,
   minUsd: number,
   destination?: string
 ): Result => {
-  const { total } = a.classification.usd;
+  const { usd } = a.classification;
+  const total = usd.sol + usd.happyPath;
   return total > 0 && total < minUsd
     ? { outcome: "skipped", destination, reason: `below minUsd ($${minUsd})` }
     : { outcome: "already-migrated", destination };

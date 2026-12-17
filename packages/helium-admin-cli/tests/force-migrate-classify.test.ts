@@ -136,17 +136,43 @@ describe("classifyWallet", () => {
     expect(c.status).to.equal("happy-path");
   });
 
-  it("moves off-path dust below edgeUsd without an edge case", () => {
+  it("ignores off-path dust below edgeUsd: no signal, nothing to move", () => {
+    for (const program of ["spl-token", "token-2022"] as const) {
+      const c = classifyWallet(
+        wallet({ tokens: [token(OTHER_MINT, 0.1, { program })] }),
+        prices,
+        { minUsd: 0, edgeUsd: 1 }
+      );
+      expect(c.status).to.equal("already-migrated");
+      expect(c.signals).to.deep.equal([]);
+      expect(c.dustMints).to.deep.equal([OTHER_MINT]);
+      expect(mintsToMove(c).has(OTHER_MINT)).to.equal(false);
+    }
+  });
+
+  it("ignores an off-path token without a price", () => {
+    const unpriced = key();
     const c = classifyWallet(
-      wallet({ tokens: [token(OTHER_MINT, 0.1)] }),
+      wallet({ tokens: [token(unpriced, 1000, { program: "token-2022" })] }),
+      prices,
+      { minUsd: 0, edgeUsd: 1 }
+    );
+    expect(c.status).to.equal("already-migrated");
+    expect(c.signals).to.deep.equal([]);
+    expect(c.dustMints).to.deep.equal([unpriced]);
+  });
+
+  it("keeps a wallet with dust and a hotspot on the happy path", () => {
+    const c = classifyWallet(
+      wallet({
+        tokens: [token(OTHER_MINT, 0.1)],
+        assets: [asset({ hotspot: true })],
+      }),
       prices,
       { minUsd: 0, edgeUsd: 1 }
     );
     expect(c.status).to.equal("happy-path");
-    expect(c.signals.map((s) => s.kind === "token" && s.mint)).to.deep.equal([
-      OTHER_MINT,
-    ]);
-    expect(mintsToMove(c).has(OTHER_MINT)).to.equal(true);
+    expect(c.signals).to.deep.equal([]);
   });
 
   it("calls a token at edgeUsd an edge case", () => {
@@ -494,6 +520,37 @@ describe("RunSummary, stranded claim_payer SOL", () => {
       "Stranded claim_payer SOL (not returned by teardown): 0.000000000 SOL across 0 wallets."
     );
     expect(render([0])).not.to.include("Max");
+  });
+});
+
+describe("RunSummary, ignored dust", () => {
+  it("counts the wallets and the mints, with no row per wallet", () => {
+    const summary = new RunSummary();
+    const unpriced = key();
+    const holdings = [
+      [token(OTHER_MINT, 0.1, { program: "token-2022" })],
+      [token(OTHER_MINT, 0.1), token(unpriced, 5)],
+      [token(HNT_MINT.toBase58(), 10)],
+    ];
+    holdings.forEach((tokens, i) =>
+      summary.add({
+        line: i + 2,
+        email: `${i}@x`,
+        magicWallet: key(),
+        classification: classifyWallet(wallet({ tokens }), prices, opts),
+      })
+    );
+    const md = summary.render({
+      input: "in.csv",
+      minUsd: 0,
+      edgeUsd: 1,
+      minLiquidity: 1000,
+    });
+    expect(md).to.include(
+      "Ignored dust: 2 wallets hold 2 mints off the happy path that are worth less than $1.00 or have no price."
+    );
+    expect(md).to.include("| Already migrated | 2 |");
+    expect(md).to.include("0 wallets keep holdings");
   });
 });
 

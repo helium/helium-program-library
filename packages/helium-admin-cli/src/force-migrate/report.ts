@@ -132,6 +132,9 @@ export class RunSummary {
   private readonly edgeTokens = new Map<string, MintTally>();
   private readonly edgeCollections = new Map<string, MintTally>();
   private readonly unpriced = new Map<string, MintTally>();
+  /** Wallets that hold an ignored off-path mint, and those mints. Counts only. */
+  private dustWallets = 0;
+  private readonly dustMints = new Set<string>();
   private readonly leftoverKinds = new Map<string, MintTally>();
 
   add(row: ReportRow): void {
@@ -174,6 +177,8 @@ export class RunSummary {
         );
     }
     for (const mint of c.unpricedMints) tally(this.unpriced, mint);
+    if (c.dustMints.length > 0) this.dustWallets++;
+    for (const mint of c.dustMints) this.dustMints.add(mint);
     if (row.leftovers) {
       this.withLeftovers++;
       for (const part of row.leftovers.replace(/^leftovers: /, "").split(", "))
@@ -255,6 +260,12 @@ An email takes the worst status of its Magic wallets.
 | Welcome packs | ${this.welcomePacks} |
 | Helium Mobile promo and subscriber NFTs (dead, left in the Magic wallet) | ${this.heliumNfts} |
 | Spam compressed NFTs (ignored) | ${this.spamNfts} |
+
+Ignored dust: ${this.dustWallets} wallets hold ${
+      this.dustMints.size
+    } mints off the happy path that are worth less than ${usd(
+      meta.edgeUsd
+    )} or have no price. They are not moved and not listed.
 
 ## Rewards and automations
 
