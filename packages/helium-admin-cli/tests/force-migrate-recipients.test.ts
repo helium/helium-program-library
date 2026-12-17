@@ -10,10 +10,12 @@ import {
   createRecoverNestedInstruction,
   createSetAuthorityInstruction,
   createTransferCheckedInstruction,
+  createTransferCheckedWithFeeInstruction,
   createTransferInstruction,
   AuthorityType,
   getAssociatedTokenAddressSync,
   NATIVE_MINT,
+  TOKEN_2022_PROGRAM_ID,
 } from "@solana/spl-token";
 import {
   AddressLookupTableAccount,
@@ -788,6 +790,256 @@ describe("checkRecipients", () => {
         ]),
         "tx 1 ix 1: associated token instruction 2 is not allowed"
       );
+    });
+  });
+
+  describe("token-2022 program", () => {
+    const mint = key();
+    const ata = (owner: PublicKey, of = mint) =>
+      getAssociatedTokenAddressSync(of, owner, true, TOKEN_2022_PROGRAM_ID);
+    const sourceAta = ata(source);
+    const destAta = ata(destination);
+    const transfer = (to: PublicKey) =>
+      createTransferCheckedInstruction(
+        sourceAta,
+        mint,
+        to,
+        source,
+        7,
+        8,
+        [],
+        TOKEN_2022_PROGRAM_ID
+      );
+    const close = (to: PublicKey, account = sourceAta) =>
+      createCloseAccountInstruction(
+        account,
+        to,
+        source,
+        [],
+        TOKEN_2022_PROGRAM_ID
+      );
+    const create = (payer = feePayer, owner = destination) =>
+      createAssociatedTokenAccountIdempotentInstruction(
+        payer,
+        ata(owner),
+        owner,
+        mint,
+        TOKEN_2022_PROGRAM_ID
+      );
+
+    it("takes tokens to the destination's Token-2022 account, then the close", () => {
+      ok(check([transfer(destAta), close(destination)]));
+    });
+
+    it("takes a transfer that leaves the source account open", () => {
+      ok(check([create(), transfer(destAta)]));
+    });
+
+    it("takes a close that refunds the fee payer for the token account it creates", () => {
+      ok(check([create(), transfer(destAta), close(feePayer)]));
+    });
+
+    it("refuses tokens to any other token account", () => {
+      for (const to of [
+        ata(stranger),
+        ata(destination, key()),
+        getAssociatedTokenAddressSync(mint, destination),
+        destination,
+      ])
+        refused(
+          check([transfer(to)]),
+          "tx 1 ix 1 token-2022 transferChecked: the recipient is not the destination's token account for the mint"
+        );
+    });
+
+    it("refuses a token account for any other owner or payer", () => {
+      refused(
+        check([create(feePayer, stranger)]),
+        "tx 1 ix 1 associated token create: the owner is not the destination"
+      );
+      refused(
+        check([create(source)]),
+        "tx 1 ix 1 associated token create: the payer is not the fee payer"
+      );
+    });
+
+    it("refuses a close that pays the rent to any other account", () => {
+      for (const to of [stranger, source])
+        refused(
+          check([close(to)]),
+          "tx 1 ix 1 token-2022 closeAccount: the rent goes to an account that is not the destination or the fee payer"
+        );
+    });
+
+    it("refuses a close that refunds the fee payer for any other account", () => {
+      const why =
+        "token-2022 closeAccount: the rent goes to the fee payer for an account that must refund the destination";
+      refused(check([close(feePayer)]), `tx 1 ix 1 ${why}`);
+      for (const account of [
+        ata(source, key()),
+        ata(stranger),
+        getAssociatedTokenAddressSync(mint, source),
+      ])
+        refused(
+          check([create(), close(feePayer, account)]),
+          `tx 1 ix 2 ${why}`
+        );
+    });
+
+    it("refuses a fee payer refund when the destination had the token account before", () => {
+      refused(
+        checkRecipients([tx([create(), transfer(destAta), close(feePayer)])], {
+          source,
+          destination,
+          feePayer,
+          tables: [],
+          splits: [],
+          destinationMints: [mint.toBase58()],
+          rewardDestinations: [],
+        }),
+        "tx 1 ix 3 token-2022 closeAccount: the rent goes to the fee payer for an account that must refund the destination"
+      );
+    });
+
+    it("refuses every other Token-2022 instruction", () => {
+      refused(
+        check([
+          createTransferInstruction(
+            sourceAta,
+            destAta,
+            source,
+            7,
+            [],
+            TOKEN_2022_PROGRAM_ID
+          ),
+        ]),
+        "tx 1 ix 1: token-2022 instruction 3 is not allowed"
+      );
+      refused(
+        check([
+          createTransferCheckedWithFeeInstruction(
+            sourceAta,
+            mint,
+            destAta,
+            source,
+            BigInt(7),
+            8,
+            BigInt(1)
+          ),
+        ]),
+        "tx 1 ix 1: token-2022 instruction 26 is not allowed"
+      );
+    });
+  });
+
+  describe("wrapped SOL", () => {
+    const sourceWsol = getAssociatedTokenAddressSync(NATIVE_MINT, source);
+
+    it("takes the close of the source's wrapped SOL account to the source", () => {
+      ok(
+        check([
+          createCloseAccountInstruction(sourceWsol, source, source),
+          sol(source, destination),
+        ])
+      );
+    });
+
+    it("refuses the wrapped SOL close to any other account", () => {
+      refused(
+        check([createCloseAccountInstruction(sourceWsol, stranger, source)]),
+        "tx 1 ix 1 token closeAccount: the rent goes to an account that is not the destination or the fee payer"
+      );
+    });
+
+    it("refuses a close to the source of any other account", () => {
+      for (const account of [
+        getAssociatedTokenAddressSync(key(), source),
+        getAssociatedTokenAddressSync(NATIVE_MINT, stranger),
+        getAssociatedTokenAddressSync(
+          NATIVE_MINT,
+          source,
+          true,
+          TOKEN_2022_PROGRAM_ID
+        ),
+      ])
+        refused(
+          check([createCloseAccountInstruction(account, source, source)]),
+          "tx 1 ix 1 token closeAccount: the rent goes to an account that is not the destination or the fee payer"
+        );
+    });
+  });
+
+  describe("mpl core", () => {
+    const CORE = new PublicKey("CoREENxT6tW1HoK8ypY1SxRMZTcVPm7R94rH4PZNhX7d");
+    const asset = key();
+    const collection = new PublicKey(
+      "8Rkh8zZDprVkt652krE5C2iJUCxarEU49WZbwZj1YtEM"
+    );
+    /** TransferV1 as the endpoint builds it. The program id stands for none. */
+    const transferV1 = (
+      over: {
+        collection?: PublicKey;
+        payer?: PublicKey;
+        authority?: PublicKey;
+        newOwner?: PublicKey;
+        data?: number[];
+      } = {}
+    ) =>
+      new TransactionInstruction({
+        programId: CORE,
+        keys: [
+          { pubkey: asset, isSigner: false, isWritable: true },
+          {
+            pubkey: over.collection ?? CORE,
+            isSigner: false,
+            isWritable: false,
+          },
+          { pubkey: over.payer ?? feePayer, isSigner: true, isWritable: true },
+          {
+            pubkey: over.authority ?? source,
+            isSigner: true,
+            isWritable: false,
+          },
+          {
+            pubkey: over.newOwner ?? destination,
+            isSigner: false,
+            isWritable: false,
+          },
+          { pubkey: CORE, isSigner: false, isWritable: false },
+          { pubkey: CORE, isSigner: false, isWritable: false },
+        ],
+        data: Buffer.from(over.data ?? [14, 0]),
+      });
+
+    it("takes a transfer to the destination, with a collection or without", () => {
+      ok(check([transferV1()]));
+      ok(check([transferV1({ collection })]));
+    });
+
+    it("refuses a transfer to any other owner", () => {
+      for (const newOwner of [stranger, feePayer, source])
+        refused(
+          check([transferV1({ newOwner })]),
+          "tx 1 ix 1 mpl-core transferV1: the new owner is not the destination"
+        );
+    });
+
+    it("refuses a transfer that the source pays for", () => {
+      refused(
+        check([transferV1({ payer: source })]),
+        "tx 1 ix 1 mpl-core transferV1: the payer is not the fee payer"
+      );
+    });
+
+    it("refuses every other MPL Core instruction", () => {
+      // 12 is BurnV1, 16 is UpdateV1; a transfer with a proof is no plain one.
+      for (const data of [[12, 0], [16, 0, 0, 0], [14, 1], [14]])
+        refused(
+          check([transferV1({ data })]),
+          `tx 1 ix 1: mpl-core instruction ${data
+            .slice(0, 2)
+            .join(",")} is not allowed`
+        );
     });
   });
 

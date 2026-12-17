@@ -14,6 +14,7 @@ import {
   ASSOCIATED_TOKEN_PROGRAM_ID,
   getAssociatedTokenAddressSync,
   NATIVE_MINT,
+  TOKEN_2022_PROGRAM_ID,
   TOKEN_PROGRAM_ID,
 } from "@solana/spl-token";
 import { createHash } from "crypto";
@@ -93,6 +94,9 @@ const MEMO_PROGRAM_ID = new PublicKey(
 const BUBBLEGUM_PROGRAM_ID = new PublicKey(
   "BGUMAp9Gq7iTEuizy4pqaxsTyUCBK68MDfK752saRPUY"
 );
+const MPL_CORE_PROGRAM_ID = new PublicKey(
+  "CoREENxT6tW1HoK8ypY1SxRMZTcVPm7R94rH4PZNhX7d"
+);
 
 /** The lookup tables the messages name, each one time. */
 export const lookupTableKeys = (txs: VersionedTransaction[]): PublicKey[] => {
@@ -164,8 +168,11 @@ const system: Rule = ({ keys, data }, ctx) => {
 };
 
 /** The token account of the destination wallet for a mint. */
-const destinationAta = (mint: PublicKey, ctx: RecipientContext) =>
-  getAssociatedTokenAddressSync(mint, ctx.destination, true);
+const destinationAta = (
+  mint: PublicKey,
+  ctx: RecipientContext,
+  tokenProgram = TOKEN_PROGRAM_ID
+) => getAssociatedTokenAddressSync(mint, ctx.destination, true, tokenProgram);
 
 const NOT_DESTINATION_ATA =
   "the recipient is not the destination's token account for the mint";
@@ -175,36 +182,51 @@ const NOT_FEE_PAYER = "the payer is not the fee payer";
 const TOKEN_CLOSE_ACCOUNT = 9;
 const TOKEN_TRANSFER_CHECKED = 12;
 
-/** Only transferChecked, which names the mint, and closeAccount. */
-const token: Rule = ({ keys, data }, ctx) => {
-  if (data[0] === TOKEN_TRANSFER_CHECKED && keys.length >= 4) {
-    const [, mint, to] = keys;
-    return to.equals(destinationAta(mint, ctx))
-      ? null
-      : { instruction: "token transferChecked", why: NOT_DESTINATION_ATA };
-  }
-  if (data[0] === TOKEN_CLOSE_ACCOUNT && keys.length >= 3) {
-    const instruction = "token closeAccount";
-    const [account, to] = keys;
-    if (to.equals(ctx.destination)) return null;
-    if (!to.equals(ctx.feePayer))
-      return {
-        instruction,
-        why: "the rent goes to an account that is not the destination or the fee payer",
-      };
-    return isOneOf(account, ctx.feePayerRefunds)
-      ? null
-      : {
+/**
+ * Only transferChecked, which names the mint, and closeAccount, for SPL Token
+ * or Token-2022. The destination's token account is the one of the same
+ * program. A close can pay the source for one account only: its wrapped SOL
+ * account, which the endpoint closes so that the SOL moves as SOL.
+ */
+const token =
+  (name: "token" | "token-2022", tokenProgram: PublicKey): Rule =>
+  ({ keys, data }, ctx) => {
+    if (data[0] === TOKEN_TRANSFER_CHECKED && keys.length >= 4) {
+      const [, mint, to] = keys;
+      return to.equals(destinationAta(mint, ctx, tokenProgram))
+        ? null
+        : { instruction: `${name} transferChecked`, why: NOT_DESTINATION_ATA };
+    }
+    if (data[0] === TOKEN_CLOSE_ACCOUNT && keys.length >= 3) {
+      const instruction = `${name} closeAccount`;
+      const [account, to] = keys;
+      if (to.equals(ctx.destination)) return null;
+      if (
+        to.equals(ctx.source) &&
+        tokenProgram.equals(TOKEN_PROGRAM_ID) &&
+        account.equals(
+          getAssociatedTokenAddressSync(NATIVE_MINT, ctx.source, true)
+        )
+      )
+        return null;
+      if (!to.equals(ctx.feePayer))
+        return {
           instruction,
-          why: "the rent goes to the fee payer for an account that must refund the destination",
+          why: "the rent goes to an account that is not the destination or the fee payer",
         };
-  }
-  return { why: `token instruction ${data[0]} is not allowed` };
-};
+      return isOneOf(account, ctx.feePayerRefunds)
+        ? null
+        : {
+            instruction,
+            why: "the rent goes to the fee payer for an account that must refund the destination",
+          };
+    }
+    return { why: `${name} instruction ${data[0]} is not allowed` };
+  };
 
 /**
  * Only create and createIdempotent. Create can have no data. Keys: 0 payer,
- * 1 token account, 2 owner, 3 mint.
+ * 1 token account, 2 owner, 3 mint, 4 system program, 5 token program.
  */
 const associatedToken: Rule<RecipientContext> = ({ keys, data }, ctx) => {
   const type = data[0] ?? 0;
@@ -219,6 +241,25 @@ const associatedToken: Rule<RecipientContext> = ({ keys, data }, ctx) => {
 };
 
 const allowed: Rule = () => null;
+
+const MPL_CORE_TRANSFER_V1 = Buffer.from([14, 0]);
+
+/**
+ * Only TransferV1 without a compression proof. Keys: 0 asset, 1 collection,
+ * 2 payer, 3 authority, 4 new owner.
+ */
+const mplCore: Rule<RecipientContext> = ({ keys, data }, ctx) => {
+  if (!data.equals(MPL_CORE_TRANSFER_V1) || keys.length < 5)
+    return {
+      why: `mpl-core instruction ${[...data.subarray(0, 2)]} is not allowed`,
+    };
+  const instruction = "mpl-core transferV1";
+  const [, , payer, , newOwner] = keys;
+  if (!newOwner.equals(ctx.destination))
+    return { instruction, why: "the new owner is not the destination" };
+  if (!payer.equals(ctx.feePayer)) return { instruction, why: NOT_FEE_PAYER };
+  return null;
+};
 
 /** The 8-byte Anchor discriminator of an instruction, as hex. */
 const discriminator = (name: string) =>
@@ -516,7 +557,9 @@ const RULES: [PublicKey, Rule][] = [
   [ComputeBudgetProgram.programId, allowed],
   [MEMO_PROGRAM_ID, allowed],
   [SystemProgram.programId, system],
-  [TOKEN_PROGRAM_ID, token],
+  [TOKEN_PROGRAM_ID, token("token", TOKEN_PROGRAM_ID)],
+  [TOKEN_2022_PROGRAM_ID, token("token-2022", TOKEN_2022_PROGRAM_ID)],
+  [MPL_CORE_PROGRAM_ID, mplCore],
   [ASSOCIATED_TOKEN_PROGRAM_ID, associatedToken],
   [
     VSR_PROGRAM_ID,
@@ -644,9 +687,9 @@ const delegatedLeaves = (all: Instruction[], ctx: RecipientContext): string[] =>
  * pays in the response for the destination's token account of the same mint,
  * in a create or in a position transfer. This is the refund the endpoint
  * builds. A create of a token account that was there before pays no rent, so
- * it gives no refund. A wrapped SOL account is never one: its close pays out
- * the SOL it holds, and the endpoint moves that SOL to the destination
- * without a close.
+ * it gives no refund. The source account is one of the token program that the
+ * create names. A wrapped SOL account is never one: its close pays out the SOL
+ * it holds, and the endpoint closes it to the source.
  */
 const feePayerRefunds = (
   all: Instruction[],
@@ -658,14 +701,23 @@ const feePayerRefunds = (
       associatedToken(ix, ctx) === null
         ? ctx.destinationMints.includes(ix.keys[3].toBase58())
           ? []
-          : [ix.keys[3]]
+          : [
+              {
+                mint: ix.keys[3],
+                tokenProgram: ix.keys[5]?.equals(TOKEN_2022_PROGRAM_ID)
+                  ? TOKEN_2022_PROGRAM_ID
+                  : TOKEN_PROGRAM_ID,
+              },
+            ]
         : isKnown(ix, VSR_PROGRAM_ID, TRANSFER_POSITION, transferPosition) &&
             transferPosition.check(ix.keys, ctx, ix.data) === null
-          ? [ix.keys[2]]
+          ? [{ mint: ix.keys[2], tokenProgram: TOKEN_PROGRAM_ID }]
           : []
     )
-    .filter((mint) => !mint.equals(NATIVE_MINT))
-    .map((mint) => getAssociatedTokenAddressSync(mint, ctx.source, true));
+    .filter(({ mint }) => !mint.equals(NATIVE_MINT))
+    .map(({ mint, tokenProgram }) =>
+      getAssociatedTokenAddressSync(mint, ctx.source, true, tokenProgram)
+    );
 
 const refused = (reason: string): RecipientVerdict => ({
   kind: "refused",

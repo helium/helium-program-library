@@ -11,6 +11,7 @@ import { init as initVsr } from "@helium/voter-stake-registry-sdk";
 import { init as initWelcomePack } from "@helium/welcome-pack-sdk";
 import {
   getAssociatedTokenAddressSync,
+  TOKEN_2022_PROGRAM_ID,
   TOKEN_PROGRAM_ID,
 } from "@solana/spl-token";
 import {
@@ -145,25 +146,33 @@ const liveRent = async (connection: Connection): Promise<Rent> => {
   return rent;
 };
 
-/** Mints of the classic SPL token accounts a World wallet holds. */
+/** Mints of the SPL Token and Token-2022 accounts a World wallet holds. */
 const worldWalletMints = async (
   connection: Connection,
   wallet: string
 ): Promise<string[]> => {
   const owner = new PublicKey(wallet);
-  const { value } = await connection.getParsedTokenAccountsByOwner(owner, {
-    programId: TOKEN_PROGRAM_ID,
-  });
-  // Only the derived ATA is the destination; another account of the mint is not.
-  return value
-    .map(({ pubkey, account }) => ({
-      pubkey,
-      mint: new PublicKey(account.data.parsed.info.mint),
-    }))
-    .filter(({ pubkey, mint }) =>
-      pubkey.equals(getAssociatedTokenAddressSync(mint, owner, true))
-    )
-    .map(({ mint }) => mint.toBase58());
+  const held = await Promise.all(
+    [TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID].map(async (programId) => {
+      const { value } = await connection.getParsedTokenAccountsByOwner(owner, {
+        programId,
+      });
+      // Only the derived ATA is the destination; another account of the mint
+      // is not.
+      return value
+        .map(({ pubkey, account }) => ({
+          pubkey,
+          mint: new PublicKey(account.data.parsed.info.mint),
+        }))
+        .filter(({ pubkey, mint }) =>
+          pubkey.equals(
+            getAssociatedTokenAddressSync(mint, owner, true, programId)
+          )
+        )
+        .map(({ mint }) => mint.toBase58());
+    })
+  );
+  return held.flat();
 };
 
 /** Accounts a migrate transaction writes or calls, for the fee estimate. */
