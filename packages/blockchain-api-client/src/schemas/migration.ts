@@ -60,7 +60,7 @@ export const MigrateOutputSchema = z.object({
     )
     .optional()
     .describe(
-      "Tokens (by mint) and MPL Core assets (by asset address) that this call skips and that a retry cannot move, each with the reason. They are in no transaction and not in nextParams. A warning still names each."
+      "Tokens (by mint) and MPL Core assets (by asset address) that this call skips, each with the reason. A later call moves one only after the named cause clears, for example when the mint is unpaused or the account is thawed. They are in no transaction and not in nextParams. A warning still names each."
     ),
   hasMore: z
     .boolean()
