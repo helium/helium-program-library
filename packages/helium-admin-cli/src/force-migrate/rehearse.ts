@@ -4,26 +4,23 @@ import {
   PublicKey,
   VersionedTransaction,
 } from "@solana/web3.js";
-import {
-  EndpointError,
-  errorOf,
-  HttpResponse,
-  isRateLimited,
-  migrateRequest,
-  MigrateResponse,
-  RateLimited,
-} from "./endpoint";
+import { EndpointError, HttpResponse } from "./endpoint";
 import {
   Assessment,
-  decode,
+  callGate,
+  callRecipients,
+  firstRequest,
+  Halt,
+  holdsHotspots,
   leftovers,
   ManualHotspot,
   pending,
+  readAnswer,
+  solCanMove,
+  sourceHotspotKeys,
 } from "./commit";
 import { vetTx } from "./express";
-import { mintsToMove, movableSolLamports } from "./movable";
 import { PrivyResult } from "./privy";
-import { checkRecipients, lookupTableKeys } from "./recipients";
 import { csvLine } from "./report";
 import { redact, short } from "./send";
 
@@ -241,6 +238,11 @@ export const rehearseWallet = async (
       "no-call",
       leftovers(overview, classification, solBelowRent) ?? "nothing to move"
     );
+  const halted = (h: Halt): RehearseRow => {
+    if (h.kind === "failed") return row("error", h.reason);
+    stop.stop("rate-limited");
+    return row("skipped", "rate-limited");
+  };
 
   if (stop.reason) return row("skipped", "stopped");
   if (!pending(assessment, deps.minUsd)) return noCall();
@@ -264,46 +266,24 @@ export const rehearseWallet = async (
     }
   }
   // SOL that would leave a new destination below rent cannot move.
-  const solMovable =
-    destLamports + movableSolLamports(overview) >= deps.zeroByteRentLamports;
+  const solMovable = solCanMove(
+    destLamports,
+    overview,
+    deps.zeroByteRentLamports
+  );
   if (!pending(assessment, deps.minUsd, solMovable)) return noCall(!solMovable);
 
   let keys: string[] = [];
-  if (
-    overview.welcomePacks.length > 0 ||
-    overview.assets.some((a) => a.hotspot)
-  ) {
-    let fetched: string[] | EndpointError;
-    try {
-      fetched = await deps.entityKeys(ownerStr);
-    } catch (e) {
-      if (e instanceof RateLimited) {
-        stop.stop("rate-limited");
-        return row("skipped", "rate-limited");
-      }
-      return row("error", `hotspots: ${short(e)}`);
-    }
-    if (!Array.isArray(fetched))
-      return row("error", `hotspots ${fetched.code}`);
-    keys = fetched;
+  if (holdsHotspots(assessment)) {
+    const fetched = await sourceHotspotKeys(deps.entityKeys, ownerStr);
+    if (fetched.kind !== "ok") return halted(fetched);
+    keys = fetched.keys;
   }
 
-  const moveMints = mintsToMove(classification);
-  let body: Record<string, unknown> = migrateRequest(
-    {
-      owner: ownerStr,
-      overview,
-      moveMints,
-    },
-    keys,
-    destination,
-    solMovable
-  );
+  let body = firstRequest(assessment, ownerStr, keys, destination, solMovable);
   for (;;) {
-    if (stop.reason) return row("skipped", "stopped");
-    if (calls >= deps.maxCallsPerWallet) return row("skipped", "call cap");
-    await deps.pacer.take();
-    if (stop.reason) return row("skipped", "stopped");
+    const held = await callGate(stop, calls + 1, deps);
+    if (held) return row("skipped", held);
 
     let r: HttpResponse;
     try {
@@ -312,15 +292,9 @@ export const rehearseWallet = async (
       return row("error", `migrate: ${short(e)}`);
     }
     calls += 1;
-    if (isRateLimited(r)) {
-      stop.stop("rate-limited");
-      return row("skipped", "rate-limited");
-    }
-    if (r.status !== 200) return row("error", `migrate ${errorOf(r).code}`);
-    const data = r.data as MigrateResponse;
-    const decoded = decode(data);
-    if (decoded.kind === "bad")
-      return row("error", `response: ${decoded.reason}`);
+    const answer = readAnswer(r, ownerStr, destStr);
+    if (answer.kind !== "ok") return halted(answer);
+    const { data, decoded, next } = answer;
     feeLamports += Number(data.estimatedSolFee?.amount ?? 0);
     for (const w of decoded.warnings) warnings.add(w);
     for (const h of decoded.manualHotspots)
@@ -331,34 +305,14 @@ export const rehearseWallet = async (
         const vet = vetTx(tx, deps.feePayer, owner);
         if (vet) faults.add(`vet ${vet}`);
       }
-      // Every instruction must pay an account of this migration.
-      const tables: AddressLookupTableAccount[] = [];
-      let missing: PublicKey | null = null;
-      for (const key of lookupTableKeys(decoded.txs)) {
-        let table: AddressLookupTableAccount | null;
-        try {
-          table = await deps.lookupTable(key);
-        } catch (e) {
-          return row("error", `lookup table: ${short(e)}`);
-        }
-        if (table) tables.push(table);
-        else missing ??= key;
-      }
-      if (missing)
-        faults.add(`recipient: lookup table ${missing.toBase58()} not found`);
-      else {
-        const recipients = checkRecipients(decoded.txs, {
-          source: owner,
-          destination,
-          feePayer: deps.feePayer,
-          tables,
-          splits: overview.splits,
-          destinationMints,
-          rewardDestinations: overview.rewardDestinations,
-        });
-        if (recipients.kind === "refused")
-          faults.add(`recipient: ${recipients.reason}`);
-      }
+      const checked = await callRecipients(deps, decoded.txs, {
+        source: owner,
+        destination,
+        overview,
+        destinationMints: async () => destinationMints,
+      });
+      if (checked.kind === "failed") return row("error", checked.reason);
+      if (checked.kind === "refused") faults.add(checked.reason);
       for (const tx of decoded.txs) {
         let sim: Simulation;
         try {
@@ -381,14 +335,7 @@ export const rehearseWallet = async (
       }
     }
 
-    if (data.hasMore !== true || data.nextParams === undefined)
-      return finished();
-    // Never trust the wallets of a response.
-    const next: Record<string, unknown> = {
-      ...data.nextParams,
-      sourceWallet: ownerStr,
-      destinationWallet: destStr,
-    };
+    if (next === null) return finished();
     // Positions and the cron teardown come from chain state on every call.
     // Nothing lands here, so the endpoint offers them again without end.
     if (workLists(next) === workLists(body))

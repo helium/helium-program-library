@@ -439,6 +439,171 @@ export const decode = (data: MigrateResponse): Decoded => {
   }
 };
 
+/** How a wallet ends without a usable answer from the endpoint. */
+export type Halt =
+  | { kind: "rate-limited" }
+  | { kind: "failed"; reason: string };
+
+/** SOL that would leave a new destination below rent cannot move. */
+export const solCanMove = (
+  destLamports: number,
+  overview: WalletOverview,
+  zeroByteRentLamports: number
+): boolean =>
+  destLamports + movableSolLamports(overview) >= zeroByteRentLamports;
+
+export const holdsHotspots = ({ overview }: Assessment) =>
+  overview.welcomePacks.length > 0 || overview.assets.some((a) => a.hotspot);
+
+/** The entity keys of the source's hotspots. */
+export const sourceHotspotKeys = async (
+  entityKeys: CommitDeps["entityKeys"],
+  owner: string
+): Promise<{ kind: "ok"; keys: string[] } | Halt> => {
+  let fetched: string[] | EndpointError;
+  try {
+    fetched = await entityKeys(owner);
+  } catch (e) {
+    if (e instanceof RateLimited) return { kind: "rate-limited" };
+    return { kind: "failed", reason: `hotspots: ${short(e)}` };
+  }
+  return Array.isArray(fetched)
+    ? { kind: "ok", keys: fetched }
+    : { kind: "failed", reason: `hotspots ${fetched.code}` };
+};
+
+/** The first migrate request of a wallet, from what its reading can move. */
+export const firstRequest = (
+  { overview, classification }: Assessment,
+  owner: string,
+  keys: string[],
+  destination: PublicKey,
+  solMovable: boolean,
+  skip?: ReadonlySet<string>
+): Record<string, unknown> =>
+  migrateRequest(
+    {
+      owner,
+      overview,
+      moveMints: mintsToMove(classification),
+    },
+    keys,
+    destination,
+    solMovable,
+    skip
+  );
+
+/**
+ * Why a wallet cannot make its call, or null once the pacer lets it through.
+ * `call` counts from 1.
+ */
+export const callGate = async (
+  stop: { reason: string | null },
+  call: number,
+  deps: Pick<CommitDeps, "maxCallsPerWallet" | "pacer">
+): Promise<"stopped" | "call cap" | null> => {
+  if (stop.reason) return "stopped";
+  if (call > deps.maxCallsPerWallet) return "call cap";
+  await deps.pacer.take();
+  return stop.reason ? "stopped" : null;
+};
+
+/**
+ * Reads the answer to a migrate call. `next` is the body of the next call
+ * when the endpoint has more, with our wallets pinned: never trust the
+ * wallets of a response.
+ */
+export const readAnswer = (
+  r: HttpResponse,
+  owner: string,
+  destination: string
+):
+  | {
+      kind: "ok";
+      data: MigrateResponse;
+      decoded: Extract<Decoded, { kind: "ok" }>;
+      next: Record<string, unknown> | null;
+    }
+  | Halt => {
+  if (isRateLimited(r)) return { kind: "rate-limited" };
+  if (r.status !== 200)
+    return { kind: "failed", reason: `migrate ${errorOf(r).code}` };
+  const data = r.data as MigrateResponse;
+  const decoded = decode(data);
+  if (decoded.kind === "bad")
+    return { kind: "failed", reason: `response: ${decoded.reason}` };
+  const hasMore = data.hasMore === true && data.nextParams !== undefined;
+  return {
+    kind: "ok",
+    data,
+    decoded,
+    next: hasMore
+      ? {
+          ...data.nextParams,
+          sourceWallet: owner,
+          destinationWallet: destination,
+        }
+      : null,
+  };
+};
+
+/**
+ * The recipient check of one call: every instruction must pay an account of
+ * this migration. Reads the lookup tables of the transactions, then the
+ * mints the destination has an associated token account for.
+ */
+export const callRecipients = async (
+  deps: Pick<CommitDeps, "feePayer" | "lookupTable">,
+  txs: VersionedTransaction[],
+  w: {
+    source: PublicKey;
+    destination: PublicKey;
+    overview: WalletOverview;
+    destinationMints(): Promise<string[]>;
+  }
+): Promise<
+  | { kind: "ok"; tables: AddressLookupTableAccount[] }
+  | { kind: "refused"; reason: string }
+  | { kind: "failed"; reason: string }
+> => {
+  const tables: AddressLookupTableAccount[] = [];
+  for (const key of lookupTableKeys(txs)) {
+    let table: AddressLookupTableAccount | null;
+    try {
+      table = await deps.lookupTable(key);
+    } catch (e) {
+      return { kind: "failed", reason: `lookup table: ${short(e)}` };
+    }
+    if (!table)
+      return {
+        kind: "refused",
+        reason: `recipient: lookup table ${key.toBase58()} not found`,
+      };
+    tables.push(table);
+  }
+  let destinationMints: string[];
+  try {
+    destinationMints = await w.destinationMints();
+  } catch (e) {
+    return {
+      kind: "failed",
+      reason: `destination token accounts: ${short(e)}`,
+    };
+  }
+  const recipients = checkRecipients(txs, {
+    source: w.source,
+    destination: w.destination,
+    feePayer: deps.feePayer,
+    tables,
+    splits: w.overview.splits,
+    destinationMints,
+    rewardDestinations: w.overview.rewardDestinations,
+  });
+  return recipients.kind === "refused"
+    ? { kind: "refused", reason: `recipient: ${recipients.reason}` }
+    : { kind: "ok", tables };
+};
+
 /**
  * Migrates one Magic wallet. Checks the stop flag only before a build: once a
  * call is sent, it runs to an outcome.
@@ -534,7 +699,7 @@ export const migrateWallet = async (
     return fail(`destination balance: ${short(e)}`);
   }
   const solMovable = (a: Assessment) =>
-    destLamports + movableSolLamports(a.overview) >= deps.zeroByteRentLamports;
+    solCanMove(destLamports, a.overview, deps.zeroByteRentLamports);
   if (!pending(first, deps.minUsd, solMovable(first))) {
     const rest = leftovers(
       first.overview,
@@ -546,21 +711,15 @@ export const migrateWallet = async (
       : nothingToMove(first, deps.minUsd, destStr);
   }
 
-  const holdsHotspots = ({ overview }: Assessment) =>
-    overview.welcomePacks.length > 0 || overview.assets.some((a) => a.hotspot);
+  const halted = (h: Halt): Result => {
+    if (h.kind === "failed") return fail(h.reason);
+    stop.stop("rate-limited", deps.log);
+    return skip("rate-limited");
+  };
   /** The entity keys of the source's hotspots, or how the wallet ends. */
   const hotspotKeys = async (): Promise<string[] | Result> => {
-    let fetched: string[] | EndpointError;
-    try {
-      fetched = await deps.entityKeys(ownerStr);
-    } catch (e) {
-      if (e instanceof RateLimited) {
-        stop.stop("rate-limited", deps.log);
-        return skip("rate-limited");
-      }
-      return fail(`hotspots: ${short(e)}`);
-    }
-    return Array.isArray(fetched) ? fetched : fail(`hotspots ${fetched.code}`);
+    const fetched = await sourceHotspotKeys(deps.entityKeys, ownerStr);
+    return fetched.kind === "ok" ? fetched.keys : halted(fetched);
   };
   // What the endpoint said over all calls for the wallet: the hotspots it
   // left for a manual migration, by entity key, the tokens and Core assets it
@@ -588,13 +747,10 @@ export const migrateWallet = async (
     let body: Record<string, unknown> | null = null;
     for (;;) {
       call += 1;
-      if (stop.reason) return skip("stopped");
-      if (call > deps.maxCallsPerWallet) return skip("call cap");
-      await deps.pacer.take();
-      if (stop.reason) return skip("stopped");
+      const held = await callGate(stop, call, deps);
+      if (held) return skip(held);
 
       if (body === null) {
-        const { overview, classification } = current;
         let keys: string[] = [];
         if (holdsHotspots(current)) {
           const fetched = await hotspotKeys();
@@ -602,13 +758,9 @@ export const migrateWallet = async (
           // The endpoint leaves these out again: do not ask for them twice.
           keys = fetched.filter((k) => !manualHotspots.has(k));
         }
-        const moveMints = mintsToMove(classification);
-        body = migrateRequest(
-          {
-            owner: ownerStr,
-            overview,
-            moveMints,
-          },
+        body = firstRequest(
+          current,
+          ownerStr,
           keys,
           destination,
           solMovable(current),
@@ -623,18 +775,10 @@ export const migrateWallet = async (
       } catch (e) {
         return fail(`migrate: ${short(e)}`);
       }
-      if (isRateLimited(r)) {
-        stop.stop("rate-limited", deps.log);
-        return skip("rate-limited");
-      }
-      if (r.status !== 200) {
-        const err = errorOf(r);
-        return fail(`migrate ${err.code}`);
-      }
-      const data = r.data as MigrateResponse;
-      const decoded = decode(data);
-      if (decoded.kind === "bad") return fail(`response: ${decoded.reason}`);
-      const hasMore = data.hasMore === true && data.nextParams !== undefined;
+      const answer = readAnswer(r, ownerStr, destStr);
+      if (answer.kind !== "ok") return halted(answer);
+      const { decoded, next } = answer;
+      const hasMore = next !== null;
       for (const h of decoded.manualHotspots)
         manualHotspots.set(h.entityKey, h.reason);
       for (const a of decoded.manualAssets) manualAssets.set(a.id, a);
@@ -653,44 +797,16 @@ export const migrateWallet = async (
           const vet = vetTx(tx, deps.feePayer, owner);
           if (vet) return manual(withTeardownNote(`vet ${vet}`), destStr);
         }
-        // Every instruction must pay an account of this migration.
-        const tables: AddressLookupTableAccount[] = [];
-        for (const key of lookupTableKeys(decoded.txs)) {
-          let table: AddressLookupTableAccount | null;
-          try {
-            table = await deps.lookupTable(key);
-          } catch (e) {
-            return fail(`lookup table: ${short(e)}`);
-          }
-          if (!table)
-            return manual(
-              withTeardownNote(
-                `recipient: lookup table ${key.toBase58()} not found`
-              ),
-              destStr
-            );
-          tables.push(table);
-        }
-        let destinationMints: string[];
-        try {
-          destinationMints = await deps.destinationMints(destination);
-        } catch (e) {
-          return fail(`destination token accounts: ${short(e)}`);
-        }
-        const recipients = checkRecipients(decoded.txs, {
+        const checked = await callRecipients(deps, decoded.txs, {
           source: owner,
           destination,
-          feePayer: deps.feePayer,
-          tables,
-          splits: current.overview.splits,
-          destinationMints,
-          rewardDestinations: current.overview.rewardDestinations,
+          overview: current.overview,
+          destinationMints: () => deps.destinationMints(destination),
         });
-        if (recipients.kind === "refused")
-          return manual(
-            withTeardownNote(`recipient: ${recipients.reason}`),
-            destStr
-          );
+        if (checked.kind === "failed") return fail(checked.reason);
+        if (checked.kind === "refused")
+          return manual(withTeardownNote(checked.reason), destStr);
+        const { tables } = checked;
         if (
           !(await feePayerFunded(
             deps.chain,
@@ -748,11 +864,7 @@ export const migrateWallet = async (
 
       if (!hasMore) break;
       // The endpoint lists what is left. Our wallets stay pinned.
-      body = {
-        ...data.nextParams,
-        sourceWallet: ownerStr,
-        destinationWallet: destStr,
-      };
+      body = next;
     }
 
     // Indexers can lag the chain: read again a few times before calling it.
