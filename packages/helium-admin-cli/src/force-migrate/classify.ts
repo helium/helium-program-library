@@ -205,7 +205,7 @@ export const classifyWallet = (
       });
     }
     if (happy && token.associated && !token.frozen) movableHappy = true;
-    // The movableTokens predicate (fees.ts), and wrapped SOL, which moves
+    // The movableTokens predicate (movable.ts), and wrapped SOL, which moves
     // with the SOL entry: a non-happy-path token of value is a signal above,
     // so its mint is listed.
     if (token.associated && !token.frozen && ofValue(value, minUsd))

@@ -21,7 +21,7 @@ import {
   pending,
 } from "./commit";
 import { vetTx } from "./express";
-import { mintsToMove, movableSolLamports } from "./fees";
+import { mintsToMove, movableSolLamports } from "./movable";
 import { PrivyResult } from "./privy";
 import { checkRecipients, lookupTableKeys } from "./recipients";
 import { csvLine } from "./report";

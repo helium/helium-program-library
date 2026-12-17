@@ -29,7 +29,7 @@ import {
   movableSolLamports,
   movableTokens,
   wrappedSolAccount,
-} from "./fees";
+} from "./movable";
 import { MagicWalletRow } from "./input";
 import { WalletOverview } from "./overview";
 import { Prices } from "./prices";

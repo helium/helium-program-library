@@ -2,10 +2,8 @@ import * as anchor from "@anchor-lang/core";
 import { init as initCron } from "@helium/cron-sdk";
 import { entityCreatorKey } from "@helium/helium-entity-manager-sdk";
 import { daoKey } from "@helium/helium-sub-daos-sdk";
-import { TASK_QUEUE_ID } from "@helium/hpl-crons-sdk";
 import { init as initLazyDistributor } from "@helium/lazy-distributor-sdk";
 import { init as initMiniFanout } from "@helium/mini-fanout-sdk";
-import { init as initTuktuk } from "@helium/tuktuk-sdk";
 import { chunks, HNT_MINT, sleep } from "@helium/spl-utils";
 import { init as initVsr } from "@helium/voter-stake-registry-sdk";
 import { init as initWelcomePack } from "@helium/welcome-pack-sdk";
@@ -20,7 +18,6 @@ import {
   LAMPORTS_PER_SOL,
   PublicKey,
 } from "@solana/web3.js";
-import axios from "axios";
 import fs from "fs";
 import path from "path";
 import yargs from "yargs/yargs";
@@ -28,7 +25,6 @@ import {
   Classification,
   classifyWallet,
   mintsToPrice,
-  SOL_MINT,
 } from "./force-migrate/classify";
 import {
   axiosHttp,
@@ -65,16 +61,7 @@ import {
   DEFAULT_SEND_OPTIONS,
   rpcChain,
 } from "./force-migrate/send";
-import {
-  ASSUMPTIONS,
-  ATA_SPACE,
-  FeeInputs,
-  FeeRun,
-  linearRent,
-  movableSolLamports,
-  PriorityPrices,
-  Rent,
-} from "./force-migrate/fees";
+import { movableSolLamports } from "./force-migrate/movable";
 import { MagicWalletRow, parseMagicWalletCsv } from "./force-migrate/input";
 import {
   CommitCredentials,
@@ -95,7 +82,6 @@ import {
 import {
   noPrivyLookup,
   PrivyCache,
-  PrivyResult,
   privyRestLookup,
 } from "./force-migrate/privy";
 import {
@@ -134,22 +120,6 @@ const reportWallet = async (
   }
 };
 
-/** Rent by size from two live reads, checked against a third. */
-const liveRent = async (connection: Connection): Promise<Rent> => {
-  const [zero, ata, probe] = await Promise.all(
-    [0, ATA_SPACE, 1000].map((n) =>
-      connection.getMinimumBalanceForRentExemption(n)
-    )
-  );
-  const rent = linearRent(zero, ata);
-  if (rent(1000) !== probe) {
-    throw new Error(
-      `Rent is not linear: ${rent(1000)} != ${probe} lamports for 1000 bytes`
-    );
-  }
-  return rent;
-};
-
 /** Mints of the SPL Token and Token-2022 accounts a World wallet holds. */
 const worldWalletMints = async (
   connection: Connection,
@@ -177,35 +147,6 @@ const worldWalletMints = async (
     })
   );
   return held.flat();
-};
-
-/** Accounts a migrate transaction writes or calls, for the fee estimate. */
-const PRIORITY_ACCOUNTS = [
-  "BGUMAp9Gq7iTEuizy4pqaxsTyUCBK68MDfK752saRPUY",
-  "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
-  TASK_QUEUE_ID.toBase58(),
-];
-
-/** One Helius estimate per run: recommended for base, High for stress. */
-const livePriority = async (url: string): Promise<PriorityPrices> => {
-  const estimate = async (options: object): Promise<number> => {
-    const { data } = await axios.post(url, {
-      jsonrpc: "2.0",
-      id: "force-migrate",
-      method: "getPriorityFeeEstimate",
-      params: [{ accountKeys: PRIORITY_ACCOUNTS, options }],
-    });
-    if (data.error) throw new Error(`Priority fee: ${data.error.message}`);
-    return Math.min(
-      Math.ceil(data.result.priorityFeeEstimate),
-      ASSUMPTIONS.maxPriorityMicroLamports
-    );
-  };
-  const [base, stress] = await Promise.all([
-    estimate({ recommended: true, evaluateEmptySlotAsZero: true }),
-    estimate({ priorityLevel: "High", evaluateEmptySlotAsZero: true }),
-  ]);
-  return { base, stress };
 };
 
 /** The live dependencies of --rehearse. Not one of them signs or sends. */
@@ -457,17 +398,8 @@ export async function run(args: any = process.argv) {
     });
     return;
   }
-  const tuktukProgram = await initTuktuk(provider);
-  const [rent, priority, taskQueue] = await Promise.all([
-    liveRent(provider.connection),
-    livePriority(argv.url),
-    tuktukProgram.account.taskQueueV0.fetch(TASK_QUEUE_ID),
-  ]);
-  const feeInputs: FeeInputs = {
-    rent,
-    crankRewardLamports: taskQueue.minCrankReward.toNumber(),
-  };
-  const fees = new FeeRun(feeInputs);
+  const zeroByteRentLamports =
+    await provider.connection.getMinimumBalanceForRentExemption(0);
   const privyCredentials = readPrivyCredentials(process.env);
   if (!privyCredentials) {
     console.error(
@@ -479,31 +411,6 @@ export async function run(args: any = process.argv) {
       ? privyRestLookup(privyCredentials.appId, privyCredentials.appSecret)
       : noPrivyLookup
   );
-  /**
-   * The Privy result of each email. It records the World wallet ATAs with
-   * the fee run once, before any Magic wallet of that email is costed.
-   */
-  const destinations = new Map<string, Promise<PrivyResult>>();
-  const destinationOf = (email: string): Promise<PrivyResult> => {
-    let pending = destinations.get(email);
-    if (!pending) {
-      pending = (async () => {
-        const result = await privy.get(email);
-        let atas: string[] = [];
-        if (result.kind === "existing") {
-          try {
-            atas = await worldWalletMints(provider.connection, result.wallet);
-          } catch (e) {
-            console.error(`World wallet read failed; assuming no ATAs: ${e}`);
-          }
-        }
-        fees.destination(email, result, atas);
-        return result;
-      })();
-      destinations.set(email, pending);
-    }
-    return pending;
-  };
   const classifyForDryRun = (
     overview: WalletOverview,
     known: Prices,
@@ -533,7 +440,7 @@ export async function run(args: any = process.argv) {
             feePayer,
             apiUrl,
             minUsd: argv.minUsd,
-            zeroByteRentLamports: rent(0),
+            zeroByteRentLamports,
             callsPerHour: argv.callsPerHour,
             maxCallsPerWallet: argv.maxCallsPerWallet,
           }),
@@ -545,7 +452,6 @@ export async function run(args: any = process.argv) {
         }
       : null;
   rehearsal?.out.write(REHEARSE_HEADER);
-  let solUsd = 0;
   const summary = new RunSummary();
   const out = fs.createWriteStream(path.join(outDir, "wallets.jsonl"), {
     mode: 0o600,
@@ -557,18 +463,16 @@ export async function run(args: any = process.argv) {
   let done = 0;
   for (const batch of chunks(rows, concurrency)) {
     const reports = await Promise.all(batch.map((r) => reportWallet(ctx, r)));
-    // Before any fee: destination() must see an email before its wallets.
     const privyResults = new Map(
       await Promise.all(
         [...new Set(reports.map((r) => r.email))].map(
-          async (e) => [e, await destinationOf(e)] as const
+          async (e) => [e, await privy.get(e)] as const
         )
       )
     );
     const known = await prices.load(
       reports.flatMap((r) => ("overview" in r ? mintsToPrice(r.overview) : []))
     );
-    solUsd = known.get(SOL_MINT)?.usd ?? solUsd;
     const toRehearse: RehearseWallet[] = [];
     for (const report of reports) {
       const privyResult = privyResults.get(report.email);
@@ -582,19 +486,11 @@ export async function run(args: any = process.argv) {
                 report.overview,
                 known,
                 privyResult?.kind !== "existing" &&
-                  movableSolLamports(report.overview) < rent(0)
+                  movableSolLamports(report.overview) < zeroByteRentLamports
               ),
             }
           : { ...report, privy: privyResult };
       summary.add(row);
-      if ("overview" in report && "classification" in row) {
-        fees.add(
-          row.email,
-          row.magicWallet,
-          report.overview,
-          row.classification
-        );
-      }
       if (
         "classification" in row &&
         row.classification.status === "edge-case"
@@ -653,16 +549,6 @@ export async function run(args: any = process.argv) {
     }) + (rehearsal ? `\n${rehearsal.summary.render()}` : ""),
     { mode: 0o600 }
   );
-  fs.writeFileSync(
-    path.join(outDir, "fees.md"),
-    fees.render({
-      priority,
-      solUsd,
-      limited: argv.limit !== undefined,
-    }),
-    { mode: 0o600 }
-  );
-
   if (rehearsal?.stop.reason) {
     console.error(`The rehearsal stopped early: ${rehearsal.stop.reason}.`);
   }

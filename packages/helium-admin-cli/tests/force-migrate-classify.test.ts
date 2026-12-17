@@ -30,7 +30,7 @@ import {
   edgeCaseCsvLine,
   RunSummary,
 } from "../src/force-migrate/report";
-import { mintsToMove } from "../src/force-migrate/fees";
+import { mintsToMove } from "../src/force-migrate/movable";
 
 const key = () => Keypair.generate().publicKey.toBase58();
 const OTHER_MINT = key();

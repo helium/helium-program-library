@@ -1,7 +1,11 @@
 import { PublicKey, VersionedTransaction } from "@solana/web3.js";
 import axios from "axios";
 import { SOL_MINT } from "./classify";
-import { movableCoreAssets, movableSolLamports, movableTokens } from "./fees";
+import {
+  movableCoreAssets,
+  movableSolLamports,
+  movableTokens,
+} from "./movable";
 import { WalletOverview } from "./overview";
 
 /**

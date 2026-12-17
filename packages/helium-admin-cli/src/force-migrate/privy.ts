@@ -77,7 +77,7 @@ export const privyRestLookup =
     }
   };
 
-/** Without credentials every email is unknown and costs assume a new wallet. */
+/** Without credentials every email is unknown. */
 export const noPrivyLookup: PrivyLookup = () =>
   Promise.resolve({ kind: "unknown", reason: "no Privy credentials" });
 
