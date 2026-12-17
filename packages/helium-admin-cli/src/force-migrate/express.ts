@@ -71,10 +71,10 @@ export type SignFailure =
   | { kind: "error"; step: "sign"; status: number }
   | { kind: "bad-signature" };
 
-const failure = (step: ExpressStep, status: number): ExpressFailure =>
+const failure = <S extends ExpressStep>(step: S, status: number) =>
   status === 401 || status === 403
-    ? { kind: "auth", step, status }
-    : { kind: "error", step, status };
+    ? { kind: "auth" as const, step, status }
+    : { kind: "error" as const, step, status };
 
 const b64url = (b: string | Buffer) => Buffer.from(b).toString("base64url");
 
@@ -136,19 +136,11 @@ export class ExpressClient {
   /** 401 and 403 results in a row at the wallet step, across wallets. */
   private walletRefusals = 0;
 
-  private readonly creds: ExpressCredentials;
-  private readonly http: HeaderHttp;
-  private readonly now: () => number;
-
   constructor(
-    creds: ExpressCredentials,
-    http: HeaderHttp = axiosHeaderHttp,
-    now: () => number = Date.now
-  ) {
-    this.creds = creds;
-    this.http = http;
-    this.now = now;
-  }
+    private readonly creds: ExpressCredentials,
+    private readonly http: HeaderHttp = axiosHeaderHttp,
+    private readonly now: () => number = Date.now
+  ) {}
 
   private jwt(claims: Record<string, unknown>, aud: string): string {
     const sa = this.creds.serviceAccount;
@@ -267,11 +259,8 @@ export class ExpressClient {
       session.headers
     );
     const raw = (r.data as { signature?: unknown })?.signature;
-    if (r.status !== 200 || typeof raw !== "string") {
-      return r.status === 401 || r.status === 403
-        ? { kind: "auth", step: "sign", status: r.status }
-        : { kind: "error", step: "sign", status: r.status };
-    }
+    if (r.status !== 200 || typeof raw !== "string")
+      return failure("sign", r.status);
     const sig = decodeSignature(raw).find((s) =>
       verifies(msg, s, session.address)
     );

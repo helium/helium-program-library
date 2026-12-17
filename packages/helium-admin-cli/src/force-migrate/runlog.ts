@@ -74,22 +74,13 @@ const redact = (value: unknown): unknown =>
 type Write = (path: string, data: string) => void;
 
 export class RunLog {
-  private readonly path: string;
-  private readonly run: string;
-  private readonly write: Write;
-  private readonly now: () => Date;
-
   constructor(
-    path: string,
-    run: string,
-    write: Write = (p, data) => fs.appendFileSync(p, data, { mode: 0o600 }),
-    now: () => Date = () => new Date()
-  ) {
-    this.path = path;
-    this.run = run;
-    this.write = write;
-    this.now = now;
-  }
+    private readonly path: string,
+    private readonly run: string,
+    private readonly write: Write = (p, data) =>
+      fs.appendFileSync(p, data, { mode: 0o600 }),
+    private readonly now: () => Date = () => new Date()
+  ) {}
 
   append(event: RunEvent): void {
     const line = JSON.stringify(
