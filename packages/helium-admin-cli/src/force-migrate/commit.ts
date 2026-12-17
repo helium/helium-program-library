@@ -121,17 +121,13 @@ export class StopFlag {
 export class Pacer {
   private next = 0;
   private readonly interval: number;
-  private readonly now: () => number;
-  private readonly sleep: (ms: number) => Promise<void>;
 
   constructor(
     perHour: number,
-    now: () => number,
-    sleep: (ms: number) => Promise<void>
+    private readonly now: () => number,
+    private readonly sleep: (ms: number) => Promise<void>
   ) {
     this.interval = 3_600_000 / perHour;
-    this.now = now;
-    this.sleep = sleep;
   }
 
   async take(): Promise<void> {
@@ -286,6 +282,32 @@ const withoutListed = (
         unpriced: a.unpriced.filter((m) => !listed.has(m)),
       };
 
+/**
+ * The leftovers and the other work of an assessment without the listed
+ * assets, when only listed hotspots are left.
+ */
+const listedOnly = (
+  a: Assessment,
+  listed: ReadonlyMap<string, ManualAsset>,
+  entries: ManualHotspot[],
+  minUsd: number,
+  solMovable: boolean
+): { rest: string | null; others: boolean } => {
+  const unlistedWork = withoutListed(a, listed);
+  const { overview, classification } = unlistedWork;
+  return {
+    rest: leftovers(overview, classification, !solMovable, entries),
+    others: pending(
+      {
+        ...unlistedWork,
+        classification: { ...classification, hotspots: 0, welcomePacks: 0 },
+      },
+      minUsd,
+      solMovable
+    ),
+  };
+};
+
 /** Edge-case signals and holdings the migrate endpoint leaves behind. */
 export const leftovers = (
   overview: WalletOverview,
@@ -366,35 +388,34 @@ export type Decoded =
     }
   | { kind: "bad"; reason: string };
 
-/** The manualHotspots of a response. None when absent, null when malformed. */
-const parseManualHotspots = (raw: unknown): ManualHotspot[] | null => {
+/** A list of a response. None when absent, null when an item is malformed. */
+const parseList = <T>(raw: unknown, item: (x: any) => T | null): T[] | null => {
   if (raw === undefined) return [];
   if (!Array.isArray(raw)) return null;
-  const hotspots: ManualHotspot[] = [];
-  for (const h of raw) {
-    if (typeof h?.entityKey !== "string" || typeof h.reason !== "string")
-      return null;
-    hotspots.push({ entityKey: h.entityKey, reason: h.reason });
+  const out: T[] = [];
+  for (const x of raw) {
+    const v = item(x);
+    if (v === null) return null;
+    out.push(v);
   }
-  return hotspots;
+  return out;
 };
 
-/** The manualAssets of a response. None when absent, null when malformed. */
-const parseManualAssets = (raw: unknown): ManualAsset[] | null => {
-  if (raw === undefined) return [];
-  if (!Array.isArray(raw)) return null;
-  const assets: ManualAsset[] = [];
-  for (const a of raw) {
-    if (
-      typeof a?.id !== "string" ||
-      (a.kind !== "token" && a.kind !== "core") ||
-      typeof a.reason !== "string"
-    )
-      return null;
-    assets.push({ id: a.id, kind: a.kind, reason: a.reason });
-  }
-  return assets;
-};
+const parseManualHotspots = (raw: unknown) =>
+  parseList<ManualHotspot>(raw, (h) =>
+    typeof h?.entityKey !== "string" || typeof h.reason !== "string"
+      ? null
+      : { entityKey: h.entityKey, reason: h.reason }
+  );
+
+const parseManualAssets = (raw: unknown) =>
+  parseList<ManualAsset>(raw, (a) =>
+    typeof a?.id !== "string" ||
+    (a.kind !== "token" && a.kind !== "core") ||
+    typeof a.reason !== "string"
+      ? null
+      : { id: a.id, kind: a.kind, reason: a.reason }
+  );
 
 /** Decodes a response and picks its route from the tip metadata. */
 export const decode = (data: MigrateResponse): Decoded => {
@@ -406,15 +427,6 @@ export const decode = (data: MigrateResponse): Decoded => {
   const manualAssets = parseManualAssets(data.manualAssets);
   if (!manualAssets) return { kind: "bad", reason: "manualAssets" };
   const list = data.transactionData?.transactions ?? [];
-  if (list.length === 0)
-    return {
-      kind: "ok",
-      txs: [],
-      route: null,
-      warnings,
-      manualHotspots,
-      manualAssets,
-    };
   const tips = list.filter((t) => t.metadata?.type === "jito_tip").length;
   if (tips > 1) return { kind: "bad", reason: "several tips" };
   if (tips === 1 && list.length === 1)
@@ -429,7 +441,7 @@ export const decode = (data: MigrateResponse): Decoded => {
     return {
       kind: "ok",
       txs,
-      route: tips === 1 ? "bundle" : "rpc",
+      route: list.length === 0 ? null : tips === 1 ? "bundle" : "rpc",
       warnings,
       manualHotspots,
       manualAssets,
@@ -916,23 +928,10 @@ export const migrateWallet = async (
           // Only hotspots for a manual migration are left: with no other
           // work, the wallet is as far as the endpoint takes it. More reads
           // do not change that, so the check runs on every read.
-          const unlistedWork = withoutListed(after, manualAssets);
-          const { overview, classification } = unlistedWork;
-          const rest = leftovers(
-            overview,
-            classification,
-            !solMovable(after),
-            listedEntries(left)
-          );
-          const others = pending(
-            {
-              ...unlistedWork,
-              classification: {
-                ...classification,
-                hotspots: 0,
-                welcomePacks: 0,
-              },
-            },
+          const { rest, others } = listedOnly(
+            after,
+            manualAssets,
+            listedEntries(left),
             deps.minUsd,
             solMovable(after)
           );
@@ -945,27 +944,15 @@ export const migrateWallet = async (
           const listed = entries.map((e) => `${e.entityKey}: ${e.reason}`);
           // Only listed hotspots and listed assets are left: a hotspot the
           // endpoint did not list failed above.
-          const unlistedWork = withoutListed(after, manualAssets);
-          const rest =
-            entries.length > 0 &&
-            leftovers(
-              unlistedWork.overview,
-              unlistedWork.classification,
-              !solMovable(after),
-              entries
-            );
-          const others = pending(
-            {
-              ...unlistedWork,
-              classification: {
-                ...unlistedWork.classification,
-                hotspots: 0,
-                welcomePacks: 0,
-              },
-            },
+          const work = listedOnly(
+            after,
+            manualAssets,
+            entries,
             deps.minUsd,
             solMovable(after)
           );
+          const rest = entries.length > 0 && work.rest;
+          const { others } = work;
           if (rest && !others) return manual(withTeardownNote(rest), destStr);
           if (rest)
             deps.manual({
@@ -1029,7 +1016,7 @@ export const commitPreflight = async (
 };
 
 /** Groups rows by email, in input order. */
-export const groupByEmail = (rows: MagicWalletRow[]): MagicWalletRow[][] => {
+const groupByEmail = (rows: MagicWalletRow[]): MagicWalletRow[][] => {
   const groups = new Map<string, MagicWalletRow[]>();
   for (const row of rows) {
     const g = groups.get(row.email);
