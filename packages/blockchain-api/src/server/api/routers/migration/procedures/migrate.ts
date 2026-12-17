@@ -20,6 +20,7 @@ import {
   generateTransactionTag,
   TRANSACTION_TYPES,
 } from "@/lib/utils/transaction-tags";
+import { cronJobTransactions } from "@/lib/utils/cron-job-transactions";
 import { getJitoTipInstruction } from "@/lib/utils/jito";
 import {
   buildBundleTipDraft,
@@ -121,9 +122,6 @@ const MIGRATION_SIGNING: TransactionSigning = {
 const MEMO_PROGRAM_ID = new PublicKey(
   "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr"
 );
-
-// CronJobTransactionV0: 8-byte discriminator, then id (u32), then cron_job.
-const CRON_JOB_TRANSACTION_CRON_JOB_OFFSET = 8 + 4;
 
 const RATE_LIMIT_WINDOW_MS = 60 * 60 * 1000;
 
@@ -976,35 +974,11 @@ export const migrate = publicProcedure.migration.migrate.handler(
       );
     if (cronJobNameMappingAcc) {
       const cronJob = cronJobNameMappingAcc.cronJob;
-      type CronJobTransaction = Awaited<
-        ReturnType<typeof cronProgram.account.cronJobTransactionV0.fetch>
-      >;
-      // One read of every transaction of the cron, sorted by id. The
-      // transaction count is not read from the cron job: an attacker sets it.
-      const cronTxs = (
-        await connection.getProgramAccounts(cronProgram.programId, {
-          filters: [
-            {
-              memcmp: cronProgram.coder.accounts.memcmp("cronJobTransactionV0"),
-            },
-            {
-              memcmp: {
-                offset: CRON_JOB_TRANSACTION_CRON_JOB_OFFSET,
-                bytes: cronJob.toBase58(),
-              },
-            },
-          ],
-        })
-      )
-        .map(({ pubkey, account }) => ({
-          pubkey,
-          lamports: account.lamports,
-          tx: cronProgram.coder.accounts.decode<CronJobTransaction>(
-            "cronJobTransactionV0",
-            account.data
-          ),
-        }))
-        .sort((a, b) => a.tx.id - b.tx.id);
+      const cronTxs = await cronJobTransactions(
+        connection,
+        cronProgram,
+        cronJob
+      );
       const cronTxById = new Map(
         cronTxs.map((cronTx) => [cronTx.tx.id, cronTx])
       );

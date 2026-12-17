@@ -1,5 +1,4 @@
 import {
-  AccountInfo,
   Connection,
   PublicKey,
   LAMPORTS_PER_SOL,
@@ -13,7 +12,6 @@ import {
 import {
   cronJobKey,
   cronJobNameMappingKey,
-  cronJobTransactionKey,
   init as initCron,
   PROGRAM_ID,
 } from "@helium/cron-sdk";
@@ -41,49 +39,20 @@ import {
 import { getAssociatedTokenAddressSync } from "@solana/spl-token";
 import { HNT_MINT } from "@helium/spl-utils";
 import { TASK_QUEUE_ID } from "@/lib/constants/tuktuk";
-
-/**
- * Return the cron-transaction indices in [0, nextTransactionId) whose on-chain
- * account still exists. nextTransactionId is a monotonic counter, so claims
- * removed individually leave holes; callers that remove or close every claim
- * must skip those holes or the remove instruction hits an uninitialized
- * account (AccountNotInitialized / 0xbc4).
- */
-export async function liveCronTransactionIds(
-  connection: Connection,
-  cronJob: PublicKey,
-  nextTransactionId: number,
-): Promise<number[]> {
-  if (nextTransactionId <= 0) return [];
-  const keys = Array.from(
-    { length: nextTransactionId },
-    (_, i) => cronJobTransactionKey(cronJob, i)[0],
-  );
-  // We only need existence, so fetch no account data. getMultipleAccountsInfo
-  // caps at 100 keys per call, so chunk the list.
-  const infos: (AccountInfo<Buffer> | null)[] = [];
-  for (let i = 0; i < keys.length; i += 100) {
-    infos.push(
-      ...(await connection.getMultipleAccountsInfo(keys.slice(i, i + 100), {
-        dataSlice: { offset: 0, length: 0 },
-      })),
-    );
-  }
-  return keys.map((_, i) => i).filter((i) => infos[i] != null);
-}
+import { cronJobTransactions } from "@/lib/utils/cron-job-transactions";
 
 /**
  * Lamports a teardown refunds to the wallet besides the cron job's own: each
- * cron transaction in [0, nextTransactionId), the name mapping
- * (remove_entity_from_cron_v0, close_entity_claim_cron_v0), and
- * task_return_account_1 and task_return_account_2, which close_cron_job_v0
- * drains only while the cron program owns them. Missing accounts count 0.
+ * live cron transaction, the name mapping (remove_entity_from_cron_v0,
+ * close_entity_claim_cron_v0), and task_return_account_1 and
+ * task_return_account_2, which close_cron_job_v0 drains only while the cron
+ * program owns them. Missing accounts count 0.
  */
 export async function teardownAccountsRefundLamports(
   connection: Connection,
+  cronProgram: Awaited<ReturnType<typeof initCron>>,
   cronJob: PublicKey,
-  authority: PublicKey,
-  nextTransactionId: number,
+  authority: PublicKey
 ): Promise<number> {
   const taskReturnAccounts = [
     "task_return_account_1",
@@ -92,65 +61,58 @@ export async function teardownAccountsRefundLamports(
     (seed) =>
       PublicKey.findProgramAddressSync(
         [Buffer.from(seed), cronJob.toBuffer()],
-        PROGRAM_ID,
-      )[0],
+        PROGRAM_ID
+      )[0]
   );
-  const keys = [
-    ...Array.from(
-      { length: nextTransactionId },
-      (_, i) => cronJobTransactionKey(cronJob, i)[0],
+  const [cronTxs, [nameMapping, ...taskReturnInfos]] = await Promise.all([
+    cronJobTransactions(connection, cronProgram, cronJob),
+    connection.getMultipleAccountsInfo(
+      [
+        cronJobNameMappingKey(authority, ENTITY_CLAIM_CRON_NAME)[0],
+        ...taskReturnAccounts,
+      ],
+      { dataSlice: { offset: 0, length: 0 } }
     ),
-    cronJobNameMappingKey(authority, ENTITY_CLAIM_CRON_NAME)[0],
-    ...taskReturnAccounts,
-  ];
-  // getMultipleAccountsInfo caps at 100 keys per call, so chunk the list.
-  const infos: (AccountInfo<Buffer> | null)[] = [];
-  for (let i = 0; i < keys.length; i += 100) {
-    infos.push(
-      ...(await connection.getMultipleAccountsInfo(keys.slice(i, i + 100), {
-        dataSlice: { offset: 0, length: 0 },
-      })),
-    );
-  }
+  ]);
   return teardownRefundLamports({
-    closedAccounts: infos.slice(0, -taskReturnAccounts.length),
-    taskReturnAccounts: infos.slice(-taskReturnAccounts.length),
+    closedAccounts: [
+      ...cronTxs.map(({ lamports }) => ({ lamports, owner: PROGRAM_ID })),
+      nameMapping,
+    ],
+    taskReturnAccounts: taskReturnInfos,
     cronProgramId: PROGRAM_ID,
   });
 }
 
 /**
  * Build the instructions that tear down a wallet's entity-claim cron: remove
- * every live claim (skipping the holes individually-removed claims leave in the
- * monotonic nextTransactionId counter) then close the cron and its name
- * mapping. All freed rent is refunded to `rentRefund`.
+ * every live claim, then close the cron and its name mapping. The live claims
+ * come from one read of the cron's transaction accounts, not from the cron
+ * job's nextTransactionId counter: the cron's owner sets it. All freed rent is
+ * refunded to `rentRefund`.
  */
 export async function buildTeardownInstructions(
   connection: Connection,
   hplCronsProgram: Awaited<ReturnType<typeof initHplCrons>>,
+  cronProgram: Awaited<ReturnType<typeof initCron>>,
   cronJob: PublicKey,
   authority: PublicKey,
-  rentRefund: PublicKey,
-  nextTransactionId: number,
+  rentRefund: PublicKey
 ): Promise<TransactionInstruction[]> {
-  const liveTxIds = await liveCronTransactionIds(
-    connection,
-    cronJob,
-    nextTransactionId,
-  );
+  const cronTxs = await cronJobTransactions(connection, cronProgram, cronJob);
 
   return [
     ...(await Promise.all(
-      liveTxIds.map((txId) =>
+      cronTxs.map(({ pubkey, tx }) =>
         hplCronsProgram.methods
-          .removeEntityFromCronV0({ index: txId })
+          .removeEntityFromCronV0({ index: tx.id })
           .accounts({
             cronJob,
             rentRefund,
-            cronJobTransaction: cronJobTransactionKey(cronJob, txId)[0],
+            cronJobTransaction: pubkey,
           })
-          .instruction(),
-      ),
+          .instruction()
+      )
     )),
     await hplCronsProgram.methods
       .closeEntityClaimCronV0()
@@ -159,7 +121,7 @@ export async function buildTeardownInstructions(
         rentRefund,
         cronJobNameMapping: cronJobNameMappingKey(
           authority,
-          ENTITY_CLAIM_CRON_NAME,
+          ENTITY_CLAIM_CRON_NAME
         )[0],
       })
       .instruction(),
@@ -171,7 +133,7 @@ export async function buildTeardownInstructions(
  * Throws when the queue has no free slots.
  */
 export async function nextFreeTaskKey(
-  tuktukProgram: Awaited<ReturnType<typeof initTuktuk>>,
+  tuktukProgram: Awaited<ReturnType<typeof initTuktuk>>
 ): Promise<PublicKey> {
   const taskQueueAcc =
     await tuktukProgram.account.taskQueueV0.fetch(TASK_QUEUE_ID);
@@ -179,7 +141,7 @@ export async function nextFreeTaskKey(
     taskQueueAcc.taskBitmap,
     1,
     false,
-    taskQueueAcc.capacity,
+    taskQueueAcc.capacity
   );
   return taskKey(TASK_QUEUE_ID, taskId)[0];
 }
@@ -209,7 +171,7 @@ export interface AutomationData {
  */
 export async function fetchAutomationData(
   walletAddress: string,
-  provider: anchor.AnchorProvider,
+  provider: anchor.AnchorProvider
 ): Promise<AutomationData> {
   const wallet = new PublicKey(walletAddress);
 
@@ -233,7 +195,7 @@ export async function fetchAutomationData(
   // reserve the funding
   const [taskReturnAccount1] = PublicKey.findProgramAddressSync(
     [Buffer.from("task_return_account_1"), cronJob.toBuffer()],
-    PROGRAM_ID,
+    PROGRAM_ID
   );
 
   // These reads do not depend on each other, so issue them together
@@ -270,7 +232,7 @@ export async function fetchAutomationData(
   const cronJobRentLamports = cronJobSolanaAccount
     ? await getRentLamports(
         provider.connection,
-        cronJobSolanaAccount.data.length,
+        cronJobSolanaAccount.data.length
       )
     : 0;
 
@@ -279,10 +241,10 @@ export async function fetchAutomationData(
   const numCronTransactions = cronJobAccount?.nextTransactionId || 0;
   const cronJobCostPerClaimLamports = calculateCronJobCostPerClaim(
     minCrankReward,
-    numCronTransactions,
+    numCronTransactions
   );
   const pdaWalletCostPerClaimLamports = calculatePdaWalletCostPerClaim(
-    totalHotspots || 1,
+    totalHotspots || 1
   );
 
   // Calculate recipient rent that's already committed
@@ -299,7 +261,7 @@ export async function fetchAutomationData(
   const ataRentLamports = ataAccount ? 0 : ataRent;
 
   const taskReturnAccountFundingLamports = taskReturnAccountInfo?.owner.equals(
-    PROGRAM_ID,
+    PROGRAM_ID
   )
     ? 0
     : Math.ceil(TASK_RETURN_ACCOUNT_FUNDING_SOL * LAMPORTS_PER_SOL);

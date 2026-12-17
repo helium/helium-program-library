@@ -65,9 +65,10 @@ export const closeAutomation = publicProcedure.hotspots.closeAutomation.handler(
       cluster === "mainnet" || cluster === "mainnet-beta"
         ? getJitoTipAmountLamports()
         : 0;
-    const required = await calculateRequiredBalance(provider.connection, 
+    const required = await calculateRequiredBalance(
+      provider.connection,
       BASE_TX_FEE_LAMPORTS + estimatedJitoTipCost,
-      0,
+      0
     );
     if (walletBalance < required) {
       throw errors.INSUFFICIENT_FUNDS({
@@ -80,23 +81,21 @@ export const closeAutomation = publicProcedure.hotspots.closeAutomation.handler(
     const instructions = await buildTeardownInstructions(
       provider.connection,
       hplCronsProgram,
+      cronProgram,
       cronJob,
       authority,
-      wallet,
-      cronJobAccount.nextTransactionId || 0,
+      wallet
     );
 
     // Build and serialize transactions
     const vtxs = await Promise.all(
       (
         await batchInstructionsToTxsWithPriorityFee(provider, instructions, {
-          addressLookupTableAddresses: [
-            getHeliumLookupTable(),
-          ],
+          addressLookupTableAddresses: [getHeliumLookupTable()],
           commitment: "finalized",
           signing: WALLET_SIGNED,
         })
-      ).map((tx) => toVersionedTx(tx)),
+      ).map((tx) => toVersionedTx(tx))
     );
 
     // Add Jito tip if needed for mainnet bundles
@@ -115,7 +114,7 @@ export const closeAutomation = publicProcedure.hotspots.closeAutomation.handler(
             type: "close_automation",
             description: "Close hotspot claim automation",
           },
-          useJito,
+          useJito
         ),
         parallel: false,
         tag: `close_automation:${walletAddress}`,
@@ -123,8 +122,8 @@ export const closeAutomation = publicProcedure.hotspots.closeAutomation.handler(
       },
       estimatedSolFee: await toTokenAmountOutput(
         new BN(txFees),
-        NATIVE_MINT.toBase58(),
+        NATIVE_MINT.toBase58()
       ),
     };
-  },
+  }
 );

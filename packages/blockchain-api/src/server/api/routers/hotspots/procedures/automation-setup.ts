@@ -246,10 +246,10 @@ export const buildAutomationSetup = async ({
         ...(await buildTeardownInstructions(
           provider.connection,
           hplCronsProgram,
+          cronProgram,
           cronJob,
           authority,
-          wallet,
-          cronJobAccount.nextTransactionId || 0
+          wallet
         ))
       );
     }
@@ -444,9 +444,9 @@ export const buildAutomationSetup = async ({
       ? cronJobBalanceLamports +
         (await teardownAccountsRefundLamports(
           provider.connection,
+          cronProgram,
           cronJob,
-          authority,
-          cronJobAccount.nextTransactionId || 0
+          authority
         ))
       : 0;
 
