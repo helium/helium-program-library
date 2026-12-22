@@ -15,6 +15,9 @@ import yargs from "yargs/yargs";
 import * as multisig from "@sqds/multisig";
 import { sendInstructionsOrSquadsV4 } from "./utils";
 
+/** The signer of the lazy distributor oracle. */
+export const ORACLE_SIGNER = "orc1TYY5L4B4ZWDEMayTqu99ikPM9bQo9fqzoaCPP5Q";
+
 export async function run(args: any = process.argv) {
   const yarg = yargs(args).options({
     wallet: {
@@ -71,7 +74,7 @@ export async function run(args: any = process.argv) {
     // Lazy distributor IOT
     "37eiz5KzYwpAdLgrSh8GT1isKiJ6hcE5ET86dqaoCugL",
     // Lazy dist Oracle
-    "orc1TYY5L4B4ZWDEMayTqu99ikPM9bQo9fqzoaCPP5Q",
+    ORACLE_SIGNER,
     // Oracle signer
     "7WuVr8SGcZ4KxpHBEdRGVTeSwkhk1WGUXT7DEzvWpYu4",
     // Lazy dist mobile

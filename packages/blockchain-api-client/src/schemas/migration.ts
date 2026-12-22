@@ -1,9 +1,9 @@
 import { z } from "zod";
 import {
-  TransactionDataSchema,
   TokenAmountInputSchema,
   TokenAmountOutputSchema,
   HeliumPublicKeySchema,
+  PublicKeySchema,
   WalletAddressSchema,
   TransactionMetadataSchema,
 } from "./common";
@@ -17,7 +17,9 @@ export const MigrateInputSchema = z.object({
   hotspots: z.array(HeliumPublicKeySchema).default([]),
   // Malformed mints/amounts must fail validation as BAD_REQUEST — the handler
   // feeds them straight into new PublicKey()/BigInt(), which would 500.
-  tokens: z.array(TokenAmountInputSchema).default([]),
+  tokens: z.array(TokenAmountInputSchema).max(100).default([]),
+  // MPL Core assets that the source wallet owns, by asset address.
+  coreAssets: z.array(PublicKeySchema).max(100).default([]),
 });
 
 export const MigrateTransactionItemSchema = z.object({
@@ -37,6 +39,29 @@ export const MigrateOutputSchema = z.object({
   transactionData: MigrateTransactionDataSchema,
   estimatedSolFee: TokenAmountOutputSchema,
   warnings: z.array(z.string()).optional(),
+  manualHotspots: z
+    .array(
+      z.object({
+        entityKey: HeliumPublicKeySchema,
+        reason: z.string(),
+      })
+    )
+    .optional()
+    .describe(
+      "Hotspots that need a manual migration, each with the reason. They are in no transaction and not in nextParams. A hotspot whose fanout close rent the source wallet cannot pay is in this list, with that reason."
+    ),
+  manualAssets: z
+    .array(
+      z.object({
+        id: PublicKeySchema,
+        kind: z.enum(["token", "core"]),
+        reason: z.string(),
+      })
+    )
+    .optional()
+    .describe(
+      "Tokens (by mint) and MPL Core assets (by asset address) that this call skips, each with the reason. A later call moves one only after the named cause clears, for example when the mint is unpaused or the account is thawed. They are in no transaction and not in nextParams. A warning still names each."
+    ),
   hasMore: z
     .boolean()
     .optional()
