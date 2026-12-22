@@ -1,5 +1,4 @@
 import cors from "@fastify/cors";
-import fastifyStatic from "@fastify/static";
 import { DuneClient } from "@duneanalytics/client-sdk";
 import {
   createAtaAndTransferInstructions,
@@ -44,6 +43,7 @@ import NodeCache from "node-cache";
 import { subDaoKey } from "@helium/helium-sub-daos-sdk";
 import { allowedTaskQueues, urlOrigins } from "@helium/hpl-crons-sdk";
 import { ORG_IDS, registerProxyVote } from "./proxyVoteRoute";
+import { registerProxiesStatic } from "./proxiesStatic";
 
 export const server: FastifyInstance = Fastify({
   logger: true,
@@ -53,10 +53,7 @@ server.register(cors, {
   origin: "*",
 });
 
-server.register(fastifyStatic, {
-  root: PROXIES_DIR,
-  prefix: "/helium-vote-proxies/",
-});
+registerProxiesStatic(server, PROXIES_DIR);
 
 server.get("/health", async () => {
   return { ok: true };
