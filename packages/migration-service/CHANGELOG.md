@@ -1,5 +1,11 @@
 # Change Log
 
+## 0.11.29
+
+### Patch Changes
+
+- [#1413](https://github.com/helium/helium-program-library/pull/1413) [`f27b3b5`](https://github.com/helium/helium-program-library/commit/f27b3b523819d67b0b019da760e136728b3620df) Thanks [@bryzettler](https://github.com/bryzettler)! - Page `/migrate` over ids before joining the wide rows, and end queries after 30 s, so deep offsets no longer spill GBs of temp files on the database.
+
 ## 0.11.28
 
 ### Patch Changes
