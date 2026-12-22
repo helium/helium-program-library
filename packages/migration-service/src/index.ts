@@ -44,6 +44,8 @@ const host = process.env.PGHOST || "localhost";
 const isRds = host.includes("rds.amazonaws.com");
 const port = Number(process.env.PGPORT) || 5432;
 const pool = new Pool({
+  // Ends a query on the server when a client gives up waiting for it.
+  statement_timeout: 30_000,
   // @ts-ignore
   password: async () => {
     let password = process.env.PGPASSWORD;
@@ -424,12 +426,21 @@ server.get<{
   try {
     const results = (
       await client.query(
+        // Page over ids alone, then join the wide rows for that page only.
+        // Sorting full rows with proofs spilled GBs of temp files at deep
+        // offsets.
         `SELECT transactions.*, transaction_proofs.proof
-        FROM transactions 
+        FROM (
+          SELECT transactions.id, transactions.is_router
+          FROM transactions
+          JOIN transaction_proofs ON transactions.id = transaction_proofs.id
+          ORDER BY transactions.is_router DESC, transactions.id ASC
+          LIMIT $1
+          OFFSET $2
+        ) page
+        JOIN transactions ON transactions.id = page.id
         JOIN transaction_proofs ON transactions.id = transaction_proofs.id
-        ORDER BY is_router DESC, ID ASC 
-        LIMIT $1 
-        OFFSET $2
+        ORDER BY page.is_router DESC, page.id ASC
         `,
         [limit, offset]
       )
