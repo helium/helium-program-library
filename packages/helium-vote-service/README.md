@@ -1,6 +1,6 @@
 # helium-vote-service
 
-REST API that aggregates Helium governance state for heliumvote.com — proposals, per-proposal voting power, delegations, proxy assignments, and voter turnout. Reads from the Postgres tables populated by [`account-postgres-sink-service`](../account-postgres-sink-service) and enriches with Dune Analytics data.
+REST API that aggregates Helium governance state for heliumvote.com — proposals, per-proposal voting power, delegations, proxy assignments, and voter turnout. Reads from the Postgres tables populated by [`account-postgres-sink-service`](../account-postgres-sink-service).
 
 ## Deployments
 
